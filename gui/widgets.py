@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import html
 import math
+from urllib.parse import unquote
 
-from PySide6.QtCore import Qt, Signal, QPointF, QRect, QRectF, QSize
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import Qt, QTimer, Signal, QPointF, QRect, QRectF, QSize
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QComboBox, QListWidget, QPlainTextEdit, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
                                QTextBrowser, QWidget)
 
-from .markdown import to_html as to_markdown_html
+from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
 from .theme import STYLE, COLORS as C  # STYLE re-exported for existing imports
 
 
@@ -198,6 +199,7 @@ class Transcript(QTextBrowser):
         # they scroll up. Qt lays a redrawn document out lazily, so the scroll range changes *after* setHtml returns;
         # position is therefore decided by remembered intent (_stick) and re-applied whenever the range changes.
         self._stick, self._programmatic, self._restore = True, False, None
+        self._copied = ""                  # the code that was just copied, so its Copy link can say "Copied" for a moment
         bar = self.verticalScrollBar()
         bar.valueChanged.connect(self._value_changed)
         bar.rangeChanged.connect(self._range_changed)
@@ -236,6 +238,20 @@ class Transcript(QTextBrowser):
             self.restyle()
         elif url.scheme() in ("http", "https"):
             QDesktopServices.openUrl(url)        # only when the reader clicks; nothing is ever fetched automatically
+        elif url.scheme() == COPY_SCHEME.rstrip(":"):
+            self.copy_code(unquote(url.toEncoded().data().decode("ascii", "replace")[len(COPY_SCHEME):]))
+
+    def copy_code(self, code: str):
+        """Put a code block on the clipboard and show "Copied" on its link for a moment."""
+        QGuiApplication.clipboard().setText(code)
+        self._copied = code
+        self.restyle()
+        QTimer.singleShot(1600, lambda: self._forget_copied(code))
+
+    def _forget_copied(self, code: str):
+        if self._copied == code:
+            self._copied = ""
+            self.restyle()
 
     @staticmethod
     def _thinking_html(index: int, message: dict) -> str:
@@ -271,10 +287,11 @@ class Transcript(QTextBrowser):
                 else: text = f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">No response text.</p>'
                 note = html.escape(m.get("note", ""))
                 note_html = f'<p style="color:{muted};font-size:11px;margin-top:2px;margin-bottom:0px">{note}</p>' if note else ""
-                blocks.append(f'<p style="color:{color};font-size:12px;margin-top:0px;margin-bottom:4px"><b>{html.escape(role.upper())}</b></p>'
+                blocks.append(f'<p style="color:{color};font-size:12px;margin-top:0px;margin-bottom:8px"><b>{html.escape(role.upper())}</b></p>'
                               + ("" if user else self._thinking_html(index, m)) + text + note_html
-                              + '<p style="margin-top:0px;margin-bottom:0px;font-size:18px">&nbsp;</p>')     # the gap between messages
+                              + '<p style="margin-top:0px;margin-bottom:0px;font-size:26px">&nbsp;</p>')     # the gap between messages
             body = "".join(blocks)
+            if self._copied: body = mark_copied(body, self._copied)
         self._programmatic = True
         try:
             self.setHtml('<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>')

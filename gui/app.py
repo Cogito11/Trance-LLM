@@ -21,7 +21,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
 
 from .backends.llama_server import NO_RUNTIME
 from .backends.router import BackendRouter, backend_kind
-from .gguf import discover_gguf, read_chat_template, read_gguf_info, supports_thinking
+from .gguf import default_model_folders, discover_gguf, read_chat_template, read_gguf_info, supports_thinking
+from .library import record as library_record
 from .runtime import FROZEN
 from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager
@@ -33,6 +34,7 @@ from .widgets import (Composer, Transcript, LossChart, ConversationList, Dropdow
 from .model_picker import ModelPicker
 from . import theme
 from .config_builder import ConfigBuilder, parameter_count
+from .models_pages import FindModelsPage, MyModelsPage
 from .settings import RuntimesPage, SettingsPage
 from .documentation import Documentation
 from .theme import COLORS as C
@@ -229,7 +231,7 @@ class MainWindow(QMainWindow):
         train_box.addWidget(self.run_list,1); train_box.addWidget(self.run_empty,1,Qt.AlignmentFlag.AlignTop)
 
         more_box = panel()
-        nav_button(more_box,5,"Settings"); nav_button(more_box,6,"Runtimes"); nav_button(more_box,4,"Documentation"); more_box.addStretch(1)
+        nav_button(more_box,5,"Settings"); nav_button(more_box,7,"My models"); nav_button(more_box,8,"Find models"); nav_button(more_box,6,"Runtimes"); nav_button(more_box,4,"Documentation"); more_box.addStretch(1)
 
         card = QFrame(); card.setObjectName("statusCard")
         card_layout = QHBoxLayout(card); card_layout.setContentsMargins(12,10,12,10); card_layout.setSpacing(10)
@@ -253,6 +255,15 @@ class MainWindow(QMainWindow):
         self.settings_page.default_model_selected.connect(self._set_default_model)
         self.runtimes_page = RuntimesPage(self.runtimes, self.engine.trance.binary, engine_bundled=FROZEN); self.pages.addWidget(self.runtimes_page)
         self.engine.trance.ready.connect(self.runtimes_page.engine_card.set_gpu)
+        self.my_models_page = MyModelsPage(); self.pages.addWidget(self.my_models_page)                       # page 7
+        self.my_models_page.load_requested.connect(self._load_model)
+        self.my_models_page.add_requested.connect(lambda: self._browse_model(load=False))
+        self.my_models_page.refresh_requested.connect(self.refresh_models)
+        self.my_models_page.find_requested.connect(lambda: self._show_page(8))
+        self.find_models_page = FindModelsPage(self.download_folder); self.pages.addWidget(self.find_models_page)  # page 8
+        self.find_models_page.downloaded.connect(self._models_downloaded)
+        self.find_models_page.load_requested.connect(self._load_model)
+        self.find_models_page.folder_changed.connect(self._set_download_folder)
         self.settings = QFrame(); self.settings.setObjectName("settings"); self.settings.setFixedWidth(264)
         outer = QVBoxLayout(self.settings); outer.setContentsMargins(0,0,0,0)
         scroll = QScrollArea(); scroll.setObjectName("generationScroll"); scroll.setWidgetResizable(True)
@@ -426,7 +437,7 @@ class MainWindow(QMainWindow):
         self.config_editor.textChanged.connect(self._validate_editor)
         self._load_config()
 
-    SECTION_OF_PAGE = {0: 0, 2: 1, 3: 1, 1: 1, 4: 2, 5: 2, 6: 2}  # page index -> sidebar section
+    SECTION_OF_PAGE = {0: 0, 2: 1, 3: 1, 1: 1, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2}  # page index -> sidebar section
 
     def _open_section(self, section):
         self._show_page(self.section_last[section])
@@ -475,6 +486,34 @@ class MainWindow(QMainWindow):
             combo.view().setMinimumWidth(combo.view().sizeHintForColumn(0) + 84)   # the closed box is narrow; the list shows full names
         self.settings_page.set_models([(m["path"],model_label(m)) for m in self.models], self.preferences.get("default_model",""))
         self._active_model_changed()
+
+    @property
+    def download_folder(self):
+        """Where Find models saves downloads. The project's models folder unless the person chose another."""
+        return Path(self.preferences.get("download_dir") or ROOT / "models")
+
+    def _set_download_folder(self, folder):
+        self.preferences["download_dir"] = folder; self._save_preferences()
+        self.refresh_models()
+
+    def _refresh_library(self):
+        """Rebuild the My models page from the models found (and mark the one that is loaded)."""
+        records, saved = [], self.preferences.get("gguf_paths", [])
+        for info in self.models:
+            try:
+                title = None if info.get("kind") == "gguf" else friendly(info["path"])
+                records.append(library_record(info, project_models=ROOT / "models", download_folder=self.download_folder, saved=saved, title=title))
+            except OSError: continue
+        self.my_models_page.set_models(records, self.active_model)
+
+    def _models_downloaded(self, paths):
+        """A download finished: make sure it is found even if it went somewhere the app does not normally scan."""
+        first = str(Path(paths[0]).resolve())
+        scanned = [Path(f).resolve() for f in default_model_folders()]
+        if not any(Path(first).is_relative_to(folder) for folder in scanned):
+            saved = [p for p in self.preferences.get("gguf_paths", []) if p != first]
+            self.preferences["gguf_paths"] = saved + [first]; self._save_preferences()
+        self.refresh_models()
 
     @property
     def active_model(self):
@@ -571,7 +610,7 @@ class MainWindow(QMainWindow):
         self.preferences["default_model"] = path
         self._save_preferences()
 
-    def _browse_model(self):
+    def _browse_model(self, load=True):
         path, _ = QFileDialog.getOpenFileName(self,"Choose a model",str(ROOT/"models"),"Models (*.bin *.gguf);;Trance models (*.bin);;GGUF models (*.gguf)")
         if not path: return
         try:
@@ -580,7 +619,7 @@ class MainWindow(QMainWindow):
                 self.preferences["gguf_paths"] = saved + [info["path"]]; self._save_preferences()
             else: info = model_info(Path(path))
             self.models.append(info); self.refresh_models()
-            self._load_model(info["path"])                  # choosing a file loads it, like choosing from the list
+            if load: self._load_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
         except (OSError,ValueError) as error: self.statusBar().showMessage(str(error))
 
     def _model_name(self, path):
@@ -636,6 +675,7 @@ class MainWindow(QMainWindow):
             self._apply_max_tokens(kind, context-1 if context else (131071 if kind=="gguf" else 1023))
         if hasattr(self,"think_button"): self._update_think_button()
         self._refresh_model_ui()
+        if hasattr(self,"my_models_page"): self._refresh_library()
 
     def _thinking_support(self, model):
         """Whether a GGUF model's chat template has a thinking mode (read once per file, then remembered)."""
@@ -1221,7 +1261,7 @@ class MainWindow(QMainWindow):
             message=self._active_message()
             if message is not None: message.update(status="cancelled",note="Stopped when the application closed")
             if self.operation=="compare": self._save_comparison()
-        self.engine.close(); self.runtimes.close(); self._save_chats()
+        self.find_models_page.shutdown(); self.engine.close(); self.runtimes.close(); self._save_chats()
         self._save_preferences()
         event.accept()
 
@@ -1229,7 +1269,7 @@ class MainWindow(QMainWindow):
 def main():
     parser=argparse.ArgumentParser(description="Trance LLM desktop GUI")
     parser.add_argument("--screenshot",type=Path,help="Render the app to a PNG and exit; no model computation")
-    parser.add_argument("--page",choices=("chat","compare","training","configs","docs","settings","runtimes"),default="chat")
+    parser.add_argument("--page",choices=("chat","compare","training","configs","docs","settings","runtimes","models","find"),default="chat")
     args=parser.parse_args()
     app=QApplication.instance() or QApplication([]); app.setApplicationName(APP_NAME); app.setStyle("Fusion"); app.setStyleSheet(STYLE)
     lock=None
@@ -1243,7 +1283,7 @@ def main():
     # Layout captures never overwrite live conversation history or preferences.
     capture_state=tempfile.TemporaryDirectory(prefix="trance-layout-") if args.screenshot else None
     window=MainWindow(state_dir=Path(capture_state.name) if capture_state else None)
-    window.show(); window._show_page(("chat","compare","training","configs","docs","settings","runtimes").index(args.page))
+    window.show(); window._show_page(("chat","compare","training","configs","docs","settings","runtimes","models","find").index(args.page))
     if args.screenshot:
         def capture():
             args.screenshot.parent.mkdir(parents=True,exist_ok=True)

@@ -4,7 +4,10 @@ Qt produces usable HTML but with hard-coded light-theme colors, no code-block ba
 vanish on a dark theme, so the output is restyled from the app's color tokens. Beyond plain markdown this adds:
 
 * callouts: GitHub alerts (``> [!NOTE]``, TIP, IMPORTANT, WARNING, CAUTION) and the common Obsidian types
-  become tinted boxes;
+  become tinted boxes, and an ordinary ``> quote`` gets a quiet bar down its left side;
+* code blocks: a card with the language in a top bar, a Copy link on the right, and syntax colouring (gui/highlight.py);
+* spacing: Qt gives headings and lists no breathing room at all, so every block's margins are set from one scale
+  (see ``_SPACING``) that makes headings group with what follows them and sections visibly separate;
 * math: ``$...$``, ``$$...$$``, ``\\(...\\)`` and ``\\[...\\]`` are shown as readable Unicode (see gui/latex.py);
 * a quieter "thinking" style for a model's reasoning.
 
@@ -16,11 +19,15 @@ from __future__ import annotations
 import html
 import re
 from functools import lru_cache
+from urllib.parse import quote
 
 from PySide6.QtGui import QTextDocument
 
+from .highlight import highlight_html, parse_language
 from .latex import to_text
 from .theme import COLORS as C
+
+COPY_SCHEME = "copy:"                          # the Copy link of a code block: ``copy:<the code, percent-encoded>``
 
 _OPEN, _CLOSE = "\ue000", "\ue001"            # private-use markers that carry a placeholder through the markdown reader
 _FENCE = re.compile(r"^\s*(```+|~~~+)")
@@ -32,13 +39,22 @@ _QUOTE = re.compile(r"^\s{0,3}>")
 _CALLOUT_HEAD = re.compile(r"^\s{0,3}>\s*\[!([A-Za-z]+)\][+-]?[ \t]*(.*)$")
 _DISPLAY_MATH = (re.compile(r"\$\$(.+?)\$\$", re.DOTALL), re.compile(r"\\\[(.+?)\\\]", re.DOTALL))
 _INLINE_MATH = (re.compile(r"\\\((.+?)\\\)"), re.compile(r"(?<![\\$\w])\$(?!\s)([^$\n]+?)(?<![\s\\])\$(?!\d)"))
-_PLACEHOLDER_BLOCK = re.compile(r"<p[^>]*>\s*" + _OPEN + r"([BC])(\d+)" + _CLOSE + r"\s*</p>")
-_PLACEHOLDER_ANY = re.compile(_OPEN + r"([BCI])(\d+)" + _CLOSE)
+_PLACEHOLDER_BLOCK = re.compile(r"<p[^>]*>\s*" + _OPEN + r"([BCK])(\d+)" + _CLOSE + r"\s*</p>")
+_PLACEHOLDER_ANY = re.compile(_OPEN + r"([BCIK])(\d+)" + _CLOSE)
 
 _HEADINGS = {
-    "reply": {"xx-large": "24px", "x-large": "20px", "large": "17px", "medium": "15px", "small": "13px"},
-    "thinking": {"xx-large": "16px", "x-large": "15px", "large": "14px", "medium": "13px", "small": "12px"},
+    "reply": {1: "24px", 2: "20px", 3: "17px", 4: "15px", 5: "14px", 6: "13px"},
+    "thinking": {1: "16px", 2: "15px", 3: "14px", 4: "13px", 5: "12px", 6: "12px"},
 }
+# Vertical space in px as (above, below). Margins between neighbouring blocks collapse to the larger of the two, so
+# a heading's big "above" separates it from the previous section while its small "below" keeps it with its own
+# content (proximity: a heading belongs to what follows it, not to what came before).
+_SPACING = {
+    "paragraph": (0, 10), "list": (4, 10), "nested_list": (2, 2), "item": (3, 3), "table": (4, 14), "code": (6, 14),
+    "quote": (4, 14), "callout": (6, 14), "rule": (22, 0), "math": (10, 10),
+    "heading": {1: (28, 6), 2: (26, 6), 3: (20, 6), 4: (16, 6), 5: (14, 5), 6: (14, 5)},
+}
+_RULED = (1, 2)                                 # headings of these levels get a thin rule beneath them
 
 # type -> (color token, default title, icon). Colors follow GitHub's alerts where the two systems disagree.
 _CALLOUTS = {
@@ -62,11 +78,45 @@ class _Extras:
     def __init__(self):
         self.inline: list[str] = []
         self.block: list[str] = []
-        self.callouts: list[tuple[str, str, str]] = []
+        self.callouts: list[tuple[str, str, str]] = []          # (kind, title, body); kind "" is a plain quote
+        self.code: list[tuple[str, str]] = []                    # (the fence's info string, the code)
 
 
 def _token(kind: str, n: int) -> str:
     return f"{_OPEN}{kind}{n}{_CLOSE}"
+
+
+_FENCE_OPEN = re.compile(r"^(?P<indent>[ \t]*)(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>[^\n]*?)[ \t]*$")
+
+
+def _dedent(line: str, width: int) -> str:
+    """Remove up to ``width`` leading spaces (a fence inside a list item is indented, and so is its code)."""
+    n = 0
+    while n < width and n < len(line) and line[n] == " ": n += 1
+    return line[n:]
+
+
+def _extract_code(text: str, extras: _Extras) -> str:
+    """Pull fenced code blocks out of the text and leave a placeholder paragraph for each.
+
+    Qt's markdown reader throws the language away and cannot give a code block a header, so fences are handled
+    here. A fence closes on a line of the same character that is at least as long as the opening one; a block that
+    never closes (a reply that is still streaming) runs to the end of the text, so it renders as it is written.
+    """
+    lines, out, n = text.replace("\r\n", "\n").split("\n"), [], 0
+    while n < len(lines):
+        opening = _FENCE_OPEN.match(lines[n])
+        if not opening or (opening.group("fence")[0] == "`" and "`" in opening.group("info")):
+            out.append(lines[n]); n += 1; continue
+        indent, fence = opening.group("indent"), opening.group("fence")
+        closing = re.compile(r"^[ \t]*" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}[ \t]*$")
+        body, n = [], n + 1
+        while n < len(lines) and not closing.match(lines[n]):
+            body.append(_dedent(lines[n], len(indent.expandtabs(4)))); n += 1
+        n += 1                                                  # the closing fence (or just past the end)
+        extras.code.append((opening.group("info"), "\n".join(body)))
+        out += ["", indent + _token("K", len(extras.code) - 1), ""]
+    return "\n".join(out)
 
 
 def _escape_line(line: str, extras: _Extras) -> str:
@@ -93,6 +143,12 @@ def _extract_callouts(lines: list[str], extras: _Extras) -> list[str]:
             while n < len(lines) and _QUOTE.match(lines[n]):
                 body.append(re.sub(r"^\s{0,3}>\s?", "", lines[n])); n += 1
             extras.callouts.append((head.group(1).lower(), head.group(2).strip(), "\n".join(body).strip("\n")))
+            out += ["", _token("C", len(extras.callouts) - 1), ""]
+        elif _QUOTE.match(lines[n]):                            # an ordinary quote: a bar down the left, not a tinted box
+            body = []
+            while n < len(lines) and _QUOTE.match(lines[n]):
+                body.append(re.sub(r"^\s{0,3}>\s?", "", lines[n])); n += 1
+            extras.callouts.append(("", "", "\n".join(body).strip("\n")))
             out += ["", _token("C", len(extras.callouts) - 1), ""]
         else:
             out.append(lines[n]); n += 1
@@ -142,8 +198,19 @@ def _mix(foreground: str, background: str, weight: float) -> str:
 
 
 def _signature() -> tuple:
-    return tuple(C[k] for k in ("text", "text_muted", "text_subtle", "accent", "control", "border", "border_strong", "surface",
-                                "info", "success", "warning", "important", "danger"))
+    return tuple(C[k] for k in ("text", "text_muted", "text_subtle", "accent", "accent_hi", "control", "raised", "hover", "border",
+                                "border_strong", "border_hover", "surface", "info", "success", "warning", "important", "danger"))
+
+
+def _scaled(pair: tuple[int, int], style: str) -> tuple[int, int]:
+    """A (above, below) spacing pair for the style; the quiet "thinking" text is set a little tighter."""
+    k = 1.0 if style == "reply" else 0.7
+    return round(pair[0] * k), round(pair[1] * k)
+
+
+def _gap(name: str, style: str) -> str:
+    above, below = _scaled(_SPACING[name], style)
+    return f"margin-top:{above}px;margin-bottom:{below}px"
 
 
 def _math_html(source: str, block: bool, style: str) -> str:
@@ -151,44 +218,148 @@ def _math_html(source: str, block: bool, style: str) -> str:
     if block:
         size = "14px" if style == "thinking" else "17px"
         lines = "<br>".join(html.escape(line) for line in text.split("\n"))
-        return f'<p align="center" style="margin-top:8px;margin-bottom:8px;font-size:{size}"><span style="{_MATH_FONT}">{lines}</span></p>'
+        return f'<p align="center" style="{_gap("math", style)};font-size:{size}"><span style="{_MATH_FONT}">{lines}</span></p>'
     return f'<span style="{_MATH_FONT}">{html.escape(text.replace(chr(10), " "))}</span>'
 
 
+_FIRST_TOP = re.compile(r"margin-top:\s*\d+px")
+_LAST_BOTTOM = re.compile(r"margin-bottom:\s*\d+px(?!.*margin-bottom:)", re.DOTALL)
+
+
+def _trim_edges(markup: str) -> str:
+    """No space above the first block or below the last one: the box or label around the text provides it."""
+    markup = _FIRST_TOP.sub("margin-top:0px", markup, count=1)
+    return _LAST_BOTTOM.sub("margin-bottom:0px", markup, count=1)
+
+
 def _callout_html(kind: str, title: str, body: str, style: str, depth: int) -> str:
+    inner = _trim_edges(_body(body, style, depth + 1)) if body.strip() else ""
+    if kind == "":                                          # a plain quote: a quiet bar, no tint, no title
+        return (f'<table width="100%" cellspacing="0" cellpadding="0" style="{_gap("quote", style)}"><tr>'
+                f'<td style="border-left:3px solid {C["border_hover"]}; padding:2px 0px 2px 14px">'
+                f'<div style="color:{C["text_subtle"]}">{inner}</div></td></tr></table>')
     token, default_title, icon = _CALLOUTS[kind]
     color = C.get(token, C["text_muted"])
     tint = _mix(color, C["surface"], 0.14)
-    inner = _body(body, style, depth + 1) if body.strip() else ""
     heading = html.escape(title or default_title)
-    return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:6px;margin-bottom:6px"><tr>'
+    return (f'<table width="100%" cellspacing="0" cellpadding="0" style="{_gap("callout", style)}"><tr>'
             f'<td width="4" bgcolor="{color}"></td><td bgcolor="{tint}" style="padding:10px 14px">'
-            f'<p style="margin-top:0px;margin-bottom:4px;color:{color}"><b>{icon} {heading}</b></p>{inner}</td></tr></table>')
+            f'<p style="margin-top:0px;margin-bottom:{4 if inner else 0}px;color:{color}"><b>{icon} {heading}</b></p>{inner}</td></tr></table>')
+
+
+# ---- code blocks -------------------------------------------------------------------------------------------------
+
+def _copy_link(payload: str, copied: bool = False) -> str:
+    """The Copy link in a code block's top bar. A link, because that is the one clickable thing a text view offers."""
+    if copied:
+        return (f'<a href="{COPY_SCHEME}{payload}" style="color:{C["success"]};text-decoration:none" title="Copied to the clipboard">'
+                f'\u2713&nbsp;Copied</a>')
+    return (f'<a href="{COPY_SCHEME}{payload}" style="color:{C["text_subtle"]};text-decoration:none" title="Copy this code">'
+            f'\u29c9&nbsp;Copy</a>')
+
+
+def _code_html(info: str, code: str, style: str) -> str:
+    key, label = parse_language(info)
+    code = code.strip("\n")
+    quiet = style == "thinking"
+    size, bar = ("12px", "11px") if quiet else ("13px", "12px")
+    payload = quote(code, safe="")
+    mono = "font-family:'DejaVu Sans Mono','Menlo','Consolas',monospace"
+    return (f'<table width="100%" cellspacing="0" cellpadding="0" border="1" style="{_gap("code", style)};border-collapse:collapse;'
+            f'border-color:{C["border_strong"]};font-style:normal"><tr><td>'
+            f'<table width="100%" cellspacing="0" cellpadding="0"><tr>'
+            f'<td bgcolor="{C["hover"]}" style="padding:6px 14px"><span style="color:{C["text_muted"]};font-size:{bar};font-weight:600">'
+            f'{html.escape(label)}</span></td>'
+            f'<td bgcolor="{C["hover"]}" align="right" style="padding:6px 14px"><span style="font-size:{bar}">{_copy_link(payload)}</span></td></tr>'
+            f'<tr><td colspan="2" bgcolor="{C["control"]}" style="padding:12px 16px">'
+            f'<pre style="margin:0;white-space:pre-wrap;line-height:135%"><span style="{mono};font-size:{size};color:{C["text"]};font-style:normal">'
+            f'{highlight_html(code, key)}</span></pre></td></tr></table></td></tr></table>')
+
+
+def mark_copied(markup: str, code: str) -> str:
+    """Show "Copied" on the Copy link of this code (the cached HTML itself never changes)."""
+    payload = quote(code, safe="")
+    return markup.replace(_copy_link(payload), _copy_link(payload, copied=True))
+
+
+# ---- styling Qt's HTML -------------------------------------------------------------------------------------------
+
+_HEADING = re.compile(r'<h([1-6]) style="([^"]*)">\s*<span style="[^"]*">(.*?)</span></h\1>', re.DOTALL)
+_PARAGRAPH = re.compile(r'(<p style=" )margin-top:6px; margin-bottom:6px;')        # Qt's ordinary paragraph; code and table cells use 0
+_LIST = re.compile(r'<(ul|ol) style="margin-top:\s*\d+px; margin-bottom:\s*\d+px;([^"]*?)-qt-list-indent:\s*(\d+);')
+_ITEM = re.compile(r'(<li\b[^>]*? style=" )margin-top:\s*\d+px; margin-bottom:\s*\d+px;')
+_TABLE = re.compile(r"<table\b[^>]*>.*?</table>", re.DOTALL)
+_ROW = re.compile(r"<tr>.*?</tr>", re.DOTALL)
+_ZERO_MARGINS = re.compile(r"margin-top:\s*\d+px; margin-bottom:\s*\d+px;")
+_HR = re.compile(r"<hr\s*/?>")
+
+
+def _rule_html(style: str, *, spacing: str | None = None, color: str | None = None) -> str:
+    """A thin horizontal line. ``<hr>`` would run edge to edge in bright white, so it is drawn as a one-pixel table."""
+    return (f'<table width="100%" cellspacing="0" cellpadding="0" style="{spacing or _gap("rule", style)}"><tr>'
+            f'<td bgcolor="{color or C["border_strong"]}"><p style="margin:0;font-size:1px;line-height:1px">&nbsp;</p></td></tr></table>')
+
+
+def _heading_html(match: re.Match, style: str) -> str:
+    level = int(match.group(1))
+    above, below = _scaled(_SPACING["heading"][level], style)
+    color = C["text"] if level <= 4 else C["text_subtle"]
+    ruled = level in _RULED and style == "reply"
+    heading = (f'<h{level} style="margin-top:{above}px; margin-bottom:{3 if ruled else below}px; margin-left:0px; margin-right:0px;">'
+               f'<span style="font-size:{_HEADINGS[style][level]}; font-weight:700; color:{color}">{match.group(3)}</span></h{level}>')
+    if ruled:
+        heading += _rule_html(style, spacing=f"margin-top:2px;margin-bottom:{below + 2}px", color=C["border"])
+    return heading
+
+
+def _table_html(markup: str, style: str) -> str:
+    """Tables: a header row that stands apart, even padding, and space above and below."""
+    pad = 5 if style == "thinking" else 7
+    opening = (f'<table border="1" cellspacing="0" cellpadding="{pad}" style="{_gap("table", style)};'
+               f'border-collapse:collapse; border-color:{C["border_strong"]};">')
+    markup = _ZERO_MARGINS.sub("margin-top:0px; margin-bottom:0px;", markup)        # padding does the spacing, not paragraph margins
+    first = _ROW.search(markup)
+    if first:
+        header = re.sub(r"<td(?=[\s>])", f'<td bgcolor="{C["raised"]}"', first.group(0))          # one pass: <td> and <td align=...> alike
+        markup = markup[:first.start()] + header + markup[first.end():]
+    return opening + markup[markup.index(">") + 1:]
+
+
+def _list_html(match: re.Match, style: str) -> str:
+    nested = int(match.group(3)) > 1
+    above, below = _scaled(_SPACING["nested_list" if nested else "list"], style)
+    return f'<{match.group(1)} style="margin-top:{above}px; margin-bottom:{below}px;{match.group(2)}-qt-list-indent: {match.group(3)};'
 
 
 def _style(body: str, style: str) -> str:
-    blocks: list[str] = []
+    kept: list[str] = []
 
-    def stash_code(match: re.Match) -> str:
-        blocks.append(f'<table width="100%" cellspacing="0" cellpadding="10" style="background-color:{C["control"]};'
-                      f' border:1px solid {C["border"]}; font-style:normal"><tr><td>{match.group(0)}</td></tr></table>')
-        return f"@@CODE{len(blocks) - 1}@@"
+    def keep(markup: str) -> str:
+        kept.append(markup)
+        return f"@@KEEP{len(kept) - 1}@@"
 
-    body = _PRE_RUN.sub(stash_code, body)
-    for name, size in _HEADINGS[style].items():
-        body = body.replace(f"font-size:{name};", f"font-size:{size};")
+    def old_code(match: re.Match) -> str:                   # a <pre> Qt still produced (fenced code is handled before Qt sees it)
+        text = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"</pre>\s*<pre\b[^>]*>", "\n", match.group(0))))
+        return keep(_code_html("", text, style))
+
+    body = _PRE_RUN.sub(old_code, body)
+    body = _TABLE.sub(lambda m: keep(_table_html(m.group(0), style)), body)
+    body = _HR.sub(lambda m: keep(_rule_html(style)), body)
+    body = _HEADING.sub(lambda m: keep(_heading_html(m, style)), body)
+    body = _PARAGRAPH.sub(lambda m: m.group(1) + _gap("paragraph", style) + ";", body)
+    body = _LIST.sub(lambda m: _list_html(m, style), body)
+    body = _ITEM.sub(lambda m: m.group(1) + _gap("item", style) + ";", body)
     body = body.replace("font-family:'monospace';", f"font-family:'monospace'; background-color:{C['control']}; font-style:normal;")
     body = body.replace("color:#0000ff;", f"color:{C['accent']};")
-    body = body.replace('<table border="1" style=" border-collapse:collapse;" cellpadding="4">',
-                        f'<table border="1" cellspacing="0" cellpadding="6" style="border-collapse:collapse; border-color:{C["border_strong"]};">')
-    for n, block in enumerate(blocks):
-        body = body.replace(f"@@CODE{n}@@", block)
+    for n, markup in enumerate(kept):
+        body = body.replace(f"@@KEEP{n}@@", markup)
     return body
 
 
 def _body(text: str, style: str, depth: int = 0) -> str:
     """The themed HTML for markdown text, without its outer wrapper (callouts render their contents with this)."""
     extras = _Extras()
+    text = _extract_code(text, extras)
     document = QTextDocument()
     document.setMarkdown(prepare(text, extras, allow_callouts=depth < 2), QTextDocument.MarkdownFeature.MarkdownDialectGitHub)
     match = re.search(r"<body[^>]*>(.*)</body>", document.toHtml(), re.DOTALL)
@@ -196,10 +367,12 @@ def _body(text: str, style: str, depth: int = 0) -> str:
 
     def block(m: re.Match) -> str:
         n = int(m.group(2))
+        if m.group(1) == "K": return _code_html(*extras.code[n], style)
         return _callout_html(*extras.callouts[n], style, depth) if m.group(1) == "C" else _math_html(extras.block[n], True, style)
 
     def anything(m: re.Match) -> str:                       # placeholders that did not end up alone in a paragraph (inside a list, say)
         n = int(m.group(2))
+        if m.group(1) == "K": return _code_html(*extras.code[n], style)
         if m.group(1) == "C": return _callout_html(*extras.callouts[n], style, depth)
         return _math_html(extras.block[n] if m.group(1) == "B" else extras.inline[n], False, style)
 
@@ -208,7 +381,7 @@ def _body(text: str, style: str, depth: int = 0) -> str:
 
 @lru_cache(maxsize=256)
 def _render(text: str, signature: tuple, style: str) -> str:
-    inner = _body(text, style)
+    inner = _FIRST_TOP.sub("margin-top:0px", _body(text, style), count=1)      # the label above the reply provides the space
     if style == "thinking":
         wrap = f"color:{C['text_muted']}; font-size:12px; line-height:140%; margin-left:14px; font-style:italic"
     else:

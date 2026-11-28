@@ -50,7 +50,7 @@ This runs a set of numerical tests: gradient checks (finite-difference compariso
 
 ### Desktop GUI
 
-Trance LLM provides streaming chat, persistent local conversations, sequential model comparison, and a training dashboard with checkpointed stopping and resume. It can also chat with GGUF models through the llama.cpp runtime (an optional download from github.com; nothing else in the app uses the network). Setup and usage are described in [gui/README.md](gui/README.md).
+Trance LLM provides streaming chat, persistent local conversations, sequential model comparison, and a training dashboard with checkpointed stopping and resume. It can also chat with GGUF models through the llama.cpp runtime (an optional download from github.com). The Find models page can also search and download GGUF models from huggingface.co. Nothing else in the app uses the network, and neither of these does anything until you click. Setup and usage are described in [gui/README.md](gui/README.md).
 
 ```bash
 ./tools/setup_gui.sh

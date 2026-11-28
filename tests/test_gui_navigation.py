@@ -75,7 +75,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(w.windowTitle(),APP_NAME)
         self.assertEqual([s.text() for s in w.sections],["Chat","Train","More"])
         self.assertEqual({page:nav.text() for page,nav in w.nav.items()},
-                         {2:"Train",3:"Configs",1:"Compare",5:"Settings",6:"Runtimes",4:"Documentation"})
+                         {2:"Train",3:"Configs",1:"Compare",5:"Settings",7:"My models",8:"Find models",6:"Runtimes",4:"Documentation"})
         self.assertTrue(w.sections[0].isChecked())
         click(w.sections[1])                      # a section opens its page immediately
         self.assertEqual((w.pages.currentIndex(),w.section_stack.currentIndex()),(2,1))
@@ -100,7 +100,7 @@ class ChatNavigationTests(unittest.TestCase):
         click(w.sections[0]);click(w.sections[1]);self.assertEqual(w.pages.currentIndex(),1)  # Train remembers Compare
         train_panel=w.section_stack.widget(1);more_panel=w.section_stack.widget(2)
         self.assertIn(w.nav[1],train_panel.findChildren(QPushButton))
-        self.assertEqual([b.text() for b in more_panel.findChildren(QPushButton)],["Settings","Runtimes","Documentation"])
+        self.assertEqual([b.text() for b in more_panel.findChildren(QPushButton)],["Settings","My models","Find models","Runtimes","Documentation"])
         click(w.sections[2]);click(w.nav[6]);self.assertEqual(w.pages.currentIndex(),6)
         self.assertIs(w.pages.currentWidget(),w.runtimes_page)
 

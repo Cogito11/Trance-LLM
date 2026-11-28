@@ -8,7 +8,9 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
+from . import APP_VERSION
 from .theme import PALETTES, PALETTE_INFO
+from .version import install_description
 from .widgets import NoWheelComboBox
 
 
@@ -299,13 +301,19 @@ class DefaultModelCard(QFrame):
         self.combo.blockSignals(False)
 
 
-def _scrolling_page(page: QWidget, title: str) -> QVBoxLayout:
-    """Give a page the standard scrolling form layout with its title; returns the layout to fill."""
+def _scrolling_page(page: QWidget, title: str, trailing: QWidget | None = None) -> QVBoxLayout:
+    """Give a page the standard scrolling form layout with its title; returns the layout to fill.
+    ``trailing`` is an optional widget shown at the right end of the title row."""
     outer = QVBoxLayout(page); outer.setContentsMargins(0, 0, 0, 0)
     scroll = QScrollArea(); scroll.setObjectName("formScroll"); scroll.setWidgetResizable(True); outer.addWidget(scroll)
     content = QWidget(); scroll.setWidget(content)
     layout = QVBoxLayout(content); layout.setContentsMargins(30, 28, 30, 24); layout.setSpacing(14)
-    heading = QLabel(title); heading.setObjectName("title"); layout.addWidget(heading)
+    heading = QLabel(title); heading.setObjectName("title")
+    if trailing is None:
+        layout.addWidget(heading)
+    else:
+        row = QHBoxLayout(); row.setSpacing(12); row.addWidget(heading, 1); row.addWidget(trailing, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(row)
     return layout
 
 
@@ -316,7 +324,11 @@ class SettingsPage(QWidget):
 
     def __init__(self, current: str = "teal", parent=None):
         super().__init__(parent)
-        layout = _scrolling_page(self, "Settings")
+        self.version_badge = QLabel(f"Version {APP_VERSION}"); self.version_badge.setObjectName("badge")
+        self.version_badge.setAccessibleName(f"Trance LLM version {APP_VERSION}")
+        layout = _scrolling_page(self, "Settings", self.version_badge)
+        self.version_info = QLabel(install_description()); self.version_info.setObjectName("muted")
+        self.version_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); layout.addWidget(self.version_info)
         eyebrow = QLabel("APPEARANCE"); eyebrow.setObjectName("eyebrow"); layout.addWidget(eyebrow)
         intro = QLabel("Choose a color theme. It applies immediately and is remembered next time."); intro.setObjectName("muted"); intro.setWordWrap(True)
         layout.addWidget(intro)

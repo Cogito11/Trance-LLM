@@ -19,7 +19,9 @@ _SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<
 _STRING, _ARRAY = 8, 9
 FILE_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K", 11: "Q3_K_S",
               12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 32: "BF16"}
-_WANTED = {"general.architecture", "general.name", "general.file_type", "general.size_label"}
+_WANTED = {"general.architecture", "general.name", "general.file_type", "general.size_label", "general.license", "general.finetune",
+           "general.quantized_by", "general.organization"}
+_ARCH_SUFFIXES = (".context_length", ".block_count", ".embedding_length", ".attention.head_count", ".expert_count")   # per-architecture keys
 _SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 
@@ -65,7 +67,7 @@ def read_gguf_info(path: Path) -> dict:
             head = _read(f, 24)
             if head[:4] != MAGIC:
                 raise ValueError("Not a GGUF file")
-            version, _tensors, count = struct.unpack("<IQQ", head[4:])
+            version, tensors, count = struct.unpack("<IQQ", head[4:])
             if version not in (2, 3) or count > 100_000:
                 raise ValueError(f"Unsupported GGUF version {version}")
             for _ in range(count):
@@ -74,7 +76,7 @@ def read_gguf_info(path: Path) -> dict:
                     break
                 (kind,) = struct.unpack("<I", _read(f, 4))
                 value = _value(f, kind)
-                if key in _WANTED or key.endswith(".context_length"):
+                if key in _WANTED or key.endswith(_ARCH_SUFFIXES):
                     meta[key] = value
     except (OSError, struct.error) as error:
         raise ValueError(f"Cannot read GGUF file: {error}") from error
@@ -86,7 +88,13 @@ def read_gguf_info(path: Path) -> dict:
     return {"path": str(path), "name": path.name, "title": meta.get("general.name") or path.stem, "kind": "gguf",
             "architecture": architecture, "context_length": int(meta.get(f"{architecture}.context_length") or 0),
             "quantization": FILE_TYPES.get(meta.get("general.file_type")), "size_label": meta.get("general.size_label"),
-            "size_bytes": path.stat().st_size, "parameters": 0}
+            "size_bytes": path.stat().st_size, "parameters": 0,
+            # more detail for the My models page
+            "gguf_version": version, "tensor_count": tensors, "layers": int(meta.get(f"{architecture}.block_count") or 0),
+            "width": int(meta.get(f"{architecture}.embedding_length") or 0), "heads": int(meta.get(f"{architecture}.attention.head_count") or 0),
+            "experts": int(meta.get(f"{architecture}.expert_count") or 0), "license": meta.get("general.license") or "",
+            "finetune": meta.get("general.finetune") or "", "quantized_by": meta.get("general.quantized_by") or "",
+            "organization": meta.get("general.organization") or ""}
 
 
 def _skip(m, pos: int, kind: int) -> int:
@@ -165,7 +173,9 @@ def discover_gguf(folders: list[Path] | None = None, *, limit: int = 300, max_de
                         if (part and int(part.group(1)) != 1) or real in seen:
                             continue
                         seen.add(real)
-                        found.append(read_gguf_info(Path(entry.path)))
+                        info = read_gguf_info(Path(entry.path))
+                        info["listed_path"], info["folder"] = entry.path, str(folder)   # where it was found (the real path can be a cache blob)
+                        found.append(info)
                 except (OSError, ValueError):
                     continue
     return sorted(found, key=lambda m: m["title"].lower())
