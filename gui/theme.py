@@ -1,18 +1,26 @@
 """Single source of truth for the desktop app's colors and stylesheet.
 
-A near-black blue base with one primary accent and one secondary accent.
-Change a value in COLORS and the whole app follows; widgets read colors
-from COLORS at paint time, never from literals.
+Every color the app shows is a token in COLORS, and a palette is a *complete* set of those tokens: surfaces, lines,
+text, accents, status colors, text selection, the dimmed backdrop behind pop-ups and the arrow icons. Switching
+palette replaces all of them, so a palette can be dark or light and the whole app follows. Widgets read colors from
+COLORS at paint time, never from literals.
+
+Teal, Indigo and Amber share one near-black blue base and differ in their accents; Black and White are neutral,
+true dark and light modes.
 """
 from __future__ import annotations
 
 from pathlib import Path
 
-COLORS = {
+# The near-black blue base shared by the colored themes.
+_NAVY = {
     # Surfaces, darkest to lightest
     "base": "#070b14",
     "surface": "#0e1624",
     "raised": "#141e30",
+    "table_header": "#141e30",
+    # Extra CSS for table and code-block borders. Qt bevels them by default, which vanishes on white.
+    "table_edge": "",
     "control": "#101a2a",
     "hover": "#1b2840",
     "pressed": "#233453",
@@ -25,52 +33,94 @@ COLORS = {
     "text_muted": "#8294ab",
     "text_subtle": "#9db0c9",
     "text_disabled": "#4f6079",
-    # Accent: one primary color, one secondary used for data and the wordmark
-    "accent": "#4fd1c5",
-    "accent_hi": "#7ae0d6",
-    "accent_2": "#7da2ff",
-    "accent_wash": "rgba(79, 209, 197, 0.10)",
-    "selected_bg": "#0f2b2c",
-    "on_accent": "#04201d",
-    "accent_disabled": "#1b4543",
-    "accent_disabled_text": "#6c9390",
-    # Status and callout colors (shared by every palette)
+    # Status and callout colors (also used for syntax colouring in code blocks)
     "danger": "#f87171",
     "info": "#5ea4ff",
     "success": "#4ade9a",
     "warning": "#f2b45a",
     "important": "#a78bfa",
-    # Text selection
+    # Text selection, and the dimmed backdrop behind pop-ups
     "selection": "#2b4a7a",
+    "selection_text": "#ffffff",
+    "overlay": "rgba(3, 6, 12, 0.68)",
+    # Which arrow icons (gui/assets/arrow_*<suffix>.svg) read well on this palette's controls
+    "arrows": "",
 }
 
-C = COLORS
+_TEAL = {
+    "accent": "#4fd1c5", "accent_hi": "#7ae0d6", "accent_2": "#7da2ff",
+    "accent_wash": "rgba(79, 209, 197, 0.10)", "selected_bg": "#0f2b2c", "on_accent": "#04201d",
+    "accent_disabled": "#1b4543", "accent_disabled_text": "#6c9390",
+}
+_INDIGO = {
+    "accent": "#8b9bff", "accent_hi": "#aab5ff", "accent_2": "#4fd1c5",
+    "accent_wash": "rgba(139, 155, 255, 0.12)", "selected_bg": "#1a2146", "on_accent": "#0b1030",
+    "accent_disabled": "#2a3166", "accent_disabled_text": "#8089b8",
+}
+_AMBER = {
+    "accent": "#f2b45a", "accent_hi": "#f7c97f", "accent_2": "#6aa9ff",
+    "accent_wash": "rgba(242, 180, 90, 0.10)", "selected_bg": "#2b2110", "on_accent": "#241705",
+    "accent_disabled": "#4a3a1d", "accent_disabled_text": "#9a8760",
+}
 
-# Palettes only differ in the accent tokens; surfaces and text stay shared.
+# Black and White carry no hue: the interface is grayscale and only status colors (ready, busy, errors, code
+# syntax) stay colored, so they remain readable. "status_ok" and "status_busy" are the dots and badges that say
+# whether the engine is ready or working; the colored themes simply reuse their accents for them.
+_BLACK = {
+    "base": "#000000", "surface": "#0a0a0a", "raised": "#141414", "table_header": "#141414", "table_edge": "", "control": "#0e0e0e",
+    "hover": "#1c1c1c", "pressed": "#282828",
+    "border": "#202020", "border_strong": "#333333", "border_hover": "#666666",
+    "text": "#f5f5f5", "text_muted": "#8c8c8c", "text_subtle": "#b8b8b8", "text_disabled": "#5a5a5a",
+    "accent": "#ffffff", "accent_hi": "#d6d6d6", "accent_2": "#9e9e9e",
+    "accent_wash": "rgba(255, 255, 255, 0.08)", "selected_bg": "#1f1f1f", "on_accent": "#000000",
+    "accent_disabled": "#2b2b2b", "accent_disabled_text": "#6e6e6e",
+    "danger": "#ff6b6b", "info": "#6cb0ff", "success": "#4ade80", "warning": "#f5b84c", "important": "#b69cff",
+    "selection": "#4a4a4a", "selection_text": "#ffffff", "overlay": "rgba(0, 0, 0, 0.72)", "arrows": "_gray",
+    "status_ok": "#4ade80", "status_busy": "#6cb0ff",
+}
+_WHITE = {
+    "base": "#ffffff", "surface": "#f6f6f6", "raised": "#ffffff", "table_header": "#efefef", "table_edge": "border-style:solid;", "control": "#efefef",
+    "hover": "#e8e8e8", "pressed": "#dcdcdc",
+    "border": "#e3e3e3", "border_strong": "#d0d0d0", "border_hover": "#9a9a9a",
+    "text": "#111111", "text_muted": "#6b6b6b", "text_subtle": "#444444", "text_disabled": "#a8a8a8",
+    "accent": "#111111", "accent_hi": "#3a3a3a", "accent_2": "#7a7a7a",
+    "accent_wash": "rgba(0, 0, 0, 0.06)", "selected_bg": "#e6e6e6", "on_accent": "#ffffff",
+    "accent_disabled": "#c9c9c9", "accent_disabled_text": "#8e8e8e",
+    "danger": "#c0261b", "info": "#1862c4", "success": "#176f36", "warning": "#a04a08", "important": "#6d28d9",
+    "selection": "#cfcfcf", "selection_text": "#111111", "overlay": "rgba(17, 17, 17, 0.38)", "arrows": "_ink",
+    "status_ok": "#15803d", "status_busy": "#1a6fd4",
+}
+
+
+def _complete(palette: dict) -> dict:
+    """Fill the tokens a palette leaves out: the status dots follow the accents unless the palette says otherwise."""
+    return {**palette, "status_ok": palette.get("status_ok", palette["accent"]),
+            "status_busy": palette.get("status_busy", palette["accent_2"])}
+
+
+# Every palette is a full set of tokens. To add a theme, add an entry here and to PALETTE_INFO; a card for it
+# appears on the Settings page.
 PALETTES = {
-    "teal": {
-        "accent": "#4fd1c5", "accent_hi": "#7ae0d6", "accent_2": "#7da2ff",
-        "accent_wash": "rgba(79, 209, 197, 0.10)", "selected_bg": "#0f2b2c", "on_accent": "#04201d",
-        "accent_disabled": "#1b4543", "accent_disabled_text": "#6c9390",
-    },
-    "indigo": {
-        "accent": "#8b9bff", "accent_hi": "#aab5ff", "accent_2": "#4fd1c5",
-        "accent_wash": "rgba(139, 155, 255, 0.12)", "selected_bg": "#1a2146", "on_accent": "#0b1030",
-        "accent_disabled": "#2a3166", "accent_disabled_text": "#8089b8",
-    },
-    "amber": {
-        "accent": "#f2b45a", "accent_hi": "#f7c97f", "accent_2": "#6aa9ff",
-        "accent_wash": "rgba(242, 180, 90, 0.10)", "selected_bg": "#2b2110", "on_accent": "#241705",
-        "accent_disabled": "#4a3a1d", "accent_disabled_text": "#9a8760",
-    },
+    "teal": _complete({**_NAVY, **_TEAL}),
+    "indigo": _complete({**_NAVY, **_INDIGO}),
+    "amber": _complete({**_NAVY, **_AMBER}),
+    "black": _complete(_BLACK),
+    "white": _complete(_WHITE),
 }
 PALETTE_INFO = {
     "teal": ("Teal", "Calm and cool. The default."),
     "indigo": ("Indigo", "Cooler and a little more formal."),
     "amber": ("Amber", "Warm and distinctive."),
+    "black": ("Black", "Dark mode. True black with white accents."),
+    "white": ("White", "Light mode. Clean white with black accents."),
 }
 DEFAULT_PALETTE = "teal"
 ASSETS = Path(__file__).resolve().parent / "assets"
+
+# The live colors. apply_palette() rewrites them in place, so `from .theme import COLORS as C` always sees the
+# current theme.
+COLORS = dict(PALETTES[DEFAULT_PALETTE])
+C = COLORS
 
 
 def _url(name: str) -> str:
@@ -80,8 +130,8 @@ def _url(name: str) -> str:
 
 def build_stylesheet() -> str:
     c = dict(C)
-    c["arrow_down"] = _url("arrow_down.svg")
-    c["arrow_up"] = _url("arrow_up.svg")
+    c["arrow_down"] = _url(f"arrow_down{C['arrows']}.svg")
+    c["arrow_up"] = _url(f"arrow_up{C['arrows']}.svg")
     c["grad_progress"] = ("qlineargradient(x1:0,y1:0,x2:1,y2:0,"
                           f"stop:0 {C['accent']},stop:1 {C['accent_2']})")
     return _TEMPLATE.format(**c)
@@ -127,9 +177,10 @@ QPushButton#dropdown:focus {{ border-color: {accent}; }}
 QPushButton#dropdown:disabled {{ background: {control}; border-color: {border}; }}
 QPushButton#menuButton {{ padding: 0px; font-size: 20px; font-weight: 700; color: {text_subtle}; }}
 QPushButton#menuButton:hover {{ color: {text}; }}
+QPushButton#paneToggle {{ padding: 0px; }}
 QPushButton#iconButton {{ background: transparent; border: none; border-radius: 7px; padding: 0px; color: {text_muted}; font-size: 14px; }}
 QPushButton#iconButton:hover {{ background: {hover}; color: {text}; }}
-QFrame#modalOverlay {{ background: rgba(3, 6, 12, 0.68); border: none; }}
+QFrame#modalOverlay {{ background: {overlay}; border: none; }}
 QFrame#modalCard {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 14px; }}
 QLabel#modalTitle {{ font-size: 17px; font-weight: 700; }}
 QListWidget#modelList::item {{ padding: 0px; }}
@@ -155,7 +206,7 @@ QMenu::item {{ padding: 8px 28px 8px 14px; margin: 1px 0px; border-radius: 6px; 
 QMenu::item:selected {{ background: {hover}; color: {text}; }}
 QMenu::item:disabled {{ color: {text_disabled}; }}
 QMenu::separator {{ height: 1px; background: {border}; margin: 5px 8px; }}
-QPlainTextEdit, QTextBrowser {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 7px; padding: 10px; selection-background-color: {selection}; }}
+QPlainTextEdit, QTextBrowser {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 7px; padding: 10px; selection-background-color: {selection}; selection-color: {selection_text}; }}
 QTextBrowser#transcript {{ background: {base}; border: none; padding: 0; }}
 QTextBrowser#articleReader {{ background: {surface}; border: 1px solid {border_strong}; padding: 18px; font-size: 14px; }}
 QTabWidget::pane {{ border: 1px solid {border_strong}; border-radius: 6px; }}
@@ -208,7 +259,7 @@ QFrame#segBar {{ background: {control}; border: 1px solid {border}; border-radiu
 QPushButton#seg {{ background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 7px 4px; color: {text_muted}; font-weight: 600; font-size: 12px; }}
 QPushButton#seg:hover {{ color: {text}; }}
 QPushButton#seg:checked {{ background: {raised}; border: 1px solid {border_strong}; color: {accent}; }}
-QPushButton#seg[running="true"] {{ color: {accent_2}; }}
+QPushButton#seg[running="true"] {{ color: {status_busy}; }}
 QFrame#sidebarRule {{ background: {border}; border: none; }}
 QWidget#sidebarPanel, QStackedWidget#sectionStack {{ background: transparent; }}
 QPushButton#ghost {{ background: transparent; border: 1px solid transparent; border-radius: 7px; color: {text_muted}; text-align: left; padding: 7px 10px; font-size: 12px; }}
@@ -221,8 +272,8 @@ QFrame#statusCard {{ background: {control}; border: 1px solid {border}; border-r
 QLabel#statusTitle {{ font-weight: 600; font-size: 12px; }}
 QLabel#statusModel {{ color: {text_subtle}; font-size: 11px; }}
 QLabel#statusDot {{ font-size: 11px; color: {text_disabled}; }}
-QLabel#statusDot[state="ok"] {{ color: {accent}; }}
-QLabel#statusDot[state="busy"] {{ color: {accent_2}; }}
+QLabel#statusDot[state="ok"] {{ color: {status_ok}; }}
+QLabel#statusDot[state="busy"] {{ color: {status_busy}; }}
 QLabel#statusDot[state="error"] {{ color: {danger}; }}
 QScrollBar:vertical {{ background: transparent; width: 9px; }}
 QScrollBar::handle:vertical {{ background: {border_strong}; border-radius: 4px; min-height: 24px; }}
@@ -234,6 +285,29 @@ QScrollBar::handle:horizontal:hover {{ background: {border_hover}; }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 """
+
+def build_palette():
+    """A Qt palette made from the current colors.
+
+    The style sheet paints almost everything, but text selection in a line edit, placeholder text, the controls in
+    Qt's own dialogs and anything else it does not mention take their colors from the palette, so it follows the
+    theme too (otherwise a dark theme keeps the light default and a light one keeps the dark).
+
+    Link colors are deliberately left alone: Qt writes them into the HTML it produces, and gui/markdown.py finds and
+    replaces its default blue with the accent.
+    """
+    from PySide6.QtGui import QColor, QPalette
+    role, group = QPalette.ColorRole, QPalette.ColorGroup
+    palette = QPalette()
+    for r, token in ((role.Window, "base"), (role.WindowText, "text"), (role.Base, "surface"), (role.AlternateBase, "raised"),
+                     (role.Text, "text"), (role.Button, "raised"), (role.ButtonText, "text"), (role.BrightText, "text"),
+                     (role.ToolTipBase, "raised"), (role.ToolTipText, "text"), (role.PlaceholderText, "text_muted"),
+                     (role.Highlight, "selection"), (role.HighlightedText, "selection_text")):
+        palette.setColor(r, QColor(C[token]))
+    for r in (role.WindowText, role.Text, role.ButtonText):
+        palette.setColor(group.Disabled, r, QColor(C["text_disabled"]))
+    return palette
+
 
 def apply_palette(name: str) -> str:
     """Switch the shared COLORS to a palette and return the matching stylesheet."""

@@ -265,7 +265,7 @@ def _code_html(info: str, code: str, style: str) -> str:
     size, bar = ("12px", "11px") if quiet else ("13px", "12px")
     payload = quote(code, safe="")
     mono = "font-family:'DejaVu Sans Mono','Menlo','Consolas',monospace"
-    return (f'<table width="100%" cellspacing="0" cellpadding="0" border="1" style="{_gap("code", style)};border-collapse:collapse;'
+    return (f'<table width="100%" cellspacing="0" cellpadding="0" border="1" style="{_gap("code", style)};border-collapse:collapse;{C["table_edge"]}'
             f'border-color:{C["border_strong"]};font-style:normal"><tr><td>'
             f'<table width="100%" cellspacing="0" cellpadding="0"><tr>'
             f'<td bgcolor="{C["hover"]}" style="padding:6px 14px"><span style="color:{C["text_muted"]};font-size:{bar};font-weight:600">'
@@ -316,11 +316,11 @@ def _table_html(markup: str, style: str) -> str:
     """Tables: a header row that stands apart, even padding, and space above and below."""
     pad = 5 if style == "thinking" else 7
     opening = (f'<table border="1" cellspacing="0" cellpadding="{pad}" style="{_gap("table", style)};'
-               f'border-collapse:collapse; border-color:{C["border_strong"]};">')
+               f'border-collapse:collapse; {C["table_edge"]} border-color:{C["border_strong"]};">')
     markup = _ZERO_MARGINS.sub("margin-top:0px; margin-bottom:0px;", markup)        # padding does the spacing, not paragraph margins
     first = _ROW.search(markup)
     if first:
-        header = re.sub(r"<td(?=[\s>])", f'<td bgcolor="{C["raised"]}"', first.group(0))          # one pass: <td> and <td align=...> alike
+        header = re.sub(r"<td(?=[\s>])", f'<td bgcolor="{C["table_header"]}"', first.group(0))          # one pass: <td> and <td align=...> alike
         markup = markup[:first.start()] + header + markup[first.end():]
     return opening + markup[markup.index(">") + 1:]
 

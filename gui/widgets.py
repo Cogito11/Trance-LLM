@@ -7,8 +7,8 @@ from urllib.parse import unquote
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPointF, QRect, QRectF, QSize
 from PySide6.QtGui import QColor, QCursor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QComboBox, QListWidget, QPlainTextEdit, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
-                               QTextBrowser, QWidget)
+from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QListWidget, QPlainTextEdit, QPushButton, QSizePolicy,
+                               QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QWidget)
 
 from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
 from .theme import STYLE, COLORS as C  # STYLE re-exported for existing imports
@@ -175,6 +175,131 @@ class DropdownButton(QPushButton):
         painter.setPen(QPen(QColor(C["text_disabled"] if not self.isEnabled() else C["text_muted"]), 1.6,
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.drawPolyline([QPointF(cx - 4, cy - 2), QPointF(cx, cy + 2), QPointF(cx + 4, cy - 2)])
+
+
+class PaneToggle(QPushButton):
+    """The button that hides or shows a side panel.
+
+    Its icon is a miniature window with the panel drawn down one side: the panel is filled while it is showing and
+    left as an outline while it is hidden. It is painted, in the theme's colors, rather than set as text or an image.
+    """
+
+    def __init__(self, side: str, parent=None):
+        super().__init__(parent)
+        assert side in ("left", "right")
+        self.side, self._open = side, True
+        self.setObjectName("paneToggle")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(38, 38)                  # the same height as the other buttons in the chat header
+
+    def set_open(self, open_: bool):
+        self._open = open_
+        self.update()
+
+    def is_open(self) -> bool:
+        return self._open
+
+    def paintEvent(self, event):
+        super().paintEvent(event)                  # the style sheet draws the box; the icon goes on top
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = QColor(C["text_disabled"] if not self.isEnabled() else C["text"] if self.underMouse() else C["text_subtle"])
+        frame = QRectF(0, 0, 18, 14); frame.moveCenter(QRectF(self.rect()).center())
+        pane = QRectF(frame.left() if self.side == "left" else frame.right() - 6, frame.top(), 6, frame.height())
+        if self._open:
+            fill = QColor(color); fill.setAlpha(110)
+            painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(fill)
+            clip = QPainterPath(); clip.addRoundedRect(frame, 3, 3)
+            painter.save(); painter.setClipPath(clip); painter.drawRect(pane); painter.restore()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(color, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.drawRoundedRect(frame, 3, 3)
+        edge = pane.right() if self.side == "left" else pane.left()
+        painter.drawLine(QPointF(edge, frame.top()), QPointF(edge, frame.bottom()))
+
+
+class PageStack(QStackedWidget):
+    """A stack of pages that is only as wide as the page being shown needs.
+
+    QStackedWidget asks for the width of its widest page, so the widest page (Training) kept every other page, and the
+    whole window, from getting any narrower. Only the current page counts here, and the size is asked for again
+    whenever the page changes. `resized` lets the window re-fit anything that depends on how much room the page has.
+    """
+    resized = Signal()
+    MIN_WIDTH = 420                                # no page is squeezed narrower than this, however little it asks for
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._floors = {}
+        self.currentChanged.connect(lambda _index: self.updateGeometry())
+
+    def set_floor(self, page: QWidget, width: int):
+        """A page that scrolls, or was laid out for a wide window, asks for next to nothing; this is the least it is given."""
+        self._floors[page] = width
+
+    def minimumSizeHint(self) -> QSize:
+        page = self.currentWidget()
+        if page is None: return super().minimumSizeHint()
+        hint = page.minimumSizeHint().expandedTo(page.minimumSize()).boundedTo(page.maximumSize())
+        return QSize(max(hint.width(), self.MIN_WIDTH, self._floors.get(page, 0)), hint.height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.resized.emit()
+
+
+class ReflowGrid(QGridLayout):
+    """A grid whose minimum width is what its *stacked* arrangement needs, whichever arrangement it is in right now.
+
+    A row that reflows reports the width of the arrangement it currently has. That made the window's minimum depend on
+    its history: asked to jump straight to half the screen (as snapping does), the window was held at the minimum of
+    the wide arrangement, and only afterwards found it could have been narrower. `floor` returns the narrow minimum.
+    """
+    def __init__(self, floor, parent=None):
+        super().__init__(parent)
+        self._floor = floor
+
+    def minimumSize(self) -> QSize:
+        size = super().minimumSize()
+        return QSize(min(size.width(), self._floor()), size.height())
+
+
+class ReflowRow(QWidget):
+    """A row of buttons with one group at each end. When the row is too narrow for both groups, they stack.
+
+    The first group stays at the left, the second moves to a line of its own at the right. Left as one row, a page's
+    buttons would set how narrow the whole window can get. The row flips to stacked as soon as the two groups no longer
+    fit side by side, so the window is free to keep shrinking, and back to one row once there is room for it again.
+    """
+    HYSTERESIS = 24
+
+    def __init__(self, start, end, parent=None, *, spacing: int = 16):
+        super().__init__(parent)
+        self.start, self.end, self._stacked = QHBoxLayout(), QHBoxLayout(), False
+        self.start.setSpacing(spacing); self.end.setSpacing(spacing)
+        for widget in start: self.start.addWidget(widget)
+        for widget in end: self.end.addWidget(widget)
+        self.grid = ReflowGrid(lambda: max(self.start.minimumSize().width(), self.end.minimumSize().width()), self); self.grid.setContentsMargins(0, 0, 0, 0); self.grid.setColumnStretch(1, 1)
+        self.grid.setHorizontalSpacing(spacing); self.grid.setVerticalSpacing(spacing)
+        self._place()
+
+    def _place(self):
+        for layout in (self.start, self.end): self.grid.removeItem(layout)
+        self.grid.addLayout(self.start, 0, 0, Qt.AlignmentFlag.AlignLeft)
+        if self._stacked: self.grid.addLayout(self.end, 1, 0, 1, 3, Qt.AlignmentFlag.AlignRight)
+        else: self.grid.addLayout(self.end, 0, 2, Qt.AlignmentFlag.AlignRight)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        needed = self.start.sizeHint().width() + self.end.sizeHint().width() + 2 * self.grid.horizontalSpacing()
+        stacked = self._stacked
+        if not stacked and self.width() <= needed: stacked = True
+        elif stacked and self.width() > needed + self.HYSTERESIS: stacked = False
+        if stacked != self._stacked:
+            self._stacked = stacked; self._place(); self.updateGeometry()
+
+    def is_stacked(self) -> bool:
+        return self._stacked
 
 
 class NoWheelComboBox(QComboBox):

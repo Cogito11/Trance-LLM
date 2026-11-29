@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QRectF, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
@@ -14,28 +14,91 @@ from .version import install_description
 from .widgets import NoWheelComboBox
 
 
+class ThemePreview(QWidget):
+    """A miniature of the app painted in one palette's own colors (not the current theme's), so a dark theme and a
+    light one can be told apart, and judged, before either is picked."""
+
+    def __init__(self, name: str, parent=None):
+        super().__init__(parent)
+        self.name = name
+        self.setFixedHeight(58)
+
+    def paintEvent(self, event):
+        colors = PALETTES[self.name]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        frame = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        shape = QPainterPath(); shape.addRoundedRect(frame, 8, 8)
+        painter.fillPath(shape, QColor(colors["base"]))
+        painter.save(); painter.setClipPath(shape)
+        side = QRectF(frame.left(), frame.top(), frame.width() * 0.27, frame.height())
+        painter.fillRect(side, QColor(colors["surface"]))
+        painter.fillRect(QRectF(side.right(), frame.top(), 1, frame.height()), QColor(colors["border"]))
+        bar = lambda x, y, w, h, token, r=2.0: (painter.setPen(Qt.PenStyle.NoPen), painter.setBrush(QColor(colors[token])),
+                                                painter.drawRoundedRect(QRectF(x, y, w, h), r, r))
+        x, y = side.left() + 8, frame.top() + 9
+        bar(x, y, side.width() - 16, 7, "accent", 3)                             # the selected sidebar entry
+        bar(x, y + 12, side.width() - 22, 4, "text_muted"); bar(x, y + 21, side.width() - 18, 4, "text_muted")
+        content = side.right() + 12
+        bar(content, y, frame.width() * 0.30, 6, "text", 3)                      # a heading
+        bar(content, y + 14, frame.width() * 0.5, 4, "text_muted"); bar(content, y + 22, frame.width() * 0.4, 4, "text_muted")
+        bar(frame.right() - 44, frame.bottom() - 19, 34, 11, "accent", 5)         # a primary button
+        bar(frame.right() - 55, frame.bottom() - 17, 7, 7, "accent_2", 3.5)        # the secondary accent
+        painter.restore()
+        painter.setPen(QPen(QColor(colors["border_strong"]), 1)); painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(shape)
+
+
 class ThemeCard(QPushButton):
-    """A selectable card previewing a palette's accent colors."""
+    """A selectable card previewing a palette."""
 
     def __init__(self, name: str, parent=None):
         super().__init__(parent)
         self.theme_name = name
         title, blurb = PALETTE_INFO[name]
         self.setObjectName("themeCard"); self.setCheckable(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor); self.setMinimumSize(190, 120)
+        self.setCursor(Qt.CursorShape.PointingHandCursor); self.setMinimumSize(190, 160)
         self.setAccessibleName(f"{title} theme")
-        box = QVBoxLayout(self); box.setContentsMargins(16, 14, 16, 14); box.setSpacing(8)
-        swatches = QHBoxLayout(); swatches.setSpacing(6)
-        for key in ("accent", "accent_hi", "accent_2"):
-            chip = QFrame(); chip.setFixedSize(26, 26)
-            chip.setStyleSheet(f"background:{PALETTES[name][key]};border-radius:13px;border:1px solid rgba(255,255,255,0.14);")
-            swatches.addWidget(chip)
-        swatches.addStretch(); box.addLayout(swatches)
+        box = QVBoxLayout(self); box.setContentsMargins(14, 14, 14, 14); box.setSpacing(8)
+        box.addWidget(ThemePreview(name))
         name_label = QLabel(title); name_label.setObjectName("themeName"); box.addWidget(name_label)
         blurb_label = QLabel(blurb); blurb_label.setObjectName("muted"); blurb_label.setWordWrap(True); box.addWidget(blurb_label)
         box.addStretch(1)
         for child in self.findChildren(QWidget):  # clicks anywhere on the card select it
             child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+
+class ThemeGrid(QWidget):
+    """Theme cards in as many columns as fit (three at most), reflowing as the window is resized."""
+    GAP = 12
+
+    def __init__(self, cards, parent=None):
+        super().__init__(parent)
+        self.cards, self._columns = list(cards), 0
+        self.grid = QGridLayout(self); self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setHorizontalSpacing(self.GAP); self.grid.setVerticalSpacing(self.GAP)
+        self._flow(3)
+
+    def columns(self) -> int:
+        return self._columns
+
+    def minimumSizeHint(self):
+        # One card is all it needs: it reflows into fewer columns instead of asking its page for three cards of width.
+        hint = super().minimumSizeHint()
+        hint.setWidth(self.cards[0].minimumWidth() if self.cards else hint.width())
+        return hint
+
+    def _flow(self, columns: int):
+        if columns == self._columns: return
+        self._columns = columns
+        while self.grid.count(): self.grid.takeAt(0)
+        for column in range(3): self.grid.setColumnStretch(column, 1 if column < columns else 0)
+        for n, card in enumerate(self.cards): self.grid.addWidget(card, n // columns, n % columns)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        card = self.cards[0].minimumWidth() if self.cards else 190
+        self._flow(max(1, min(3, (self.width() + self.GAP) // (card + self.GAP))))
 
 
 class RuntimeRow(QFrame):
@@ -368,14 +431,13 @@ class SettingsPage(QWidget):
         self.version_info = QLabel(install_description()); self.version_info.setObjectName("muted")
         self.version_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); layout.addWidget(self.version_info)
         eyebrow = QLabel("APPEARANCE"); eyebrow.setObjectName("eyebrow"); layout.addWidget(eyebrow)
-        intro = QLabel("Choose a color theme. It applies immediately and is remembered next time."); intro.setObjectName("muted"); intro.setWordWrap(True)
+        intro = QLabel("Choose a theme: Black and White are plain dark and light modes, the others add a color. It applies immediately and is remembered next time."); intro.setObjectName("muted"); intro.setWordWrap(True)
         layout.addWidget(intro)
-        row = QHBoxLayout(); row.setSpacing(12)
         self.group = QButtonGroup(self); self.group.setExclusive(True); self.cards = {}
         for name in PALETTES:
-            card = ThemeCard(name); self.group.addButton(card); self.cards[name] = card; row.addWidget(card, 1)
+            card = ThemeCard(name); self.group.addButton(card); self.cards[name] = card
             card.clicked.connect(lambda checked=False, n=name: self.theme_selected.emit(n))
-        layout.addLayout(row)
+        self.theme_grid = ThemeGrid(self.cards.values()); layout.addWidget(self.theme_grid)
         heading = QLabel("MODELS"); heading.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(heading)
         self.default_model_card = DefaultModelCard(); layout.addWidget(self.default_model_card)
         self.default_model_card.selected.connect(self.default_model_selected)

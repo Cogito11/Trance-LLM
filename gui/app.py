@@ -12,12 +12,12 @@ import uuid
 import tempfile
 
 from PySide6.QtCore import Qt, QTimer, QLockFile, QPoint
-from PySide6.QtGui import QFont, QDesktopServices, QIcon
+from PySide6.QtGui import QFont, QDesktopServices, QIcon, QKeySequence, QShortcut
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame,
     QLabel, QPushButton, QComboBox, QListWidgetItem, QStackedWidget, QDoubleSpinBox,
     QSpinBox, QScrollArea, QFileDialog, QPlainTextEdit, QProgressBar, QSplitter, QMessageBox,
-    QMenu, QLineEdit, QListWidget, QGridLayout)
+    QMenu, QLineEdit, QListWidget, QGridLayout, QSizePolicy)
 
 from .backends.llama_server import NO_RUNTIME
 from .backends.router import BackendRouter, backend_kind
@@ -30,8 +30,8 @@ from .runtimes import RuntimeManager
 from . import APP_NAME
 from .storage import ROOT, STATE, atomic_json, read_json, new_chat, completed_context, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
-from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, dot_icon, round_popup,
-                      style_combo_popup, STYLE)
+from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, PageStack, PaneToggle,
+                      ReflowGrid, ReflowRow, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
 from .config_builder import ConfigBuilder, parameter_count
@@ -41,6 +41,12 @@ from .documentation import Documentation
 from .theme import COLORS as C
 
 
+def fit_combo(combo):
+    """Let a drop-down in a stretching row get narrower than its longest entry (long names are cut with an ellipsis)."""
+    combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    combo.setMinimumContentsLength(4)
+
+
 def label(text, name=None):
     widget = QLabel(text)
     if name: widget.setObjectName(name)
@@ -48,6 +54,11 @@ def label(text, name=None):
 
 
 MODEL_CONTROLS_WIDTH, EJECT_WIDTH = 280, 64          # the centered model group never changes size
+PAGE_MARGIN = 30                                     # left and right margin of every page
+PAGE_FLOOR = 540                                     # the least width Settings, Runtimes and Find models are given
+HEADER_HYSTERESIS = 24                               # how much extra room the chat header needs before it goes back to one row
+# Side panels the person can hide on the Chat screen: side -> the saved preference that says it is hidden.
+PANES = {"left": "hide_sidebar", "right": "hide_generation"}
 GREETINGS = ("Welcome", "What\u2019s up next?", "What are we making today?", "Ready when you are", "What\u2019s on your mind?",
              "Let\u2019s get started", "What shall we explore?", "Good to see you")
 SUGGESTIONS = ("Write a fantasy story", "Explain how black holes work", "Make me an email template", "Plan a trip to Rome",
@@ -96,7 +107,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(str(Path(__file__).parent/"assets/trance.svg")))
         self.resize(1300, 860)
-        self.setMinimumSize(1240, 690)      # the chat header (title, centered model controls, Save Chat, ⋯) needs this much room
+        self.setMinimumHeight(690)          # the width is not fixed: it is whatever the visible side panels and the current page need
         self.statusBar().hide()
         self.statusBar().messageChanged.connect(lambda message: self.statusBar().setVisible(bool(message) and message != "Ready"))
         self.state_dir = Path(state_dir or STATE)
@@ -147,6 +158,8 @@ class MainWindow(QMainWindow):
         self.engine.unloaded.connect(self._model_unloaded)
         self.runtimes.changed.connect(self._update_welcome)
         self._build()
+        self._pane_shortcuts = [QShortcut(QKeySequence(keys), self, activated=lambda side=side: self._toggle_pane(side))
+                                for side, keys in (("left", "Ctrl+B"), ("right", "Ctrl+Shift+B"))]
         self.refresh_models()
         self._refresh_chats()
         if self.chats:
@@ -177,7 +190,7 @@ class MainWindow(QMainWindow):
     def _build(self):
         central = QWidget(); layout = QHBoxLayout(central); layout.setContentsMargins(0,0,0,0); layout.setSpacing(0)
         self.setCentralWidget(central)
-        sidebar = QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(230)
+        sidebar = self.sidebar = QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(230)
         left = QVBoxLayout(sidebar); left.setContentsMargins(18,28,18,20); left.setSpacing(10)
         brand = QHBoxLayout(); brand.setSpacing(8)
         brand.addWidget(label("TRANCE", "brand")); brand.addWidget(label("LLM", "brandAccent")); brand.addStretch()
@@ -245,7 +258,7 @@ class MainWindow(QMainWindow):
         status_text.addWidget(self.status_title); status_text.addWidget(self.model_status); status_text.addWidget(self.gpu_status); card_layout.addLayout(status_text,1)
         left.addWidget(card)
         layout.addWidget(sidebar)
-        self.pages = QStackedWidget(); layout.addWidget(self.pages, 1)
+        self.pages = PageStack(); layout.addWidget(self.pages, 1); self.pages.resized.connect(self._layout_header)
         self._build_chat(); self._build_compare(); self._build_training()
         self.config_builder=ConfigBuilder(root=ROOT);self.pages.addWidget(self.config_builder)
         self.config_builder.saved.connect(lambda path:self._use_saved_config(path,show=False))
@@ -265,6 +278,7 @@ class MainWindow(QMainWindow):
         self.find_models_page.downloaded.connect(self._models_downloaded)
         self.find_models_page.load_requested.connect(self._load_model)
         self.find_models_page.folder_changed.connect(self._set_download_folder)
+        for page in (self.settings_page, self.runtimes_page, self.find_models_page): self.pages.set_floor(page, PAGE_FLOOR)   # pages that scroll or were laid out for width
         self.settings = QFrame(); self.settings.setObjectName("settings"); self.settings.setFixedWidth(264)
         outer = QVBoxLayout(self.settings); outer.setContentsMargins(0,0,0,0)
         scroll = QScrollArea(); scroll.setObjectName("generationScroll"); scroll.setWidgetResizable(True)
@@ -309,9 +323,14 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(page)
         # Three columns: the heading on the left, the model controls centered in the bar, the chat actions on the right.
         # The outer columns share the spare room equally, which is what keeps the middle one centered.
-        header = QGridLayout(); header.setHorizontalSpacing(10); header.setContentsMargins(0,0,0,0)
+        header = self.chat_header = ReflowGrid(self._header_floor); header.setHorizontalSpacing(10); header.setVerticalSpacing(12); header.setContentsMargins(0,0,0,0)
         header.setColumnStretch(0,1); header.setColumnStretch(2,1)
-        self.chat_title = label("New Chat","title"); header.addWidget(self.chat_title,0,0,Qt.AlignmentFlag.AlignLeft)
+        # The button that hides or shows the sidebar sits to the left of the heading.
+        self.sidebar_toggle = PaneToggle("left"); self.sidebar_toggle.clicked.connect(lambda: self._toggle_pane("left"))
+        self.chat_title = label("New Chat","title")
+        self.title_cell = QHBoxLayout(); self.title_cell.setSpacing(10); self.title_cell.setContentsMargins(0,0,0,0)
+        self.title_cell.addWidget(self.sidebar_toggle); self.title_cell.addWidget(self.chat_title)
+        header.addLayout(self.title_cell,0,0,Qt.AlignmentFlag.AlignLeft)
         # One drop-down button opens the model picker; Eject sits beside it once a model is loaded. The group is always
         # the same width: with nothing loaded the button takes the room Eject will use.
         self.model_controls = QWidget(); self.model_controls.setObjectName("sidebarPanel"); self.model_controls.setFixedWidth(MODEL_CONTROLS_WIDTH)
@@ -329,9 +348,12 @@ class MainWindow(QMainWindow):
         self.chat_menu_button.setFixedWidth(42); self.chat_menu_button.setToolTip("Chat options"); self.chat_menu_button.setAccessibleName("Chat options")
         self.chat_menu_button.setCursor(Qt.CursorShape.PointingHandCursor); self.chat_menu_button.setVisible(False)
         for widget in (self.eject_button,self.save_chat_button,self.chat_menu_button): widget.setFixedHeight(38)
-        actions = QHBoxLayout(); actions.setSpacing(10); actions.setContentsMargins(0,0,0,0)
-        actions.addWidget(self.save_chat_button); actions.addWidget(self.chat_menu_button)
-        header.addLayout(actions,0,2,Qt.AlignmentFlag.AlignRight); box.addLayout(header)
+        # The generation panel's button is the last thing on the right, after the ⋯ menu.
+        self.settings_toggle = PaneToggle("right"); self.settings_toggle.clicked.connect(lambda: self._toggle_pane("right"))
+        self.chat_actions = QHBoxLayout(); self.chat_actions.setSpacing(10); self.chat_actions.setContentsMargins(0,0,0,0)
+        self.chat_actions.addWidget(self.save_chat_button); self.chat_actions.addWidget(self.chat_menu_button); self.chat_actions.addWidget(self.settings_toggle)
+        header.addLayout(self.chat_actions,0,2,Qt.AlignmentFlag.AlignRight); box.addLayout(header)
+        self._header_stacked = False
         self.model_picker = ModelPicker(self); self.model_picker.setGeometry(self.rect())
         self.model_picker.picked.connect(self._load_model)
         self.model_picker.eject_requested.connect(self._eject_model)
@@ -358,7 +380,7 @@ class MainWindow(QMainWindow):
         center.addStretch(); center.addWidget(self.temporary_notice,0,Qt.AlignmentFlag.AlignHCenter); center.addStretch()
         self.chat_content.addWidget(temporary_empty)
         welcome = QWidget(); outer = QVBoxLayout(welcome); outer.setContentsMargins(20,20,20,20); outer.setSpacing(10)
-        self.welcome_title = label("Welcome","welcomeTitle"); self.welcome_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.welcome_title = label("Welcome","welcomeTitle"); self.welcome_title.setAlignment(Qt.AlignmentFlag.AlignCenter); self.welcome_title.setWordWrap(True)
         self.welcome_hint = label("Choose a model above to get started.","welcomeHint"); self.welcome_hint.setAlignment(Qt.AlignmentFlag.AlignCenter); self.welcome_hint.setWordWrap(True)
         outer.addStretch(5); outer.addWidget(self.welcome_title); outer.addWidget(self.welcome_hint); outer.addStretch(6)
         self._greeting, self._welcome_active, self._shown_suggestions = "", False, 0
@@ -379,7 +401,7 @@ class MainWindow(QMainWindow):
         self.think_button.toggled.connect(lambda _on: self._save_preferences()); self._think_cache = {}
         self.chat_hint = label("Enter to send","composerHint"); self.chat_hint.setWordWrap(True)
         footer.addWidget(self.think_button); footer.addWidget(self.chat_hint,1); footer.addWidget(self.response_controls); panel.addLayout(footer)
-        self.suggestion_row = QWidget(); self.suggestion_row.setObjectName("sidebarPanel")
+        self.suggestion_row = QWidget(); self.suggestion_row.setObjectName("sidebarPanel"); self.suggestion_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row = QHBoxLayout(self.suggestion_row); row.setContentsMargins(0,0,0,0); row.setSpacing(8)
         box.addWidget(self.suggestion_row); box.addWidget(self.composer_panel)
         self.suggestion_timer = QTimer(self); self.suggestion_timer.setInterval(8000); self.suggestion_timer.timeout.connect(self._rotate_suggestions); self.suggestion_timer.start()
@@ -387,6 +409,7 @@ class MainWindow(QMainWindow):
     def _build_compare(self):
         _, box = self._page("Compare models")
         row = QHBoxLayout(); self.compare_a = NoWheelComboBox(); self.compare_b = NoWheelComboBox()
+        for combo in (self.compare_a, self.compare_b): fit_combo(combo)
         row.addWidget(label("Model A")); row.addWidget(self.compare_a,1); row.addWidget(label("Model B")); row.addWidget(self.compare_b,1); box.addLayout(row)
         self.compare_hint = label("Trance 1.2 will appear here once it has been trained.","muted"); self.compare_hint.setWordWrap(True); box.addWidget(self.compare_hint)
         self.compare_prompt = Composer(); self.compare_prompt.setMaximumHeight(105); self.compare_prompt.setPlaceholderText("Enter a prompt to compare both models…"); self.compare_prompt.submitted.connect(self._start_compare); box.addWidget(self.compare_prompt)
@@ -396,13 +419,14 @@ class MainWindow(QMainWindow):
             col.addWidget(label(f"RESPONSE {name}","eyebrow")); view = Transcript(); col.addWidget(view,1); self.compare_views.append(view); split.addWidget(container)
             view.render([],"Awaiting a prompt","Select a model above to begin.")
         box.addWidget(split,1)
-        row = QHBoxLayout(); self.export_compare = button("Export comparison…",self._export_compare); self.export_compare.setEnabled(False); row.addWidget(self.export_compare); row.addStretch()
-        self.compare_stop = button("Stop",self._stop); self.compare_stop.setEnabled(False); row.addWidget(self.compare_stop)
-        self.compare_run = button("Compare responses",self._start_compare,True); row.addWidget(self.compare_run); box.addLayout(row)
+        self.export_compare = button("Export comparison…",self._export_compare); self.export_compare.setEnabled(False)
+        self.compare_stop = button("Stop",self._stop); self.compare_stop.setEnabled(False)
+        self.compare_run = button("Compare responses",self._start_compare,True)
+        box.addWidget(ReflowRow([self.export_compare], [self.compare_stop, self.compare_run]))
 
     def _build_training(self):
         _, box = self._page("Train Trance")
-        row = QHBoxLayout(); self.config_combo = NoWheelComboBox()
+        row = QHBoxLayout(); self.config_combo = NoWheelComboBox(); fit_combo(self.config_combo)
         for path in sorted((ROOT/"configs").glob("*.json")):
             self.config_combo.addItem(path.name,str(path))
         index = self.config_combo.findData(str(ROOT/"configs/trance1.2_30m.json"))
@@ -434,9 +458,10 @@ class MainWindow(QMainWindow):
         self.train_log = QPlainTextEdit(); self.train_log.setReadOnly(True); self.train_log.setMaximumBlockCount(500); self.train_log.setMaximumHeight(160); self.train_log.setPlaceholderText("Progress and checkpoint locations appear here."); right.addWidget(self.train_log)
         split.addWidget(metrics); split.setSizes([390,600]); box.addWidget(split,1)
         self.train_message = label("Training only starts when you click Start training.","muted"); self.train_message.setWordWrap(True); box.addWidget(self.train_message)
-        row = QHBoxLayout(); row.addWidget(button("Open run folder", self._open_run_folder)); self.resume_button = button("Resume checkpoint",self._resume_training); self.resume_button.setEnabled(False); row.addWidget(self.resume_button); row.addStretch()
-        self.train_stop = button("Stop && save checkpoint", self._stop_training); self.train_stop.setEnabled(False); row.addWidget(self.train_stop)
-        self.train_start = button("Start training",self._start_training,True); row.addWidget(self.train_start); box.addLayout(row)
+        self.resume_button = button("Resume checkpoint",self._resume_training); self.resume_button.setEnabled(False)
+        self.train_stop = button("Stop && save checkpoint", self._stop_training); self.train_stop.setEnabled(False)
+        self.train_start = button("Start training",self._start_training,True)
+        box.addWidget(ReflowRow([button("Open run folder", self._open_run_folder), self.resume_button], [self.train_stop, self.train_start]))
         self.config_editor.textChanged.connect(self._validate_editor)
         self._load_config()
 
@@ -447,7 +472,7 @@ class MainWindow(QMainWindow):
 
     def _show_page(self,index):
         self.pages.setCurrentIndex(index)
-        self.settings.setVisible(index in (0,1))
+        self._apply_panes()
         section = self.SECTION_OF_PAGE[index]; self.section_last[section] = index
         for i, seg in enumerate(self.sections): seg.setChecked(i==section)
         self.section_stack.setCurrentIndex(section)
@@ -460,12 +485,58 @@ class MainWindow(QMainWindow):
         self.chat_title.setText("Temporary Chat" if temporary else "New Chat" if new else "Chat")
         self._update_chat_actions()
 
+    # ---- side panels -----------------------------------------------------------------------------------------------
+    # The sidebar and the generation panel can be hidden, but only on the Chat screen, where the buttons for it are. The
+    # other screens have no such button, and the sidebar is how you get anywhere else, so they always show their panels.
+
+    def _pane_hidden(self, side):
+        return self.pages.currentIndex() == 0 and self.preferences.get(PANES[side]) is True
+
+    def _apply_panes(self):
+        page = self.pages.currentIndex()
+        self.sidebar.setVisible(not self._pane_hidden("left"))
+        self.settings.setVisible(page in (0,1) and not self._pane_hidden("right"))
+        for side, toggle, name in (("left", self.sidebar_toggle, "sidebar"), ("right", self.settings_toggle, "generation settings")):
+            hidden = self.preferences.get(PANES[side]) is True
+            toggle.set_open(not hidden)
+            keys = {"left": "Ctrl+B", "right": "Ctrl+Shift+B"}[side]
+            toggle.setToolTip(f"{'Show' if hidden else 'Hide'} {name} ({keys})"); toggle.setAccessibleName(f"{'Show' if hidden else 'Hide'} {name}")
+        self._layout_header()
+
+    def _toggle_pane(self, side):
+        if self.pages.currentIndex() != 0: return
+        self.preferences[PANES[side]] = not self.preferences.get(PANES[side])
+        self._save_preferences(); self._apply_panes()
+
+    def _header_floor(self):
+        """The narrowest the header can be: the heading and the buttons on one row, the model controls on theirs."""
+        row = self.title_cell.sizeHint().width() + 2 * self.chat_header.horizontalSpacing() + self.chat_actions.sizeHint().width()
+        return max(row, MODEL_CONTROLS_WIDTH)
+
+    def _layout_header(self):
+        """The chat header is one row while it fits: heading on the left, model controls centered, actions on the right.
+        When the page is too narrow for that, the model controls drop to a row of their own below the heading and actions."""
+        header = getattr(self, "chat_header", None)
+        if header is None: return
+        outer = max(self.title_cell.sizeHint().width(), self.chat_actions.sizeHint().width())
+        needed = 2 * outer + MODEL_CONTROLS_WIDTH + 2 * header.horizontalSpacing()        # what centering the controls needs
+        room = self.pages.width() - 2 * PAGE_MARGIN
+        stacked = self._header_stacked
+        if not stacked and room <= needed: stacked = True
+        elif stacked and room > needed + HEADER_HYSTERESIS: stacked = False
+        if stacked == self._header_stacked: return
+        self._header_stacked = stacked
+        header.removeWidget(self.model_controls)
+        if stacked: header.addWidget(self.model_controls,1,0,1,3,Qt.AlignmentFlag.AlignHCenter)
+        else: header.addWidget(self.model_controls,0,1,Qt.AlignmentFlag.AlignCenter)
+
     def _update_chat_actions(self):
         """The ⋯ menu and Save Chat only make sense once a chat has messages; Save Chat only for temporary chats."""
         chat = self.current_chat
         has_messages = bool(chat and chat.get("messages"))
         self.chat_menu_button.setVisible(has_messages)
         self.save_chat_button.setVisible(has_messages and bool(chat.get("temporary")))
+        self._layout_header()
 
     def sampling(self):
         return {"temperature":self.temperature.value(),"top_p":self.top_p.value(),"top_k":self.top_k.value(),
@@ -754,7 +825,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _apply_stylesheet(name):
-        sheet = theme.apply_palette(name); app = QApplication.instance()
+        sheet = theme.apply_palette(name); app = QApplication.instance(); palette = theme.build_palette()
+        if app.palette() != palette: app.setPalette(palette)     # what the style sheet leaves out (text selection, placeholders, dialogs)
         if app.styleSheet() != sheet: app.setStyleSheet(sheet)   # re-polishing every widget is slow; skip no-ops
 
     def _set_theme(self, name):
