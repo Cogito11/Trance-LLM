@@ -169,6 +169,7 @@ QTreeWidget::item:selected {{ background: {selected_bg}; color: {accent}; }}
 QListWidget {{ background: transparent; border: none; outline: none; }}
 QListWidget::item {{ padding: 11px 8px; border-radius: 6px; color: {text_subtle}; }}
 QListWidget::item:hover {{ background: {hover}; }}
+QListWidget[locked="true"]::item:hover:!selected {{ background: transparent; }}
 QListWidget::item:selected {{ background: {accent_wash}; color: {text}; }}
 QProgressBar {{ background: {control}; border: none; border-radius: 6px; min-height: 12px; text-align: center; }}
 QProgressBar::chunk {{ background: {grad_progress}; border-radius: 6px; }}

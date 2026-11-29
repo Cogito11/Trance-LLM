@@ -39,12 +39,14 @@ class ThemeCard(QPushButton):
 
 
 class RuntimeRow(QFrame):
-    """One llama.cpp runtime. Installed, it shows where it lives and offers Use / Open folder / Remove; not installed
-    yet, it shows what it is and offers only Download (there is no folder to open and nothing to remove)."""
+    """One llama.cpp runtime. Installed, it shows where it lives and offers Use / Open folder / Remove (and Update when
+    the app has a newer build of it); not installed yet, it shows what it is and offers only Download (there is no
+    folder to open and nothing to remove)."""
     open_requested = Signal(str)
     use_requested = Signal(str)
     remove_requested = Signal(str)
     download_requested = Signal(str)            # a flavor id
+    update_requested = Signal(str)              # the key of an installed download
     cancel_requested = Signal()
 
     def __init__(self, name, *, entry=None, flavor=None, recommended=False, parent=None):
@@ -60,6 +62,8 @@ class RuntimeRow(QFrame):
         self.badge = QLabel("In use"); self.badge.setObjectName("badge"); self.badge.setVisible(bool(entry and entry.active)); top.addWidget(self.badge)
         self.recommended_badge = QLabel("Recommended"); self.recommended_badge.setObjectName("badge"); self.recommended_badge.setVisible(recommended)
         top.addWidget(self.recommended_badge)
+        self.update_badge = QLabel("Update available"); self.update_badge.setObjectName("badge")
+        self.update_badge.setVisible(bool(entry and entry.update_tag)); top.addWidget(self.update_badge)
         top.addStretch(1); text.addLayout(top)
         if entry is not None:
             size = f"  \u00b7  {entry.size_bytes / 1e6:,.0f} MB" if entry.size_bytes else ""
@@ -72,21 +76,42 @@ class RuntimeRow(QFrame):
         self.progress = QProgressBar(); self.progress.setVisible(False); text.addWidget(self.progress)
         box.addLayout(text, 1)
         self.download_button = QPushButton("Download"); self.download_button.setObjectName("primary")
+        self.update_button = QPushButton("Update"); self.update_button.setObjectName("primary")
+        if entry is not None and entry.update_tag:
+            self.update_badge.setToolTip(f"{entry.update_tag} is the build this version of Trance is set up for.")
+            self.update_button.setToolTip(f"Install llama.cpp {entry.update_tag} in place of this build. The download is checked against the hashes "
+                                          "built into the app, and this runtime is kept until the new one is ready.")
         self.use_button = QPushButton("Use"); self.open_button = QPushButton("Open folder")
         self.remove_button = QPushButton("Remove" if entry and entry.removable else "Stop using")
-        for b in (self.download_button, self.use_button, self.open_button, self.remove_button):
+        for b in (self.download_button, self.update_button, self.use_button, self.open_button, self.remove_button):
             b.setProperty("compact", True); box.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
         self.download_button.setVisible(not self.installed)
+        self.update_button.setVisible(bool(entry and entry.update_tag))
         self.use_button.setVisible(bool(entry and entry.source == "managed" and not entry.active))
         self.open_button.setVisible(self.installed)
         self.remove_button.setVisible(bool(entry and (entry.removable or entry.source == "custom")))
         if entry is not None:
+            self.update_button.clicked.connect(self._update_clicked)
             self.use_button.clicked.connect(lambda: self.use_requested.emit(entry.key))
             self.open_button.clicked.connect(lambda: self.open_requested.emit(str(entry.folder)))
             self.remove_button.clicked.connect(lambda: self.remove_requested.emit(entry.key))
         else:
             self.download_button.clicked.connect(self._download_clicked)
         self._downloading = False
+        self._updating = False
+
+    def _update_clicked(self):
+        if self._updating: self.cancel_requested.emit()
+        else: self.update_requested.emit(self.entry.key)
+
+    def set_update_state(self, *, updating: bool, locked: bool):
+        """`updating`: this row is being replaced right now (its Update button becomes Cancel and a progress bar shows).
+        `locked`: another download is running, so the row waits."""
+        self._updating = updating
+        self.update_button.setText("Cancel" if updating else "Update")
+        self.progress.setVisible(updating)
+        for button in (self.use_button, self.open_button, self.remove_button): button.setEnabled(not updating)
+        self.setEnabled(updating or not locked)
 
     def _download_clicked(self):
         if self._downloading: self.cancel_requested.emit()
@@ -199,7 +224,8 @@ class RuntimeCard(QFrame):
         self.external_empty = QLabel("No existing runtime in use. If you already have llama.cpp, choose its llama-server file and the app will use it.")
         self.external_empty.setObjectName("muted"); self.external_empty.setWordWrap(True); box.addWidget(self.external_empty)
         note = QLabel("Downloading contacts github.com. Nothing else in this app uses the network. Files are checked against "
-                      "SHA-256 hashes built into the app before they are unpacked.")
+                      "SHA-256 hashes built into the app before they are unpacked. Update installs the build this version of "
+                      "Trance is set up for and removes the old one only once the new one is ready.")
         note.setObjectName("muted"); note.setWordWrap(True); box.addWidget(note)
         self.choose_button.clicked.connect(self._choose)
         manager.changed.connect(self.refresh); manager.progress.connect(self._progress); manager.install_failed.connect(self._failed)
@@ -214,6 +240,7 @@ class RuntimeCard(QFrame):
     def _connect(self, row):
         row.open_requested.connect(self._open); row.use_requested.connect(self.manager.use); row.remove_requested.connect(self._remove)
         row.download_requested.connect(self._download); row.cancel_requested.connect(self.manager.cancel_install)
+        row.update_requested.connect(self._update)
 
     def refresh(self):
         manager = self.manager
@@ -231,7 +258,7 @@ class RuntimeCard(QFrame):
             row.name_label.setToolTip(flavor.detail)
             self._connect(row)
             if entry is None:
-                downloading = installing and flavor.id == flavor_id
+                downloading = installing and flavor.id == flavor_id and not manager.updating_key   # an update is shown on the row it replaces
                 row.set_download_state(downloading=downloading, locked=installing)
                 if downloading: row.set_progress(*self._last_progress)
             else:
@@ -239,7 +266,13 @@ class RuntimeCard(QFrame):
             self.list_box.addWidget(row); self.rows[key] = row
         for key, entry in entries.items():                          # other downloads (an older build, say) stay manageable
             if key in used or entry.source != "managed": continue
-            row = RuntimeRow(entry.name, entry=entry); self._connect(row); row.setEnabled(not installing)
+            row = RuntimeRow(entry.name, entry=entry); self._connect(row)
+            if entry.update_tag:
+                updating = installing and key == manager.updating_key
+                row.set_update_state(updating=updating, locked=installing)
+                if updating: row.set_progress(*self._last_progress)
+            else:
+                row.setEnabled(not installing)
             self.list_box.addWidget(row); self.rows[key] = row
         for key, entry in entries.items():                          # runtimes that were not downloaded here
             if entry.source == "managed": continue
@@ -252,9 +285,14 @@ class RuntimeCard(QFrame):
         self.error.setVisible(False); self._last_progress = (0, 0, "Starting\u2026")
         self.manager.start_install(flavor_id)
 
+    def _update(self, key):
+        self.error.setVisible(False); self._last_progress = (0, 0, "Starting\u2026")
+        self.manager.update(key)
+
     def _progress(self, done, total, text):
         self._last_progress = (done, total, text)
-        row = self.rows.get(self.manager.install_key(self.manager.installing_flavor)) if self.manager.installing_flavor else None
+        row = self.rows.get(self.manager.updating_key)
+        if row is None and self.manager.installing_flavor: row = self.rows.get(self.manager.install_key(self.manager.installing_flavor))
         if row is not None: row.set_progress(done, total, text)
 
     def _failed(self, message):

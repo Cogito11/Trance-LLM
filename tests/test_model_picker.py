@@ -564,8 +564,8 @@ class ChatActionTests(WindowCase):
 
     def test_a_renamed_temporary_chat_keeps_its_name_when_saved(self):
         w = self.w; chat = self.chat_with(w, temporary=True, title="Temporary chat"); self.show_chat(w, chat)
-        with patch("gui.app.QInputDialog.getText", return_value=("  My   plan ", True)):
-            self.choose_from_menu(lambda: w._open_chat_menu(), "Rename")
+        self.choose_from_menu(lambda: w._open_chat_menu(), "Rename")
+        w.rename_prompt.input.setText("  My   plan "); QTest.keyClick(w.rename_prompt.input, Qt.Key.Key_Return)
         self.assertEqual(chat["title"], "My plan"); self.assertEqual(w.chats, [])             # renamed, still not in history
         self.assertEqual(read_json(self.state / "chats.json", []), [])
         QTest.mouseClick(w.save_chat_button, Qt.MouseButton.LeftButton)

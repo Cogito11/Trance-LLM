@@ -17,13 +17,14 @@ from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame,
     QLabel, QPushButton, QComboBox, QListWidgetItem, QStackedWidget, QDoubleSpinBox,
     QSpinBox, QScrollArea, QFileDialog, QPlainTextEdit, QProgressBar, QSplitter, QMessageBox,
-    QMenu, QInputDialog, QLineEdit, QListWidget, QGridLayout)
+    QMenu, QLineEdit, QListWidget, QGridLayout)
 
 from .backends.llama_server import NO_RUNTIME
 from .backends.router import BackendRouter, backend_kind
 from .gguf import default_model_folders, discover_gguf, read_chat_template, read_gguf_info, supports_thinking
 from .library import record as library_record
 from .runtime import FROZEN
+from .rename_prompt import RenamePrompt
 from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager
 from . import APP_NAME
@@ -338,6 +339,8 @@ class MainWindow(QMainWindow):
         self.model_picker.refresh_requested.connect(self.refresh_models)
         self.model_picker.closed.connect(self._picker_closed)
         self.runtime_prompt = RuntimePrompt(self); self.runtime_prompt.setGeometry(self.rect())
+        self.rename_prompt = RenamePrompt(self); self.rename_prompt.setGeometry(self.rect())
+        self.rename_prompt.submitted.connect(self._apply_rename)
         self.runtime_prompt.install_requested.connect(self._install_runtime_for_model)
         self.runtime_prompt.cancel_install_requested.connect(self.runtimes.cancel_install)
         self.runtime_prompt.runtimes_requested.connect(lambda: self._show_page(6))
@@ -715,6 +718,7 @@ class MainWindow(QMainWindow):
         self.chat_list.setCurrentRow(index); self.chat_list.blockSignals(False)
         self.chat_list.verticalScrollBar().setValue(scroll)
         self._apply_chat_filter()
+        self.chat_list.sync_hover()          # the rows were rebuilt under a resting pointer
 
     def _apply_chat_filter(self):
         query = self.chat_search.text().strip().casefold()
@@ -865,7 +869,7 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        for overlay in (getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None)):
+        for overlay in (getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None)):
             if overlay is not None: overlay.setGeometry(self.rect())
         if hasattr(self, "suggestion_row") and self._welcome_active: self._fill_suggestions()
 
@@ -884,7 +888,6 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Could not save settings: {error}")
 
     def _chat_context_menu(self, position):
-        if self.engine.busy: return
         item = self.chat_list.itemAt(position)
         if item is None: return
         self._show_chat_menu(item.data(Qt.ItemDataRole.UserRole), self.chat_list.viewport().mapToGlobal(position))
@@ -898,7 +901,10 @@ class MainWindow(QMainWindow):
         rename = menu.addAction("Rename")
         export = menu.addAction("Export")
         delete = menu.addAction("Delete")
-        rename.setEnabled(not self.engine.busy); delete.setEnabled(not self.engine.busy)    # a reply is being written
+        if self.engine.busy:                          # a reply is being written (or a model is loading): Export still works
+            menu.setToolTipsVisible(True)
+            for action in (rename, delete):
+                action.setEnabled(False); action.setToolTip("Available when the current reply has finished")
         if anchor is not None:                       # drop down under the button, right edges aligned
             position = anchor.mapToGlobal(QPoint(anchor.width() - menu.sizeHint().width(), anchor.height() + 4))
         action = menu.exec(position)
@@ -916,10 +922,11 @@ class MainWindow(QMainWindow):
         if self.engine.busy: return
         chat = self._chat_by_id(chat_id)
         if chat is None: return
-        title, accepted = QInputDialog.getText(self,"Rename chat","Chat name:",
-                                              QLineEdit.EchoMode.Normal,chat.get("title","Conversation"))
-        title = " ".join(title.split())
-        if not accepted or not title: return
+        self.rename_prompt.ask(chat_id, chat.get("title","Conversation"))        # an in-app popup; _apply_rename finishes the job
+
+    def _apply_rename(self, chat_id, title):
+        chat = self._chat_by_id(chat_id)           # looked up again: the popup does not block, so the chat may have changed meanwhile
+        if chat is None: return
         previous = chat.get("title","Conversation")
         chat["title"] = title
         # A temporary chat has no history entry yet; it keeps the new name for when it is saved.
@@ -980,7 +987,8 @@ class MainWindow(QMainWindow):
         enabled = not busy and not self.training_active
         self.send_button.setEnabled(enabled); self.compare_run.setEnabled(enabled)
         self.stop_button.setEnabled(busy and self.operation=="chat"); self.compare_stop.setEnabled(busy and self.operation=="compare")
-        for widget in (self.new_chat_button,self.temporary_chat_button,self.chat_search,self.chat_list): widget.setEnabled(not busy)
+        for widget in (self.new_chat_button,self.temporary_chat_button,self.chat_search): widget.setEnabled(not busy)
+        self.chat_list.set_selection_locked(busy)         # not disabled: each chat's ⋯ menu must keep working while a reply is written
         self.composer.setReadOnly((busy and self.operation != "load") or self.training_active)   # typing ahead is fine while a model loads
         for widget in (self.model_button,self.compare_a,self.compare_b,self.compare_prompt,self.temperature,self.top_p,self.top_k,self.max_tokens,self.seed):
             widget.setEnabled(enabled)

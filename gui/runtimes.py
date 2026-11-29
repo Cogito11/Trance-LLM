@@ -160,6 +160,7 @@ class InstalledRuntime:
     size_bytes: int = 0  # only measured for downloads
     removable: bool = False
     active: bool = False
+    update_tag: str = ""   # the build an in-place update would install (only for downloads that are older than this app's build)
 
 
 def folder_size(folder: Path) -> int:
@@ -202,6 +203,12 @@ def probe_version(binary: Path) -> str:
 
 
 # ---- safe extraction -------------------------------------------------------------------------------------------
+
+def build_number(tag: str) -> int | None:
+    """llama.cpp tags are `b` plus a rising build number (b12317); None for anything else."""
+    match = re.fullmatch(r"b(\d+)", tag or "")
+    return int(match.group(1)) if match else None
+
 
 class InstallError(Exception):
     pass
@@ -379,6 +386,8 @@ class RuntimeManager(QObject):
         self._thread: _InstallThread | None = None
         self._probe: _VersionThread | None = None
         self._installing_flavor = ""                    # the flavor id being downloaded right now, or ""
+        self._replacing = ""                            # folder name of the download an update in progress will replace, or ""
+        self._replacing_was_active, self._replacing_previous = False, ""
 
     # -- discovery
     def _downloads(self) -> list[tuple[Path, dict]]:
@@ -432,7 +441,8 @@ class RuntimeManager(QObject):
         for folder, meta in self._downloads():
             binary = folder / meta["binary"]
             rows.append(InstalledRuntime(f"managed:{folder.name}", "managed", f"llama.cpp {meta.get('tag', '')} \u00b7 {self._flavor_label(meta.get('flavor', ''))}",
-                                         binary, folder, folder_size(folder), True, bool(active and active.path == binary)))
+                                         binary, folder, folder_size(folder), True, bool(active and active.path == binary),
+                                         self._update_for(folder, meta)))
         custom = self._get_custom()
         if custom and Path(custom).is_file():
             path = Path(custom); version = probe_version(path) if self._cached(path) else ""
@@ -448,6 +458,20 @@ class RuntimeManager(QObject):
             rows.append(InstalledRuntime("path", "path", "llama-server on your PATH" + (f" \u00b7 {version}" if version else ""),
                                          path, path.parent, 0, False, bool(active and active.path == path)))
         return rows
+
+    def _update_for(self, folder: Path, meta: dict) -> str:
+        """The build this download could be updated to, or "".
+
+        Updates only ever go to the build this app pins (its hashes are built in, so nothing unverified is installed and
+        no network is needed just to find out). It is offered when the download is an older build of a flavor still on
+        offer here, and the pinned build of that flavor is not already installed.
+        """
+        old, new = build_number(meta.get("tag", "")), build_number(self.tag)
+        flavor = meta.get("flavor", "")
+        if old is None or new is None or old >= new: return ""
+        if not any(f.id == flavor for f in self.flavors): return ""
+        if (self.root / f"{self.tag}-{flavor}").exists(): return ""
+        return self.tag
 
     def use(self, key: str):
         """Prefer a particular runtime: a download (also ends any custom-path override)."""
@@ -521,17 +545,44 @@ class RuntimeManager(QObject):
         self._thread.failed.connect(self._install_failed)
         self._thread.start(); self.changed.emit()
 
+    @property
+    def updating_key(self) -> str:
+        """The `installed()` key of the download being updated right now, or \"\"."""
+        return f"managed:{self._replacing}" if self.installing and self._replacing else ""
+
+    def update(self, key: str):
+        """Replace a downloaded runtime with this app's pinned build of the same flavor.
+
+        The new build is downloaded, checked against its built-in hash and unpacked beside the old one; only then is the
+        old folder deleted, and the new one takes over the old one's place (in use stays in use). If anything fails or
+        the update is cancelled, the old runtime is left exactly as it was.
+        """
+        if self.installing or not key.startswith("managed:"): return
+        row = next((r for r in self.installed() if r.key == key), None)
+        if row is None or not row.update_tag: return
+        meta = next((m for f, m in self._downloads() if f.name == key[8:]), {})
+        self._replacing, self._replacing_was_active, self._replacing_previous = key[8:], row.active, self._get_active()
+        self.start_install(meta.get("flavor", ""))
+        if not self.installing: self._replacing = ""
+
     def cancel_install(self):
         if self.installing: self._thread.cancel()
 
     def _installed(self, _dest):
         self._thread.wait(); self._thread = None; self._installing_flavor = ""
-        if self._get_custom(): self._set_custom("")   # a fresh download is an explicit choice; stop preferring the old path
-        self._set_active(Path(_dest).name)           # and use what was just installed
+        replacing, was_active, previous = self._replacing, self._replacing_was_active, self._replacing_previous
+        self._replacing = ""
+        if replacing:                                  # an update: the new build takes the old one's place
+            old = self.root / replacing
+            if old.parent == self.root and old != Path(_dest) and old.is_dir(): shutil.rmtree(old, ignore_errors=True)
+            self._set_active(Path(_dest).name if (was_active or previous == replacing) else previous)
+        else:
+            if self._get_custom(): self._set_custom("")   # a fresh download is an explicit choice; stop preferring the old path
+            self._set_active(Path(_dest).name)           # and use what was just installed
         self.refresh()
 
     def _install_failed(self, message):
-        self._thread.wait(); self._thread = None; self._installing_flavor = ""
+        self._thread.wait(); self._thread = None; self._installing_flavor = ""; self._replacing = ""
         self.changed.emit()
         if message: self.install_failed.emit(message)
 

@@ -5,8 +5,8 @@ import html
 import math
 from urllib.parse import unquote
 
-from PySide6.QtCore import Qt, QTimer, Signal, QPointF, QRect, QRectF, QSize
-from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPointF, QRect, QRectF, QSize
+from PySide6.QtGui import QColor, QCursor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QComboBox, QListWidget, QPlainTextEdit, QPushButton, QSizePolicy, QStyle, QStyledItemDelegate,
                                QTextBrowser, QWidget)
 
@@ -21,6 +21,14 @@ class ChatItemDelegate(QStyledItemDelegate):
     def _marked(self, option):
         return bool(option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected)) \
             and bool(option.state & QStyle.StateFlag.State_Enabled)
+
+    def sizeHint(self, option, index):
+        # Only the height matters. Left alone, a row is as wide as its whole title, and a title longer than the sidebar
+        # makes the row wider than the visible list: the ⋯ at the row's right edge then sits off screen where it cannot
+        # be seen, hovered or clicked. A zero width lets the list give every row exactly the viewport's width.
+        size = super().sizeHint(option, index)
+        size.setWidth(0)
+        return size
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
@@ -48,6 +56,25 @@ class ConversationList(QListWidget):
         self.setMouseTracking(True)
         self.setItemDelegate(ChatItemDelegate(self))
         self.dots_row = -1                      # the row whose ⋯ button the pointer is over, or -1
+        self._selection_locked = False
+
+    def set_selection_locked(self, locked: bool):
+        """While a reply is being written the open chat cannot change, but each chat's ⋯ menu stays usable.
+
+        (The list used to be disabled instead, which also killed the ⋯ hover and click.)
+        """
+        if locked == self._selection_locked: return
+        self._selection_locked = locked
+        self.setProperty("locked", locked)                  # lets the style sheet stop hover-highlighting rows that will not open
+        self.style().unpolish(self); self.style().polish(self)
+        self.viewport().update()
+
+    def selection_locked(self) -> bool:
+        return self._selection_locked
+
+    def _over_dots(self, position) -> bool:
+        item = self.itemAt(position)
+        return item is not None and position.x() >= self.visualItemRect(item).right() - ChatItemDelegate.DOTS
 
     def _set_dots_row(self, row):
         if row != self.dots_row:
@@ -55,15 +82,34 @@ class ConversationList(QListWidget):
             self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if row >= 0 else Qt.CursorShape.ArrowCursor)
             self.viewport().update()
 
+    def sync_hover(self):
+        """Re-read what is under the pointer. The rows move under a resting pointer when the list is rebuilt or scrolled."""
+        if not self.viewport().underMouse(): self._set_dots_row(-1); return
+        position = self.viewport().mapFromGlobal(QCursor.pos())
+        self._set_dots_row(self.row(self.itemAt(position)) if self._over_dots(position) else -1)
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self.sync_hover()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange: self._set_dots_row(-1)   # a disabled list has no live ⋯ and must not keep a pointing hand
+
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
-        position = event.position().toPoint(); item = self.itemAt(position)
-        over = item is not None and position.x() >= self.visualItemRect(item).right() - ChatItemDelegate.DOTS
-        self._set_dots_row(self.row(item) if over else -1)
+        position = event.position().toPoint()
+        self._set_dots_row(self.row(self.itemAt(position)) if self._over_dots(position) else -1)
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
         self._set_dots_row(-1)
+
+    def keyPressEvent(self, event):
+        if self._selection_locked and event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown,
+                                                       Qt.Key.Key_Home, Qt.Key.Key_End):
+            event.accept(); return                          # arrow keys would open another chat mid-reply
+        super().keyPressEvent(event)
 
     def mousePressEvent(self, event):
         # A context-menu action should not switch away from an unsent draft
@@ -73,10 +119,12 @@ class ConversationList(QListWidget):
             return
         if event.button() == Qt.MouseButton.LeftButton:
             position = event.position().toPoint()
-            item = self.itemAt(position)
-            if item is not None and position.x() >= self.visualItemRect(item).right() - ChatItemDelegate.DOTS:
+            if self._over_dots(position):
                 # The ⋯ button opens the same menu as right-click.
                 self.customContextMenuRequested.emit(position)
+                event.accept()
+                return
+            if self._selection_locked:                      # the row itself does nothing until the reply has finished
                 event.accept()
                 return
         super().mousePressEvent(event)
@@ -292,15 +340,26 @@ class Transcript(QTextBrowser):
                               + '<p style="margin-top:0px;margin-bottom:0px;font-size:26px">&nbsp;</p>')     # the gap between messages
             body = "".join(blocks)
             if self._copied: body = mark_copied(body, self._copied)
+        # Redraw atomically. After setHtml returns, Qt still reports the scroll range of the *previous*, half-laid-out
+        # document and only corrects it during the next paint. Pinning the view to that stale range painted one frame
+        # at the wrong position and a second one at the right position (a jump that grows with the length of the
+        # reply, which is the flicker seen while following a long response). So: hold painting back, finish the layout
+        # now, set the true range from the document itself, then position the view and let exactly one frame through.
+        viewport = self.viewport()
+        viewport.setUpdatesEnabled(False)
         self._programmatic = True
         try:
             self.setHtml('<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>')
+            self.document().idealWidth()                       # lay the whole document out now instead of lazily
+            bar.setRange(0, max(0, round(self.document().size().height()) - viewport.height()))
             if self._stick:
                 bar.setValue(bar.maximum()); self._restore = None
             else:
                 bar.setValue(min(target, bar.maximum()))
                 self._restore = target if target > bar.maximum() else None            # layout is not finished yet: finish restoring later
-        finally: self._programmatic = False
+        finally:
+            self._programmatic = False
+            viewport.setUpdatesEnabled(True)
 
 
 class LossChart(QWidget):

@@ -4,9 +4,9 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch, sentinel
+from unittest.mock import PropertyMock, patch, sentinel
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QUrl
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QMenu, QPushButton
@@ -61,6 +61,11 @@ class ChatNavigationTests(unittest.TestCase):
                 return next((action for action in menu.actions() if action.text()==label and action.isEnabled()),None)
         with patch("gui.app.QMenu",Menu): trigger()
         return shown
+
+    def type_into_rename_popup(self,text,key=Qt.Key.Key_Return):
+        """Type a name into the in-app rename popup and press Enter (or another key, such as Escape)."""
+        prompt=self.window.rename_prompt;self.assertTrue(prompt.isVisible(),"the rename popup is not open")
+        prompt.input.setText(text);QTest.keyClick(prompt.input,key)
 
     def reply(self,text,answer="CPU mock reply"):
         if not self.window.active_model: self.load_mock()          # chatting needs a loaded model
@@ -561,6 +566,39 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(card.rows[vulkan].download_button.text(),"Download");self.assertTrue(card.choose_button.isEnabled())
         manager.install_failed.emit("Checksum mismatch");self.assertTrue(card.error.isVisibleTo(card));self.assertIn("Checksum",card.error.text())
 
+    def test_an_older_download_offers_update_and_the_pinned_build_does_not(self):
+        card,manager=self.runtime_card();number=int(manager.tag[1:])
+        self.fake_download("cpu",tag=f"b{number-300}");self.fake_download("vulkan",tag=manager.tag,installed=2.0);manager.refresh()
+        old,current=card.rows[f"managed:b{number-300}-cpu"],card.rows[manager.install_key("vulkan")]
+        self.assertTrue(old.update_button.isVisibleTo(old));self.assertTrue(old.update_badge.isVisibleTo(old))
+        self.assertEqual((old.update_button.text(),old.update_button.toolTip().startswith(f"Install llama.cpp {manager.tag}")),("Update",True))
+        self.assertTrue(old.open_button.isVisibleTo(old) and old.remove_button.isVisibleTo(old))     # still manageable as before
+        self.assertFalse(current.update_button.isVisibleTo(current));self.assertFalse(current.update_badge.isVisibleTo(current))
+        missing=card.rows[manager.install_key("cpu")]                                                # not installed: only Download
+        self.assertFalse(missing.update_button.isVisibleTo(missing))
+        with patch.object(manager,"update") as update:
+            QTest.mouseClick(old.update_button,Qt.MouseButton.LeftButton)
+            update.assert_called_once_with(f"managed:b{number-300}-cpu")
+
+    def test_an_update_shows_progress_and_cancel_on_the_row_it_replaces(self):
+        card,manager=self.runtime_card();number=int(manager.tag[1:]);key=f"managed:b{number-300}-cpu"
+        self.fake_download("cpu",tag=f"b{number-300}");self.fake_download("vulkan",tag=f"b{number-300}",installed=2.0);manager.refresh()
+        with patch.object(type(manager),"installing",property(lambda self:True)),patch.object(manager,"cancel_install") as cancel:
+            manager._installing_flavor="cpu";manager._replacing=f"b{number-300}-cpu";card.refresh()
+            row=card.rows[key];self.assertEqual(manager.updating_key,key)
+            self.assertEqual(row.update_button.text(),"Cancel");self.assertTrue(row.progress.isVisibleTo(row));self.assertTrue(row.isEnabled())
+            for button in (row.use_button,row.open_button,row.remove_button): self.assertFalse(button.isEnabled())   # cannot be removed mid-update
+            catalog=card.rows[manager.install_key("cpu")]                     # the same flavor in the catalog is not shown as a second download
+            self.assertFalse(catalog.progress.isVisibleTo(catalog));self.assertFalse(catalog.isEnabled())
+            other=card.rows[f"managed:b{number-300}-vulkan"];self.assertFalse(other.isEnabled())          # other runtimes wait
+            self.assertFalse(card.choose_button.isEnabled())
+            manager.progress.emit(5_000_000,20_000_000,"Downloading 1/2")
+            self.assertEqual((row.progress.value(),row.progress.maximum()),(5_000_000,20_000_000));self.assertIn("5 / 20 MB",row.progress.format())
+            QTest.mouseClick(row.update_button,Qt.MouseButton.LeftButton);cancel.assert_called_once()
+        manager._installing_flavor="";manager._replacing="";card.refresh()
+        self.assertEqual(card.rows[key].update_button.text(),"Update");self.assertTrue(card.rows[key].isEnabled())
+        self.assertTrue(card.rows[manager.install_key("cpu")].download_button.isVisibleTo(card))
+
     def test_other_builds_stay_manageable_beside_the_catalog(self):
         card,manager=self.runtime_card()
         old=self.fake_download("cpu",tag="bOLD")
@@ -863,6 +901,23 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertLessEqual(away,2)                                  # before the fix it was away from the end on ~9 frames in 10
         self.assertGreaterEqual(bar.value(),bar.maximum()-6)
 
+    def test_following_a_long_reply_paints_one_steady_frame_per_redraw(self):
+        """Qt reports a stale scroll range right after setHtml and fixes it on the next paint. Pinning the view to it
+        painted two frames per redraw at two different positions (the end of a half-laid-out document, then the real end),
+        which showed as flicker that grew with the length of the reply."""
+        t=Transcript();t.resize(700,420);t.show();QTest.qWait(30);bar=t.verticalScrollBar();frames=[]
+        class Probe(QObject):
+            def eventFilter(self,_watched,event):
+                if event.type()==QEvent.Type.Paint: frames.append((bar.value(),bar.maximum()))
+                return False
+        probe=Probe(t);t.viewport().installEventFilter(probe)
+        chunks=40;_messages,_away=self.long_reply_stream(t,chunks,pause=20)
+        grown=[f for f in frames if f[1]>0]
+        backwards=sum(1 for a,b in zip(grown,grown[1:]) if b[0]<a[0]-6)
+        self.assertEqual(backwards,0,"the view jumped back between two frames of the same redraw")
+        self.assertLessEqual(len(frames),chunks+3,f"{len(frames)} frames painted for {chunks} redraws")
+        self.assertTrue(all(value>=maximum-6 for value,maximum in grown[1:]),"a frame was painted away from the end while following")
+
     def test_the_view_stays_put_once_you_scroll_up_and_resumes_when_you_return_to_the_end(self):
         t=Transcript();t.resize(700,420);t.show();QTest.qWait(30)
         messages,_=self.long_reply_stream(t,20);bar=t.verticalScrollBar()
@@ -924,6 +979,51 @@ class ChatNavigationTests(unittest.TestCase):
         QTest.mouseMove(vp,QPoint(rect.right()-12,rect.center().y()));self.assertEqual(lst.dots_row,row)
         lst.leaveEvent(QEvent(QEvent.Type.Leave))                                             # leaving the list clears it too
         self.assertEqual(lst.dots_row,-1)
+
+    def test_the_dots_stay_on_screen_for_chat_titles_longer_than_the_sidebar(self):
+        """A row used to be as wide as its whole title, which pushed its ⋯ past the edge of the list where nothing could reach it."""
+        w=self.window;lst=w.chat_list
+        for title in ("Hi","Explain how black holes work in simple terms please","A"*45):
+            w._new_chat();self.reply(title);w.current_chat["title"]=title
+        w._refresh_chats();QTest.qWait(30);vp=lst.viewport()
+        self.assertGreaterEqual(lst.count(),3)
+        for row in range(lst.count()):
+            rect=lst.visualItemRect(lst.item(row))
+            self.assertEqual(rect.width(),vp.width(),f"row {row} is wider than the visible list")
+            QTest.mouseMove(vp,QPoint(rect.right()-12,rect.center().y()))
+            self.assertEqual(lst.dots_row,row)                                   # the ⋯ is reachable and highlights
+            self.assertEqual(lst.itemAt(QPoint(rect.right()-12,rect.center().y())),lst.item(row))
+
+    def test_the_dots_keep_working_while_a_reply_is_being_written_or_a_model_loads(self):
+        """The whole list used to be disabled while busy, so the ⋯ neither highlighted nor opened its menu."""
+        w=self.window;self.reply("one");older=w.current_chat["id"];w._new_chat();self.reply("two");current=w.current_chat["id"]
+        lst=w.chat_list;vp=lst.viewport();rect=lst.visualItemRect(lst.item(1))
+        states=[]
+        class Menu(QMenu):
+            def exec(menu,position=None,*args):
+                states.append({action.text():action.isEnabled() for action in menu.actions()});return None
+        with patch.object(type(w.engine),"busy",new_callable=PropertyMock,return_value=True):
+            w._set_busy(True)
+            self.assertTrue(lst.isEnabled())
+            QTest.mouseMove(vp,QPoint(rect.right()-12,rect.center().y()))
+            self.assertEqual(lst.dots_row,1);self.assertEqual(vp.cursor().shape(),Qt.CursorShape.PointingHandCursor)
+            with patch("gui.app.QMenu",Menu): QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.right()-12,rect.center().y()))
+            self.assertEqual(states,[{"Rename":False,"Export":True,"Delete":False}])   # the menu opens; only what cannot happen mid-reply is greyed out
+            with patch("gui.app.QMenu",Menu): w.chat_list.customContextMenuRequested.emit(QPoint(rect.right()-12,rect.center().y()))
+            self.assertEqual(len(states),2)                                          # right-click opens it too
+            QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.left()+20,rect.center().y()))
+            self.assertEqual(w.current_chat["id"],current)                           # the row itself does not switch chats mid-reply
+            QTest.keyClick(lst,Qt.Key.Key_Down);self.assertEqual(w.current_chat["id"],current)
+        w._set_busy(False)
+        QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.left()+20,rect.center().y()))
+        self.assertEqual(w.current_chat["id"],older)                                 # and opens the chat again once the reply is done
+
+    def test_locked_rows_stop_hover_highlighting_but_the_open_chat_keeps_its_selected_look(self):
+        w=self.window;sheet=self.app.styleSheet()
+        self.assertIn('QListWidget[locked="true"]::item:hover:!selected',sheet)       # never overrides the selected row's background
+        self.assertNotIn('QListWidget[locked="true"]::item:hover {',sheet)
+        w._set_busy(True);self.assertEqual(w.chat_list.property("locked"),True)
+        w._set_busy(False);self.assertEqual(w.chat_list.property("locked"),False)
 
     def test_status_card_and_train_badge_follow_activity(self):
         w=self.window
@@ -1008,8 +1108,7 @@ class ChatNavigationTests(unittest.TestCase):
     def test_rename_persists_while_temporary_chat_remains_private(self):
         self.reply("saved chat");saved_id=self.window.current_chat["id"]
         self.window._new_chat(temporary=True);self.reply("temporary secret")
-        with patch("gui.app.QInputDialog.getText",return_value=("  My Aurora 🌌  ",True)):
-            self.window._rename_chat(saved_id)
+        self.window._rename_chat(saved_id);self.type_into_rename_popup("  My Aurora 🌌  ")
         saved=read_json(self.state/"chats.json")
         self.assertEqual(saved[0]["title"],"My Aurora 🌌")
         self.assertNotIn("temporary secret",str(saved))
@@ -1017,11 +1116,45 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(self.window.chat_list.item(0).text(),"My Aurora 🌌")
 
     def test_cancelled_or_empty_rename_preserves_title(self):
-        self.reply("original title");chat=self.window.current_chat
-        for result in (("replacement",False),(" \n ",True)):
-            with patch("gui.app.QInputDialog.getText",return_value=result):self.window._rename_chat(chat["id"])
+        self.reply("original title");chat=self.window.current_chat;prompt=self.window.rename_prompt
+        self.window._rename_chat(chat["id"]);self.type_into_rename_popup("replacement",Qt.Key.Key_Escape)      # Escape cancels
+        self.assertFalse(prompt.isVisible())
+        self.window._rename_chat(chat["id"]);prompt.input.setText("replacement");QTest.mouseClick(prompt.cancel_button,Qt.MouseButton.LeftButton)
+        self.assertFalse(prompt.isVisible())
+        self.window._rename_chat(chat["id"]);prompt.input.setText(" \n ")
+        self.assertFalse(prompt.save_button.isEnabled())                       # an empty name cannot be saved
+        QTest.keyClick(prompt.input,Qt.Key.Key_Return);self.assertTrue(prompt.isVisible())   # Enter does not save it either
+        prompt.dismiss()
         self.assertEqual(chat["title"],"original title")
         self.assertEqual(read_json(self.state/"chats.json")[0]["title"],"original title")
+
+    def test_rename_is_an_in_app_popup_not_a_system_dialog(self):
+        self.reply("first chat");chat=self.window.current_chat;prompt=self.window.rename_prompt
+        self.assertFalse(prompt.isVisible())
+        with patch("PySide6.QtWidgets.QInputDialog.getText") as native:
+            shown=self.choose_from_menu(lambda:self.window._open_chat_menu(),"Rename")
+            native.assert_not_called()
+        self.assertEqual(shown,["Rename","Export","Delete"])
+        self.assertTrue(prompt.isVisible());self.assertIs(prompt.parent(),self.window)          # drawn inside the window
+        self.assertEqual(prompt.geometry(),self.window.rect())                                  # covering all of it
+        self.assertEqual(prompt.input.text(),"first chat");self.assertEqual(prompt.input.selectedText(),"first chat")   # typing replaces the old name
+        self.window.resize(1300,800);QTest.qWait(20);self.assertEqual(prompt.geometry(),self.window.rect())   # and follows the window
+        prompt.input.setText("  Trip   plan  ");QTest.mouseClick(prompt.save_button,Qt.MouseButton.LeftButton)
+        self.assertFalse(prompt.isVisible());self.assertEqual(chat["title"],"Trip plan")
+        self.assertEqual(self.window.chat_list.item(0).text(),"Trip plan")
+        self.assertEqual(read_json(self.state/"chats.json")[0]["title"],"Trip plan")
+
+    def test_a_click_on_the_backdrop_closes_the_rename_popup_without_renaming(self):
+        self.reply("keep this");chat=self.window.current_chat;prompt=self.window.rename_prompt
+        self.window._rename_chat(chat["id"]);prompt.input.setText("something else")
+        QTest.mouseClick(prompt,Qt.MouseButton.LeftButton,pos=QPoint(5,5))
+        self.assertFalse(prompt.isVisible());self.assertEqual(chat["title"],"keep this")
+
+    def test_renaming_a_chat_that_was_deleted_meanwhile_does_nothing(self):
+        self.reply("doomed");chat_id=self.window.current_chat["id"];prompt=self.window.rename_prompt
+        self.window._rename_chat(chat_id);prompt.input.setText("too late")
+        self.window.chats.clear();self.window.current_chat=None                       # the chat is gone while the popup is open
+        QTest.keyClick(prompt.input,Qt.Key.Key_Return);self.assertFalse(prompt.isVisible())
 
     def test_deleting_active_chat_selects_neighbor_then_leaves_an_unsaved_draft(self):
         self.reply("older");older_id=self.window.current_chat["id"]
@@ -1045,8 +1178,7 @@ class ChatNavigationTests(unittest.TestCase):
     def test_failed_history_writes_roll_back_rename_and_delete(self):
         self.reply("keep me");chat=self.window.current_chat
         with patch("gui.app.atomic_json",side_effect=OSError("test disk failure")):
-            with patch("gui.app.QInputDialog.getText",return_value=("replacement",True)):
-                self.window._rename_chat(chat["id"])
+            self.window._rename_chat(chat["id"]);self.type_into_rename_popup("replacement")
             self.window._delete_chat(chat["id"])
         self.assertEqual(chat["title"],"keep me")
         self.assertEqual(self.window.chats,[chat])

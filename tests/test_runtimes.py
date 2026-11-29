@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -297,6 +298,105 @@ class InstallAndResolveTests(unittest.TestCase):
         self.install()
         self.assertEqual(self.custom["path"], "")
         self.assertEqual(self.manager.resolve().source, "managed")
+
+
+    # ---- in-place updates
+    def stage_builds(self, *tags):
+        """Serve the same fake runtime under several build tags (b100, b200, ...), as a release server would."""
+        for tag in tags: shutil.copytree(self.www, self.www.parent / tag)
+
+    def installed_at(self, tag, *flavors):
+        self.stage_builds(tag)
+        self.manager.tag = tag
+        self.manager.flavors = [Flavor(f, f.title(), "d", self.flavor.assets, 1) for f in flavors]
+        for flavor in flavors:
+            self.manager.start_install(flavor)
+            self.assertTrue(pump(self.app, lambda: not self.manager.installing)); self.app.processEvents()
+
+    def test_an_older_download_is_offered_an_update_to_the_pinned_build_only(self):
+        self.installed_at("b100", "cpu")
+        (row,) = self.manager.installed()
+        self.assertEqual(row.update_tag, "")                                   # same build as the app pins: nothing to update
+        self.manager.tag = "b200"; self.stage_builds("b200")
+        (row,) = self.manager.installed()
+        self.assertEqual(row.update_tag, "b200")
+        self.manager.tag = "b50"; (row,) = self.manager.installed()
+        self.assertEqual(row.update_tag, "")                                   # never a downgrade
+        self.manager.tag = "b200"
+        self.manager.flavors = [Flavor("vulkan", "Vulkan", "d", self.flavor.assets, 1)]
+        (row,) = self.manager.installed(); self.assertEqual(row.update_tag, "")   # its flavor is not offered on this system
+        self.manager.flavors = [Flavor("cpu", "CPU", "d", self.flavor.assets, 1)]
+        self.manager.tag = "weird"; (row,) = self.manager.installed(); self.assertEqual(row.update_tag, "")   # unparsable: leave it alone
+
+    def test_nothing_is_offered_for_runtimes_the_app_did_not_download(self):
+        mine = self.root / "mine"; mine.write_bytes(b"#!/bin/sh\n"); mine.chmod(0o755)
+        self.manager.set_custom(str(mine)); self.found_on_path["path"] = str(mine); self.manager.tag = "b200"
+        self.assertEqual([r.update_tag for r in self.manager.installed()], ["", ""])
+        for key in ("custom", "path", "bundled", "managed:nope", "managed:../x"): self.manager.update(key)
+        self.assertFalse(self.manager.installing)
+
+    def test_update_replaces_the_old_build_in_place_and_keeps_it_in_use(self):
+        self.installed_at("b100", "cpu"); old_folder = self.manager.root / "b100-cpu"
+        self.assertTrue(old_folder.is_dir()); self.assertEqual(self.active["name"], "b100-cpu")
+        self.manager.tag = "b200"; self.stage_builds("b200")
+        self.progress.clear(); self.manager.update("managed:b100-cpu")
+        self.assertTrue(self.manager.installing)
+        self.assertEqual(self.manager.updating_key, "managed:b100-cpu")        # the UI can show which row is updating
+        self.assertTrue(pump(self.app, lambda: not self.manager.installing)); self.app.processEvents()
+        self.assertEqual(self.failures, []); self.assertEqual(self.manager.updating_key, "")
+        self.assertFalse(old_folder.exists(), "the old build is deleted once the new one is verified")
+        (row,) = self.manager.installed()
+        self.assertEqual((row.name, row.active, row.update_tag), ("llama.cpp b200 \u00b7 Cpu", True, ""))
+        self.assertEqual(self.active["name"], "b200-cpu"); self.assertEqual(self.manager.resolve().version, "b200")
+        self.assertTrue(os.access(self.manager.resolve().path, os.X_OK))
+        self.assertTrue(any(total > 0 for _d, total, _t in self.progress))
+
+    def test_updating_one_runtime_does_not_change_which_one_is_in_use(self):
+        self.installed_at("b100", "cpu", "vulkan")
+        self.assertEqual(self.active["name"], "b100-vulkan")                   # the last download is in use
+        self.manager.tag = "b200"; self.stage_builds("b200")
+        self.manager.update("managed:b100-cpu"); self.assertTrue(pump(self.app, lambda: not self.manager.installing)); self.app.processEvents()
+        rows = {r.name: r for r in self.manager.installed()}
+        self.assertEqual(set(rows), {"llama.cpp b200 \u00b7 Cpu", "llama.cpp b100 \u00b7 Vulkan"})
+        self.assertTrue(rows["llama.cpp b100 \u00b7 Vulkan"].active); self.assertFalse(rows["llama.cpp b200 \u00b7 Cpu"].active)
+        self.assertEqual(self.active["name"], "b100-vulkan")
+
+    def test_updating_does_not_drop_a_custom_runtime_choice(self):
+        self.installed_at("b100", "cpu")
+        mine = self.root / "mine"; mine.write_bytes(b"#!/bin/sh\n"); mine.chmod(0o755); self.manager.set_custom(str(mine))
+        self.manager.tag = "b200"; self.stage_builds("b200")
+        self.manager.update("managed:b100-cpu"); self.assertTrue(pump(self.app, lambda: not self.manager.installing)); self.app.processEvents()
+        self.assertEqual(self.custom["path"], str(mine))                       # an update is not a fresh choice, unlike a download
+
+    def test_a_failed_update_leaves_the_working_runtime_untouched(self):
+        self.installed_at("b100", "cpu"); self.manager.tag = "b200"; self.stage_builds("b200")
+        bad = self.www.parent / "b200" / "runtime.tar.gz"; data = bytearray(bad.read_bytes()); data[-5] ^= 0xFF; bad.write_bytes(bytes(data))
+        self.manager.update("managed:b100-cpu"); self.assertTrue(pump(self.app, lambda: not self.manager.installing)); self.app.processEvents()
+        self.assertTrue(self.failures and "Checksum mismatch" in self.failures[0], self.failures)
+        (row,) = self.manager.installed()
+        self.assertEqual((row.name, row.active, row.update_tag), ("llama.cpp b100 \u00b7 Cpu", True, "b200"))   # still there, still offered
+        self.assertTrue((self.manager.root / "b100-cpu").is_dir()); self.assertFalse((self.manager.root / "b200-cpu").exists())
+        self.assertEqual(self.manager.updating_key, "")
+
+    def test_a_cancelled_update_leaves_the_working_runtime_untouched_and_silent(self):
+        self.installed_at("b100", "cpu"); self.manager.tag = "b200"; self.stage_builds("b200")
+        slow = self.www.parent / "b200" / "runtime.tar.gz"; slow.write_bytes(slow.read_bytes() + os.urandom(6_000_000))
+        self.manager.flavors = [Flavor("cpu", "Cpu", "d", (Asset("runtime.tar.gz", hashlib.sha256(slow.read_bytes()).hexdigest()),), 1)]
+        self.failures.clear(); self.manager.update("managed:b100-cpu"); self.manager.cancel_install()
+        self.assertTrue(pump(self.app, lambda: not self.manager.installing)); self.app.processEvents()
+        self.assertEqual(self.failures, [])
+        (row,) = self.manager.installed(); self.assertEqual((row.name, row.active), ("llama.cpp b100 \u00b7 Cpu", True))
+
+    def test_update_is_refused_while_another_install_is_running_or_when_there_is_nothing_newer(self):
+        self.installed_at("b100", "cpu")
+        self.manager.update("managed:b100-cpu")                                # same build as pinned: nothing to do
+        self.assertFalse(self.manager.installing)
+        self.manager.tag = "b200"; self.stage_builds("b200")
+        slow = self.www.parent / "b200" / "runtime.tar.gz"; slow.write_bytes(slow.read_bytes() + os.urandom(6_000_000))
+        self.manager.flavors = [Flavor("cpu", "Cpu", "d", (Asset("runtime.tar.gz", hashlib.sha256(slow.read_bytes()).hexdigest()),), 1)]
+        self.manager.update("managed:b100-cpu"); first = self.manager._thread
+        self.manager.update("managed:b100-cpu"); self.assertIs(self.manager._thread, first)   # a second click starts nothing
+        self.manager.cancel_install(); pump(self.app, lambda: not self.manager.installing)
 
 
 class ExternalEnvironmentTests(unittest.TestCase):
