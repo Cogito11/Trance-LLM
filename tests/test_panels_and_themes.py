@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from gui import theme
 from gui.app import MainWindow
@@ -272,27 +272,59 @@ class PanelToggleTests(WindowCase):
         saved = read_json(self.state / "settings.json")
         self.assertEqual((saved["theme"], saved["temperature"], saved["hide_sidebar"]), ("amber", 0.3, True))
 
-    def test_other_screens_always_keep_their_navigation_and_their_own_panels(self):
+    def test_the_sidebar_can_be_hidden_on_every_screen_and_the_generation_panel_stays_with_chat(self):
         w = self.window(preferences={"hide_sidebar": True, "hide_generation": True}); self.chat(w)
         self.assertFalse(w.sidebar.isVisibleTo(w))
         for index in (5, 2, 3, 4, 6, 7, 8):
             w._show_page(index); self.settle()
-            self.assertTrue(w.sidebar.isVisibleTo(w), f"page {index} needs the sidebar to get anywhere else")
+            self.assertFalse(w.sidebar.isVisibleTo(w), f"page {index} follows the hidden sidebar")
             self.assertFalse(w.settings.isVisibleTo(w))
         w._show_page(1); self.settle()
-        self.assertTrue(w.sidebar.isVisibleTo(w)); self.assertTrue(w.settings.isVisibleTo(w), "Compare uses the generation settings")
+        self.assertFalse(w.sidebar.isVisibleTo(w)); self.assertTrue(w.settings.isVisibleTo(w), "Compare uses the generation settings, whatever the sidebar does")
         w._show_page(0); self.settle()
         self.assertFalse(w.sidebar.isVisibleTo(w)); self.assertFalse(w.settings.isVisibleTo(w))
 
-    def test_keyboard_shortcuts_toggle_the_panels_on_the_chat_screen_only(self):
+    def test_every_screen_has_a_sidebar_button_left_of_its_heading_that_hides_and_shows_the_sidebar(self):
+        w = self.window(); self.chat(w)
+        self.assertEqual(len(w.page_toggles), w.pages.count() - 1, "one button for each screen but Chat, which has its own")
+        for index in range(1, w.pages.count()):
+            w._show_page(index); self.settle()
+            toggle = w.page_toggles[index - 1]
+            heading = w.pages.widget(index).findChild(QLabel, "title")
+            self.assertTrue(toggle.isVisibleTo(w), f"page {index}")
+            self.assertLess(toggle.mapTo(w, toggle.rect().topRight()).x(), heading.mapTo(w, heading.rect().topLeft()).x() + 1, f"page {index}: left of the heading")
+            self.assertTrue(w.sidebar.isVisibleTo(w) and toggle.is_open())
+            QTest.mouseClick(toggle, Qt.MouseButton.LeftButton); self.settle()
+            self.assertFalse(w.sidebar.isVisibleTo(w), f"page {index}"); self.assertFalse(toggle.is_open())
+            self.assertTrue(toggle.isVisibleTo(w), f"page {index}: the way back must stay on screen")
+            self.assertIn("Show", toggle.toolTip())
+            QTest.mouseClick(toggle, Qt.MouseButton.LeftButton); self.settle()
+            self.assertTrue(w.sidebar.isVisibleTo(w), f"page {index}"); self.assertTrue(toggle.is_open())
+
+    def test_the_choice_follows_you_from_screen_to_screen_and_is_remembered(self):
+        w = self.window(); self.chat(w); w._show_page(5); self.settle()
+        QTest.mouseClick(w.page_toggles[4], Qt.MouseButton.LeftButton); self.settle()
+        for index in (4, 2, 0, 7):
+            w._show_page(index); self.settle()
+            self.assertFalse(w.sidebar.isVisibleTo(w), f"page {index}")
+            self.assertFalse((w.sidebar_toggle if index == 0 else w.page_toggles[index - 1]).is_open())
+        self.assertIs(read_json(self.state / "settings.json")["hide_sidebar"], True)
+        w.close(); again = self.window(); self.chat(again); again._show_page(6); self.settle()
+        self.assertFalse(again.sidebar.isVisibleTo(again)); self.assertFalse(again.page_toggles[5].is_open())
+        QTest.mouseClick(again.page_toggles[5], Qt.MouseButton.LeftButton); self.settle()
+        self.assertTrue(again.sidebar.isVisibleTo(again))
+
+    def test_keyboard_shortcuts_toggle_the_sidebar_anywhere_and_the_generation_panel_on_chat_only(self):
         w = self.window(); self.chat(w)
         left, right = w._pane_shortcuts
         self.assertEqual((left.key().toString(), right.key().toString()), ("Ctrl+B", "Ctrl+Shift+B"))
         left.activated.emit(); right.activated.emit(); self.settle()
         self.assertFalse(w.sidebar.isVisibleTo(w)); self.assertFalse(w.settings.isVisibleTo(w))
-        w._show_page(5); self.settle(); left.activated.emit()
-        self.assertIsNot(w.preferences.get("hide_sidebar"), False, "no change off the chat screen")
-        self.assertTrue(w.sidebar.isVisibleTo(w))
+        w._show_page(5); self.settle(); right.activated.emit(); self.settle()
+        self.assertIs(w.preferences.get("hide_generation"), True, "the generation panel is not toggled off the chat screen")
+        self.assertFalse(w.sidebar.isVisibleTo(w))
+        left.activated.emit(); self.settle()
+        self.assertTrue(w.sidebar.isVisibleTo(w)); self.assertIs(w.preferences.get("hide_sidebar"), False)
 
     def test_the_buttons_have_names_for_screen_readers_that_follow_the_state(self):
         w = self.window(); self.chat(w)
@@ -401,7 +433,7 @@ class NarrowWindowTests(WindowCase):
     def test_the_composer_stays_usable_at_the_narrowest_width(self):
         w = self.window(preferences={"hide_sidebar": True, "hide_generation": True}); self.chat(w)
         self.drag_narrower(w, 200)
-        for widget in (w.think_button, w.stop_button, w.send_button, w.composer):
+        for widget in (w.think_button, w.send_button, w.composer):
             self.assertTrue(widget.isVisibleTo(w))
             self.assertLessEqual(widget.mapTo(w, widget.rect().bottomRight()).x(), w.width())
 

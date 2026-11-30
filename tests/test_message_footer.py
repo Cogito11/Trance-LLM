@@ -1,0 +1,403 @@
+"""CPU-only tests for the single Send/Stop button and the footer under each reply: speed, Copy, Edit, Branch, Delete.
+
+No engine process is started; generation is mocked out.
+"""
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication, QTextCursor
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QToolTip
+
+from gui import theme
+from gui.app import MainWindow
+from gui.storage import atomic_json, completed_context, new_chat, read_json
+from gui.widgets import FOOTER_MARK, STYLE, Transcript, reply_status
+
+
+def metrics(tokens=612, seconds=14.3, speed=42.66, reason="stop"):
+    return {"generated_tokens": tokens, "elapsed_seconds": seconds, "reason": reason, "tokens_per_second": speed}
+
+
+def exchange(question, answer, **extra):
+    return [{"role": "user", "content": question},
+            {"role": "assistant", "content": answer, "status": "complete", "model_name": "Test model", "metrics": metrics(), **extra}]
+
+
+def saved_chat(title="Black holes", exchanges=2):
+    chat = new_chat("/unused-cpu-model.bin"); chat["title"] = title
+    for n in range(exchanges): chat["messages"] += exchange(f"question {n + 1}", f"**answer** {n + 1}")
+    return chat
+
+
+class FooterCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setStyleSheet(STYLE)
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="trance-footer-")
+        self.state = Path(self.temp.name)
+        self.patches = [patch("gui.app.latest_run", return_value=None), patch("gui.app.discover_gguf", return_value=[])]
+        for p in self.patches: p.start()
+
+    def tearDown(self):
+        for w in getattr(self, "windows", []): w.operation = None; w.close()
+        self.app.processEvents()
+        sheet = theme.apply_palette("teal")
+        if self.app.styleSheet() != sheet: self.app.setStyleSheet(sheet)
+        for p in self.patches: p.stop()
+        self.temp.cleanup()
+
+    # ---- helpers ---------------------------------------------------------------------------------------------------
+    def window(self, chats=()):
+        atomic_json(self.state / "chats.json", list(chats))
+        w = MainWindow(state_dir=self.state, binary=Path("/unused-cpu-test-engine")); w.timer.stop()
+        self.windows = getattr(self, "windows", []) + [w]
+        p = patch.object(w.engine, "generate"); self.mock_generate = p.start(); self.addCleanup(p.stop)
+        w.resize(1300, 860); w.show(); self.settle()
+        return w
+
+    def settle(self):
+        for _ in range(2): QTest.qWait(30); self.app.processEvents()
+
+    def parts(self, w, index):
+        for i, parts in w.transcript._visible_footers():
+            if i == index: return {name: (rect, tip, enabled) for name, rect, tip, enabled in parts}
+        return {}
+
+    def click(self, w, index, name):
+        rect = self.parts(w, index)[name][0]
+        QTest.mouseClick(w.transcript.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, rect.center().toPoint())
+        self.settle()
+
+    def busy(self, w, on=True):
+        w.operation = "chat" if on else None
+        w._set_busy(on)
+
+    def saved_titles(self):
+        return [c["title"] for c in read_json(self.state / "chats.json")]
+
+
+class SendStopButtonTests(FooterCase):
+    def test_one_button_says_send_with_an_arrow_until_a_reply_is_being_written(self):
+        w = self.window()
+        button = w.send_button
+        self.assertEqual((button.mode(), button.text()), ("send", "Send"))
+        self.assertFalse(button.icon().isNull()); self.assertEqual(button.accessibleName(), "Send message")
+        self.assertFalse(hasattr(w, "stop_button"), "Stop is no longer a button of its own")
+
+    def test_it_becomes_stop_with_a_square_while_a_reply_is_being_written_and_back_afterwards(self):
+        w = self.window(); button = w.send_button
+        send_icon = button.icon().pixmap(button.iconSize()).toImage()
+        width = button.width()
+        self.busy(w); self.settle()
+        self.assertEqual((button.mode(), button.text()), ("stop", "Stop"))
+        self.assertTrue(button.isEnabled()); self.assertEqual(button.accessibleName(), "Stop response")
+        self.assertNotEqual(button.icon().pixmap(button.iconSize()).toImage(), send_icon, "a different icon: the square")
+        self.assertEqual(button.width(), width, "it does not change size when it changes job")
+        self.busy(w, False); self.settle()
+        self.assertEqual((button.mode(), button.text()), ("send", "Send")); self.assertTrue(button.isEnabled())
+
+    def test_stop_stops_and_send_sends(self):
+        w = self.window()
+        w.engine.loaded_model = "/unused-cpu-model.bin"; w._active_model_changed()
+        w.composer.setPlainText("hello")
+        QTest.mouseClick(w.send_button, Qt.MouseButton.LeftButton)
+        self.mock_generate.assert_called_once()
+        self.assertEqual(w.send_button.mode(), "stop")
+        with patch.object(w.engine, "cancel") as cancel:
+            QTest.mouseClick(w.send_button, Qt.MouseButton.LeftButton)
+            cancel.assert_called_once()
+        self.mock_generate.assert_called_once()                    # clicking Stop did not send anything
+
+    def test_it_cannot_send_while_a_model_loads_or_training_runs_and_only_a_chat_reply_turns_it_into_stop(self):
+        w = self.window(); button = w.send_button
+        w.operation = "load"; w._set_busy(True)
+        self.assertEqual(button.mode(), "send"); self.assertFalse(button.isEnabled())
+        w.operation = None; w._set_busy(False)
+        w.training_active = True; w._set_busy(False)
+        self.assertEqual(button.mode(), "send"); self.assertFalse(button.isEnabled())
+        w.training_active = False; w._set_busy(False)
+        self.assertTrue(button.isEnabled())
+
+    def test_the_icon_follows_the_theme(self):
+        w = self.window(); before = w.send_button.icon().pixmap(w.send_button.iconSize()).toImage()
+        theme.apply_palette("white"); w.send_button.restyle()
+        self.assertNotEqual(w.send_button.icon().pixmap(w.send_button.iconSize()).toImage(), before)
+
+
+class FooterTests(FooterCase):
+    def test_a_finished_reply_ends_with_the_speed_and_four_buttons_and_nothing_else_does(self):
+        w = self.window([saved_chat()])
+        self.assertEqual([i for i, _ in w.transcript._footers], [1, 3], "replies only, not your own messages")
+        parts = self.parts(w, 1)
+        self.assertEqual(list(parts), ["speed", "copy", "edit", "branch", "delete"])
+        self.assertTrue(all(enabled for _, _, enabled in parts.values()))
+        xs = [parts[name][0].left() for name in parts]; self.assertEqual(xs, sorted(xs), "left to right, in that order")
+
+    def test_the_counter_shows_tokens_per_second_and_the_tokens_and_seconds_appear_on_hover(self):
+        w = self.window([saved_chat()]); t = w.transcript
+        self.assertEqual(t._speed_text(t._message(1)), ("42.7 tok/s", "612 tokens \u00b7 14.3 s"))
+        self.assertNotIn("tok/s", t.toPlainText(), "the old line of text under the reply is gone")
+        QToolTip.hideText()
+        QTest.mouseMove(t.viewport(), self.parts(w, 1)["speed"][0].center().toPoint()); self.settle()
+        self.assertTrue(QToolTip.isVisible()); self.assertEqual(QToolTip.text(), "612 tokens \u00b7 14.3 s")
+        QTest.mouseMove(t.viewport(), self.parts(w, 1)["copy"][0].center().toPoint()); QTest.qWait(450)      # a hidden tip fades for 300 ms
+        self.assertFalse(QToolTip.isVisible() and QToolTip.text() == "612 tokens \u00b7 14.3 s", "leaving the counter hides it")
+
+    def test_speed_falls_back_to_the_token_count_and_big_numbers_are_grouped(self):
+        t = Transcript(actions=True)
+        t.render([{"role": "assistant", "content": "x", "status": "complete", "metrics": metrics(1234, 2.0, None)}])
+        self.assertEqual(t._speed_text(t._message(0)), ("1,234 tokens", "1,234 tokens \u00b7 2.0 s"))
+        t.render([{"role": "assistant", "content": "x", "status": "complete", "metrics": metrics(8000, 2.0, 4000.0)}])
+        self.assertEqual(t._speed_text(t._message(0))[0], "4,000.0 tok/s")
+        t.render([{"role": "assistant", "content": "", "status": "cancelled", "metrics": metrics(0, 0.1, None, "cancelled")}])
+        self.assertEqual(t._speed_text(t._message(0)), ("", ""), "nothing to count")
+
+    def test_why_a_reply_ended_early_is_still_said(self):
+        self.assertEqual(reply_status({"metrics": metrics(reason="cancelled")}), "stopped")
+        self.assertEqual(reply_status({"metrics": metrics(reason="length"), "token_limit": 160}), "response limit reached")
+        self.assertEqual(reply_status({"metrics": metrics(reason="length"), "token_limit": 0}), "context window full")
+        self.assertEqual(reply_status({"metrics": metrics(), "edited": True}), "edited")
+        self.assertEqual(reply_status({"metrics": metrics()}), "")
+        chat = saved_chat(exchanges=1); chat["messages"][1]["metrics"] = metrics(reason="length"); chat["messages"][1]["token_limit"] = 160
+        w = self.window([chat])
+        self.assertEqual(self.parts(w, 1)["status"][1], "response limit reached")
+
+    def test_replies_without_numbers_and_failed_replies_keep_their_note_as_text(self):
+        old = exchange("old question", "an older answer"); del old[1]["metrics"]; old[1]["note"] = "12.0 tok/s \u00b7 5 tokens \u00b7 0.4s"
+        failed = exchange("another", ""); failed[1].update(status="failed", note="The engine stopped unexpectedly"); del failed[1]["metrics"]
+        chat = new_chat(); chat["title"] = "Mixed"; chat["messages"] = old + failed
+        w = self.window([chat]); text = w.transcript.toPlainText()
+        self.assertIn("12.0 tok/s", text); self.assertIn("The engine stopped unexpectedly", text)
+        self.assertNotIn("speed", self.parts(w, 1)); self.assertIn("delete", self.parts(w, 1))
+        self.assertNotIn("speed", self.parts(w, 3))
+        self.assertFalse(self.parts(w, 3)["copy"][2], "nothing to copy in an empty reply")
+        self.assertFalse(self.parts(w, 3)["edit"][2]); self.assertTrue(self.parts(w, 3)["delete"][2], "but it can still be deleted")
+
+    def test_a_reply_has_no_footer_while_it_is_being_written(self):
+        chat = saved_chat(exchanges=1); chat["messages"] += [{"role": "user", "content": "more"}, {"role": "assistant", "content": "par", "status": "generating"}]
+        w = self.window([chat])
+        w.current_chat["messages"][3]["status"] = "generating"; w.transcript.render(w.current_chat["messages"])    # (a saved one would have been marked interrupted on load)
+        self.assertEqual([i for i, _ in w.transcript._footers], [1])
+
+    def test_the_comparison_pages_keep_the_plain_note(self):
+        w = self.window(); view = w.compare_views[0]
+        view.render([{"role": "assistant", "content": "answer", "status": "complete", "metrics": metrics(), "note": "42.7 tok/s \u00b7 612 tokens \u00b7 14.3s"}])
+        self.assertEqual(view._footers, []); self.assertIn("42.7 tok/s \u00b7 612 tokens \u00b7 14.3s", view.toPlainText())
+
+    def test_the_invisible_marker_never_reaches_the_clipboard(self):
+        w = self.window([saved_chat()]); t = w.transcript
+        self.assertIn(FOOTER_MARK, t.toPlainText()); t.selectAll()
+        self.assertNotIn(FOOTER_MARK, t.createMimeDataFromSelection().text())
+
+    def test_message_text_cannot_fake_a_footer(self):
+        chat = saved_chat(exchanges=1); chat["messages"][1]["content"] = f"sneaky{FOOTER_MARK}text"
+        w = self.window([chat])
+        self.assertEqual([i for i, _ in w.transcript._footers], [1]); self.assertEqual(w.transcript.toPlainText().count(FOOTER_MARK), 1)
+
+    def test_buttons_are_disabled_while_a_reply_is_being_written_except_copy(self):
+        w = self.window([saved_chat()])
+        self.busy(w); self.settle()
+        parts = self.parts(w, 1)
+        self.assertTrue(parts["copy"][2])
+        for name in ("edit", "branch", "delete"): self.assertFalse(parts[name][2], name); self.assertIn("available when", parts[name][1])
+        before = copy.deepcopy(w.current_chat["messages"])
+        for name in ("edit", "branch", "delete"): self.click(w, 1, name)
+        self.assertFalse(w.edit_prompt.isVisible()); self.assertEqual(w.current_chat["messages"], before); self.assertEqual(len(w.chats), 1)
+        w._message_action("delete", 1); w._message_action("branch", 1)          # and the window refuses even if asked another way
+        self.assertEqual(w.current_chat["messages"], before); self.assertEqual(len(w.chats), 1)
+        self.busy(w, False); self.settle()
+        self.assertTrue(all(enabled for _, _, enabled in self.parts(w, 1).values()))
+
+    def test_the_footer_follows_the_text_when_it_scrolls_and_wraps(self):
+        w = self.window([saved_chat(exchanges=12)]); t = w.transcript
+        bar = t.verticalScrollBar(); self.assertGreater(bar.maximum(), 0)
+        bar.setValue(0); self.settle()
+        first = {i: p["copy"][0].center().y() for i in (1, 3) for p in [self.parts(w, i)]}
+        bar.setValue(60); self.settle()
+        self.assertAlmostEqual(self.parts(w, 1)["copy"][0].center().y(), first[1] - 60, delta=1)
+        visible = [i for i, _ in t._visible_footers()]; self.assertLess(len(visible), 12, "only what is on screen is laid out")
+        w.resize(700, 860); self.settle(); self.assertTrue(self.parts(w, visible[0]))
+        self.assertEqual(len(t._footers), 12)
+
+
+class CopyTests(FooterCase):
+    def test_copy_puts_the_reply_text_on_the_clipboard_and_says_so(self):
+        w = self.window([saved_chat()]); QGuiApplication.clipboard().setText("")
+        self.click(w, 1, "copy")
+        self.assertEqual(QGuiApplication.clipboard().text(), "**answer** 1", "the reply as the model wrote it, markdown and all")
+        self.assertEqual(self.parts(w, 1)["copy"][1], "Copied"); self.assertEqual(self.parts(w, 3)["copy"][1], "Copy")
+        w.transcript._forget_reply_copied(1)
+        self.assertEqual(self.parts(w, 1)["copy"][1], "Copy")
+
+    def test_copy_works_while_a_reply_is_being_written(self):
+        w = self.window([saved_chat()]); self.busy(w); QGuiApplication.clipboard().setText("")
+        self.click(w, 3, "copy"); self.assertEqual(QGuiApplication.clipboard().text(), "**answer** 2")
+
+
+class EditTests(FooterCase):
+    def test_edit_opens_the_reply_in_a_popup_and_save_replaces_it_everywhere(self):
+        w = self.window([saved_chat()])
+        self.click(w, 1, "edit")
+        prompt = w.edit_prompt; self.assertTrue(prompt.isVisible()); self.assertEqual(prompt.input.toPlainText(), "**answer** 1")
+        prompt.input.setPlainText("A better answer."); QTest.mouseClick(prompt.save_button, Qt.MouseButton.LeftButton); self.settle()
+        self.assertFalse(prompt.isVisible())
+        message = w.current_chat["messages"][1]
+        self.assertEqual((message["content"], message["edited"]), ("A better answer.", True))
+        self.assertEqual(read_json(self.state / "chats.json")[0]["messages"][1]["content"], "A better answer.")
+        self.assertIn("A better answer.", w.transcript.toPlainText())
+        self.assertEqual(self.parts(w, 1)["status"][1], "edited")
+        self.assertEqual(message["metrics"]["generated_tokens"], 612, "the speed is still the original generation's")
+        self.assertEqual(completed_context(w.current_chat["messages"])[1]["content"], "A better answer.", "later prompts use the edited text")
+
+    def test_cancel_escape_and_an_unchanged_text_change_nothing(self):
+        w = self.window([saved_chat()]); before = copy.deepcopy(w.current_chat["messages"])
+        self.click(w, 1, "edit"); w.edit_prompt.input.setPlainText("typed but cancelled"); QTest.mouseClick(w.edit_prompt.cancel_button, Qt.MouseButton.LeftButton)
+        self.click(w, 1, "edit"); w.edit_prompt.input.setPlainText("typed then escape"); QTest.keyClick(w.edit_prompt, Qt.Key.Key_Escape)
+        self.click(w, 1, "edit"); QTest.mouseClick(w.edit_prompt.save_button, Qt.MouseButton.LeftButton)
+        self.assertFalse(w.edit_prompt.isVisible()); self.assertEqual(w.current_chat["messages"], before)
+
+    def test_a_reply_cannot_be_edited_down_to_nothing(self):
+        w = self.window([saved_chat()]); self.click(w, 1, "edit")
+        w.edit_prompt.input.setPlainText("   \n "); self.assertFalse(w.edit_prompt.save_button.isEnabled())
+        QTest.keyClick(w.edit_prompt.input, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        self.assertTrue(w.edit_prompt.isVisible()); self.assertEqual(w.current_chat["messages"][1]["content"], "**answer** 1")
+
+    def test_ctrl_enter_saves_and_plain_enter_adds_a_line(self):
+        w = self.window([saved_chat()]); self.click(w, 1, "edit")
+        w.edit_prompt.input.setPlainText("one"); w.edit_prompt.input.moveCursor(QTextCursor.MoveOperation.End)
+        QTest.keyClick(w.edit_prompt.input, Qt.Key.Key_Return)
+        self.assertTrue(w.edit_prompt.isVisible()); self.assertEqual(w.edit_prompt.input.toPlainText(), "one\n")
+        w.edit_prompt.input.insertPlainText("two"); QTest.keyClick(w.edit_prompt.input, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier); self.settle()
+        self.assertFalse(w.edit_prompt.isVisible()); self.assertEqual(w.current_chat["messages"][1]["content"], "one\ntwo")
+
+    def test_a_failed_history_write_leaves_the_reply_as_it_was(self):
+        w = self.window([saved_chat()])
+        self.click(w, 1, "edit"); w.edit_prompt.input.setPlainText("will not stick")
+        with patch.object(w, "_save_chats", return_value=False): QTest.mouseClick(w.edit_prompt.save_button, Qt.MouseButton.LeftButton)
+        message = w.current_chat["messages"][1]; self.assertEqual(message["content"], "**answer** 1"); self.assertNotIn("edited", message)
+
+    def test_a_temporary_chat_can_be_edited_without_entering_history(self):
+        w = self.window(); chat = saved_chat(exchanges=1); chat["temporary"] = True
+        w.current_chat = chat; w._display_chat(); self.settle()
+        self.click(w, 1, "edit"); w.edit_prompt.input.setPlainText("private edit"); QTest.mouseClick(w.edit_prompt.save_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(chat["messages"][1]["content"], "private edit"); self.assertEqual(read_json(self.state / "chats.json"), [])
+
+
+class BranchTests(FooterCase):
+    def test_branch_copies_the_chat_up_to_that_reply_into_a_new_chat_and_opens_it(self):
+        original = saved_chat("Black holes", exchanges=3); w = self.window([original]); before = copy.deepcopy(original)
+        self.click(w, 3, "branch")                                   # the second reply
+        self.assertEqual([c["title"] for c in w.chats], ["Black holes (branch)", "Black holes"])
+        branch = w.current_chat
+        self.assertIs(branch, w.chats[0]); self.assertNotEqual(branch["id"], before["id"])
+        self.assertEqual(branch["messages"], before["messages"][:4], "up to and including the reply that was branched")
+        self.assertEqual(w.chat_list.currentRow(), 0); self.assertEqual(w.chat_title.text(), "Chat"); self.assertEqual(w.pages.currentIndex(), 0)
+        self.assertEqual(self.saved_titles(), ["Black holes (branch)", "Black holes"])
+        self.assertIn("answer 2", w.transcript.toPlainText()); self.assertNotIn("answer 3", w.transcript.toPlainText())
+        self.assertEqual(w.chats[1]["messages"], before["messages"], "the original is untouched")
+
+    def test_the_branch_is_a_real_copy_not_a_second_view_of_the_same_messages(self):
+        w = self.window([saved_chat(exchanges=1)]); self.click(w, 1, "branch")
+        w.current_chat["messages"][1]["content"] = "changed in the branch"
+        self.assertEqual(w.chats[1]["messages"][1]["content"], "**answer** 1")
+        self.assertEqual(w.current_chat["messages"][1]["metrics"], metrics())
+
+    def test_the_branch_keeps_the_model_and_carries_on_from_there(self):
+        w = self.window([saved_chat(exchanges=2)]); self.click(w, 1, "branch")
+        self.assertEqual(w.current_chat["model"], "/unused-cpu-model.bin")
+        w.engine.loaded_model = "/unused-cpu-model.bin"; w._active_model_changed()
+        w.composer.setPlainText("a different follow-up"); QTest.mouseClick(w.send_button, Qt.MouseButton.LeftButton)
+        context = self.mock_generate.call_args.args[1]
+        self.assertEqual([m["content"] for m in context], ["question 1", "**answer** 1", "a different follow-up"])
+        self.assertEqual(len(w.chats[1]["messages"]), 4, "the original has its own second exchange")
+
+    def test_branching_again_numbers_the_titles_and_does_not_stack_suffixes(self):
+        w = self.window([saved_chat("Black holes", exchanges=1)])
+        self.click(w, 1, "branch"); self.assertEqual(w.current_chat["title"], "Black holes (branch)")
+        self.click(w, 1, "branch"); self.assertEqual(w.current_chat["title"], "Black holes (branch 2)")
+        w._select_chat(next(i for i, c in enumerate(w.chats) if c["title"] == "Black holes")); self.settle()
+        self.click(w, 1, "branch"); self.assertEqual(w.current_chat["title"], "Black holes (branch 3)")
+        self.assertEqual(len(w.chats), 4)
+
+    def test_branching_a_temporary_chat_keeps_it_temporary(self):
+        w = self.window([saved_chat("Saved one", exchanges=1)]); chat = saved_chat(exchanges=1); chat["temporary"] = True; chat["title"] = "Temporary chat"
+        w.current_chat = chat; w._display_chat(); self.settle()
+        self.click(w, 1, "branch")
+        self.assertIsNot(w.current_chat, chat); self.assertTrue(w.current_chat["temporary"])
+        self.assertEqual(w.current_chat["messages"], chat["messages"]); self.assertEqual(w.chat_title.text(), "Temporary Chat")
+        self.assertEqual(self.saved_titles(), ["Saved one"], "nothing private reached the history file"); self.assertEqual(len(w.chats), 1)
+
+    def test_a_failed_history_write_opens_no_branch(self):
+        w = self.window([saved_chat(exchanges=1)]); original = w.current_chat
+        with patch.object(w, "_save_chats", return_value=False): self.click(w, 1, "branch")
+        self.assertIs(w.current_chat, original); self.assertEqual(len(w.chats), 1)
+
+    def test_branching_leaves_what_you_typed_alone_in_the_other_chat_but_opens_the_branch_clean(self):
+        w = self.window([saved_chat(exchanges=1)]); w.composer.setPlainText("half-written")
+        self.click(w, 1, "branch"); self.assertEqual(w.composer.toPlainText(), "", "like opening any chat")
+
+
+class DeleteTests(FooterCase):
+    def test_the_first_click_only_arms_delete_and_the_second_removes_the_reply_with_its_question(self):
+        w = self.window([saved_chat(exchanges=3)])
+        before = copy.deepcopy(w.current_chat["messages"])
+        self.click(w, 3, "delete")
+        self.assertEqual(w.current_chat["messages"], before, "nothing yet")
+        self.assertIn("Click again", self.parts(w, 3)["delete"][1])
+        self.click(w, 3, "delete")
+        self.assertEqual(w.current_chat["messages"], before[:2] + before[4:], "the second exchange is gone, as a pair")
+        self.assertEqual(read_json(self.state / "chats.json")[0]["messages"], before[:2] + before[4:])
+        self.assertEqual([i for i, _ in w.transcript._footers], [1, 3]); self.assertNotIn("answer 2", w.transcript.toPlainText())
+        self.assertEqual(w.transcript._armed, -1)
+
+    def test_the_pairs_stay_aligned_so_later_prompts_still_carry_the_right_history(self):
+        w = self.window([saved_chat(exchanges=3)])
+        self.click(w, 1, "delete"); self.click(w, 1, "delete")
+        self.assertEqual([m["content"] for m in completed_context(w.current_chat["messages"])], ["question 2", "**answer** 2", "question 3", "**answer** 3"])
+
+    def test_armed_delete_disarms_by_itself(self):
+        w = self.window([saved_chat()]); self.click(w, 1, "delete"); self.assertEqual(w.transcript._armed, 1)
+        w.transcript._disarm(1); self.assertEqual(w.transcript._armed, -1); self.assertEqual(self.parts(w, 1)["delete"][1], "Delete this reply and the message it answers")
+        self.click(w, 1, "delete"); self.assertEqual(len(w.current_chat["messages"]), 4, "a click after it disarmed arms again instead of deleting")
+
+    def test_arming_one_reply_does_not_delete_another(self):
+        w = self.window([saved_chat()]); self.click(w, 1, "delete"); self.click(w, 3, "delete")
+        self.assertEqual(len(w.current_chat["messages"]), 4); self.assertEqual(w.transcript._armed, 3)
+
+    def test_deleting_the_only_exchange_deletes_the_chat_and_opens_the_next_one(self):
+        w = self.window([saved_chat("Newest", exchanges=1), saved_chat("Older", exchanges=1)])
+        self.assertEqual(w.current_chat["title"], "Newest")
+        self.click(w, 1, "delete"); self.click(w, 1, "delete")
+        self.assertEqual([c["title"] for c in w.chats], ["Older"]); self.assertEqual(w.current_chat["title"], "Older")
+        self.assertEqual(self.saved_titles(), ["Older"])
+        self.click(w, 1, "delete"); self.click(w, 1, "delete")
+        self.assertEqual(w.chats, []); self.assertEqual(w.chat_title.text(), "New Chat"); self.assertEqual(read_json(self.state / "chats.json"), [])
+
+    def test_deleting_the_only_exchange_of_a_temporary_chat_leaves_an_empty_temporary_chat(self):
+        w = self.window(); chat = saved_chat(exchanges=1); chat["temporary"] = True
+        w.current_chat = chat; w._display_chat(); self.settle()
+        self.click(w, 1, "delete"); self.click(w, 1, "delete")
+        self.assertIs(w.current_chat, chat); self.assertEqual(chat["messages"], [])
+        self.assertTrue(w.temporary_notice.isVisibleTo(w)); self.assertFalse(w.chat_menu_button.isVisibleTo(w))
+
+    def test_a_failed_history_write_keeps_the_messages(self):
+        w = self.window([saved_chat()]); before = copy.deepcopy(w.current_chat["messages"])
+        self.click(w, 1, "delete")
+        with patch.object(w, "_save_chats", return_value=False): self.click(w, 1, "delete")
+        self.assertEqual(w.current_chat["messages"], before)
+
+    def test_deleting_keeps_a_draft_you_were_typing(self):
+        w = self.window([saved_chat()]); w.composer.setPlainText("draft")
+        self.click(w, 1, "delete"); self.click(w, 1, "delete"); self.assertEqual(w.composer.toPlainText(), "draft")
+
+
+if __name__ == "__main__":
+    unittest.main()

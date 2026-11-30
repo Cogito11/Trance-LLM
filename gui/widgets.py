@@ -5,10 +5,11 @@ import html
 import math
 from urllib.parse import unquote
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPointF, QRect, QRectF, QSize
-from PySide6.QtGui import QColor, QCursor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPoint, QPointF, QRect, QRectF, QSize
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap,
+                           QTextCursor)
 from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QListWidget, QPlainTextEdit, QPushButton, QSizePolicy,
-                               QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QWidget)
+                               QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QToolTip, QWidget)
 
 from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
 from .theme import STYLE, COLORS as C  # STYLE re-exported for existing imports
@@ -218,6 +219,102 @@ class PaneToggle(QPushButton):
         painter.drawLine(QPointF(edge, frame.top()), QPointF(edge, frame.bottom()))
 
 
+def line_icon(kind: str) -> QPainterPath:
+    """The outline of one small icon, drawn in a 16 x 16 box (stroke it; do not fill it)."""
+    p = QPainterPath()
+    if kind == "copy":
+        p.addRoundedRect(QRectF(1.5, 5.5, 9, 9), 2, 2)                                 # the front sheet
+        p.moveTo(5.5, 5.5); p.lineTo(5.5, 3.5); p.quadTo(5.5, 1.5, 7.5, 1.5)           # the sheet behind it
+        p.lineTo(12.5, 1.5); p.quadTo(14.5, 1.5, 14.5, 3.5); p.lineTo(14.5, 8.5)
+        p.quadTo(14.5, 10.5, 12.5, 10.5); p.lineTo(10.5, 10.5)
+    elif kind == "check":
+        p.moveTo(3, 8.5); p.lineTo(6.5, 12); p.lineTo(13, 4.5)
+    elif kind == "edit":
+        p.moveTo(2.5, 13.5); p.lineTo(3.2, 10.2); p.lineTo(11.3, 2.1); p.quadTo(12, 1.4, 12.8, 2.1)
+        p.lineTo(13.9, 3.2); p.quadTo(14.6, 3.9, 13.9, 4.6); p.lineTo(5.8, 12.7); p.closeSubpath()
+        p.moveTo(9.8, 3.7); p.lineTo(12.3, 6.2)
+    elif kind == "branch":
+        for cx, cy in ((4.5, 3.2), (4.5, 12.8), (11.5, 4.6)): p.addEllipse(QPointF(cx, cy), 1.7, 1.7)
+        p.moveTo(4.5, 4.9); p.lineTo(4.5, 11.1)                                         # the trunk
+        p.moveTo(11.5, 6.3); p.lineTo(11.5, 7); p.quadTo(11.5, 8.6, 9.9, 8.6); p.lineTo(6.1, 8.6)   # the branch rejoining it
+        p.quadTo(4.5, 8.6, 4.5, 10)
+    elif kind == "trash":
+        p.moveTo(2.5, 4); p.lineTo(13.5, 4); p.moveTo(6, 4); p.lineTo(6, 2.5); p.lineTo(10, 2.5); p.lineTo(10, 4)
+        p.moveTo(3.8, 4.5); p.lineTo(4.6, 13); p.quadTo(4.7, 14.2, 5.9, 14.2); p.lineTo(10.1, 14.2)
+        p.quadTo(11.3, 14.2, 11.4, 13); p.lineTo(12.2, 4.5)
+        p.moveTo(6.8, 7); p.lineTo(6.8, 11.2); p.moveTo(9.2, 7); p.lineTo(9.2, 11.2)
+    elif kind == "arrow":                                                                # points right
+        p.moveTo(2.5, 8); p.lineTo(13, 8); p.moveTo(8.6, 3.6); p.lineTo(13, 8); p.lineTo(8.6, 12.4)
+    return p
+
+
+def draw_line_icon(painter: QPainter, kind: str, center: QPointF, color, size: float = 16.0, width: float = 1.5):
+    """Stroke one of the `line_icon` shapes with its middle at `center`."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.translate(center.x() - size / 2, center.y() - size / 2); painter.scale(size / 16, size / 16)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.drawPath(line_icon(kind))
+    painter.restore()
+
+
+class SendStopButton(QPushButton):
+    """One button for both jobs: "Send" with an arrow while idle, "Stop" with a square while a reply is being written.
+
+    The arrow and the square are painted in the theme's colors (see `restyle`), after the word.
+    """
+    ICON, GAP = 14, 5                              # the icon is drawn GAP pixels in from the left of its box: that is the space after the word
+    LABELS = {"send": "Send", "stop": "Stop"}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("primary")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)       # puts the icon after the word, whatever the language
+        self.setIconSize(QSize(self.ICON + self.GAP, self.ICON))
+        self._mode = "send"
+        self.set_mode("send")
+
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, mode: str):
+        assert mode in self.LABELS
+        self._mode = mode
+        self.setText(self.LABELS[mode])
+        self.setIcon(self._icon(mode))
+        self.setAccessibleName("Stop response" if mode == "stop" else "Send message")
+        self.setToolTip("Stop the reply that is being written" if mode == "stop" else "Send message (Enter)")
+
+    def sizeHint(self) -> QSize:
+        """Both words get the room of the wider one, so the button does not change size when it changes job."""
+        hint, metrics, flags = super().sizeHint(), self.fontMetrics(), Qt.TextFlag.TextShowMnemonic.value      # measured the way the style measures a button's text
+        widest = max(metrics.size(flags, text).width() for text in self.LABELS.values())
+        return QSize(hint.width() - metrics.size(flags, self.text()).width() + widest, hint.height())
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
+
+    def restyle(self):
+        """The icon colors come from the palette; redraw them after a theme change."""
+        self.setIcon(self._icon(self._mode))
+
+    def _icon(self, mode: str) -> QIcon:
+        icon, scale = QIcon(), 2
+        for state, color in ((QIcon.Mode.Normal, C["on_accent"]), (QIcon.Mode.Disabled, C["accent_disabled_text"])):
+            pixmap = QPixmap((self.ICON + self.GAP) * scale, self.ICON * scale); pixmap.fill(Qt.GlobalColor.transparent); pixmap.setDevicePixelRatio(scale)
+            painter = QPainter(pixmap); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            centre = QPointF(self.GAP + self.ICON / 2, self.ICON / 2)
+            if mode == "stop":
+                painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(color))
+                painter.drawRoundedRect(QRectF(centre.x() - 4.5, centre.y() - 4.5, 9, 9), 1.8, 1.8)
+            else:
+                draw_line_icon(painter, "arrow", centre, color, size=self.ICON, width=1.9)
+            painter.end(); icon.addPixmap(pixmap, state)
+        return icon
+
+
 class PageStack(QStackedWidget):
     """A stack of pages that is only as wide as the page being shown needs.
 
@@ -358,11 +455,39 @@ class Composer(QPlainTextEdit):
             super().keyPressEvent(event)
 
 
-class Transcript(QTextBrowser):
-    """The conversation view: plain text for you, rendered markdown for the model, and a collapsible thinking block."""
+FOOTER_MARK = "\u2063"                      # an invisible character: it marks the line a reply's footer is drawn on
+FOOTER_BUTTON = 28                           # the footer's icon buttons are this many pixels square
+FOOTER_ACTIONS = (("copy", "Copy"), ("edit", "Edit"), ("branch", "Branch"), ("delete", "Delete"))
 
-    def __init__(self, parent=None):
+
+def reply_status(message: dict) -> str:
+    """The words that say why a reply ended early (or was changed), shown beside its speed."""
+    reason = (message.get("metrics") or {}).get("reason")
+    words = []
+    if reason == "cancelled": words.append("stopped")
+    elif reason == "length": words.append("response limit reached" if message.get("token_limit") else "context window full")
+    if message.get("edited"): words.append("edited")
+    return " \u00b7 ".join(words)
+
+
+class Transcript(QTextBrowser):
+    """The conversation view: plain text for you, rendered markdown for the model, and a collapsible thinking block.
+
+    With ``actions=True`` each finished reply ends with a footer: its speed (hover for the tokens and seconds behind
+    it) and the Copy, Edit, Branch and Delete buttons. The footer is painted over a blank line that `render` leaves
+    for it, so it scrolls and wraps with the text; `message_action` reports Edit, Branch and Delete, and Copy is
+    handled here. Without ``actions`` a reply's note is shown as plain text instead (the comparison page does this).
+    """
+    message_action = Signal(str, int)              # "edit" / "branch" / "delete", and the index of the reply in the list given to render
+
+    def __init__(self, parent=None, *, actions: bool = False):
         super().__init__(parent)
+        self._actions, self._locked = actions, False
+        self._footers = []                         # (message index, document position of its footer line), in order
+        self._hover = self._pressed = None         # (message index, part) under the pointer / being pressed
+        self._reply_copied = -1                    # index of the reply whose text was just copied
+        self._armed = -1                           # index of the reply whose Delete button has been clicked once
+        self.viewport().setMouseTracking(True)
         self.setOpenLinks(False)           # links never navigate this view; see _link_clicked
         self.setOpenExternalLinks(False)
         self.setObjectName("transcript")
@@ -443,6 +568,7 @@ class Transcript(QTextBrowser):
 
     def render(self, messages: list[dict], empty_title="", empty_text=""):
         self._last = (messages, empty_title, empty_text)
+        order = []                                             # the replies that get a footer
         bar = self.verticalScrollBar()
         target = self._restore if self._restore is not None else bar.value()      # where the reader was, before this redraw
         if not messages:
@@ -453,16 +579,20 @@ class Transcript(QTextBrowser):
                 user = m["role"] == "user"
                 role = "You" if user else (m.get("model_name") or "Trance")
                 color = C["text_subtle"] if user else C["accent"]
-                content = m.get("content", "")
+                content = m.get("content", "").replace(FOOTER_MARK, "")
                 if user: text = f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px">{html.escape(content).replace(chr(10), "<br>")}</p>'
                 elif content.strip(): text = to_markdown_html(content)
                 elif m.get("status") == "generating": text = "" if m.get("thinking") else f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">Generating\u2026</p>'
                 else: text = f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">No response text.</p>'
-                note = html.escape(m.get("note", ""))
+                footer = self._actions and not user and m.get("status") != "generating"
+                # A footer shows the speed itself; a reply without numbers (an error, an older chat) keeps its note as text.
+                note = "" if footer and isinstance(m.get("metrics"), dict) and m.get("status") != "failed" else html.escape(m.get("note", ""))
                 note_html = f'<p style="color:{muted};font-size:11px;margin-top:2px;margin-bottom:0px">{note}</p>' if note else ""
+                footer_html = f'<p style="margin-top:6px;margin-bottom:0px;font-size:20px">{FOOTER_MARK}</p>' if footer else ""
+                if footer: order.append(index)
                 blocks.append(f'<p style="color:{color};font-size:12px;margin-top:0px;margin-bottom:8px"><b>{html.escape(role.upper())}</b></p>'
-                              + ("" if user else self._thinking_html(index, m)) + text + note_html
-                              + '<p style="margin-top:0px;margin-bottom:0px;font-size:26px">&nbsp;</p>')     # the gap between messages
+                              + ("" if user else self._thinking_html(index, m)) + text + note_html + footer_html
+                              + f'<p style="margin-top:0px;margin-bottom:0px;font-size:{14 if footer else 26}px">&nbsp;</p>')     # the gap between messages
             body = "".join(blocks)
             if self._copied: body = mark_copied(body, self._copied)
         # Redraw atomically. After setHtml returns, Qt still reports the scroll range of the *previous*, half-laid-out
@@ -476,6 +606,7 @@ class Transcript(QTextBrowser):
         try:
             self.setHtml('<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>')
             self.document().idealWidth()                       # lay the whole document out now instead of lazily
+            self._find_footers(order)
             bar.setRange(0, max(0, round(self.document().size().height()) - viewport.height()))
             if self._stick:
                 bar.setValue(bar.maximum()); self._restore = None
@@ -485,6 +616,187 @@ class Transcript(QTextBrowser):
         finally:
             self._programmatic = False
             viewport.setUpdatesEnabled(True)
+
+
+    # ---- the footer under each finished reply ----------------------------------------------------------------------
+
+    def set_actions_locked(self, locked: bool):
+        """While a reply is being written, Edit, Branch and Delete wait (Copy keeps working)."""
+        if locked == self._locked: return
+        self._locked = locked
+        if locked: self._armed = -1
+        self.viewport().update()
+
+    def _find_footers(self, order):
+        """Remember where each footer line landed, as document positions that stay valid until the next render."""
+        self._footers = []                                    # (the pointer's hover and press survive a redraw: replies are redrawn many times a second while one streams)
+        if not order: return
+        document, cursor = self.document(), QTextCursor(self.document())
+        for index in order:
+            cursor = document.find(FOOTER_MARK, cursor)
+            if cursor.isNull(): break
+            self._footers.append((index, cursor.selectionStart()))
+
+    def _message(self, index: int) -> dict:
+        messages = getattr(self, "_last", ([],))[0]
+        return messages[index] if 0 <= index < len(messages) else {}
+
+    def _speed_text(self, message: dict):
+        """The speed (or the token count when there is no speed) and the longer text it reveals on hover."""
+        metrics = message.get("metrics")
+        if not isinstance(metrics, dict): return "", ""
+        tokens, seconds, speed = metrics.get("generated_tokens") or 0, metrics.get("elapsed_seconds") or 0, metrics.get("tokens_per_second")
+        detail = f"{tokens:,} tokens \u00b7 {seconds:.1f} s"
+        if speed: return f"{speed:,.1f} tok/s", detail
+        return (f"{tokens:,} tokens", detail) if tokens else ("", "")
+
+    def _footer_font(self) -> QFont:
+        font = QFont(self.font()); font.setPixelSize(12)
+        return font
+
+    def _footer_parts(self, index: int, line: QRectF):
+        """The pieces of one footer, as (name, rectangle, tip, enabled), laid out from the left edge of its line."""
+        message, metrics = self._message(index), QFontMetrics(self._footer_font())
+        top = line.center().y() - FOOTER_BUTTON / 2
+        x, parts = line.left() - 6, []
+        text, detail = self._speed_text(message)
+        if text:
+            width = metrics.horizontalAdvance(text) + 14
+            parts.append(("speed", QRectF(x, top + 3, width, FOOTER_BUTTON - 6), detail, True)); x += width + 6
+        has_text = bool(str(message.get("content", "")).strip())
+        for name, title in FOOTER_ACTIONS:
+            enabled = has_text or name in ("branch", "delete")
+            tip = title
+            if name == "copy" and self._reply_copied == index: tip = "Copied"
+            elif name == "delete" and self._armed == index: tip = "Click again to delete this reply and the message it answers"
+            elif name == "delete": tip = "Delete this reply and the message it answers"
+            elif name == "branch": tip = "Branch: copy the chat up to this reply into a new chat"
+            if self._locked and name != "copy": enabled, tip = False, f"{title} (available when the current reply has finished)"
+            parts.append((name, QRectF(x, top, FOOTER_BUTTON, FOOTER_BUTTON), tip, enabled)); x += FOOTER_BUTTON + 2
+        status = reply_status(message)
+        if status:
+            room = self.viewport().width() - 24 - (x + 8)
+            if room > 48:
+                shown = metrics.elidedText(status, Qt.TextElideMode.ElideRight, int(room))
+                parts.append(("status", QRectF(x + 8, top, metrics.horizontalAdvance(shown) + 2, FOOTER_BUTTON), status, False))
+        return parts
+
+    def _visible_footers(self):
+        """(message index, parts) for the footers that are on screen now, in viewport coordinates."""
+        if not self._footers: return
+        document, layout = self.document(), self.document().documentLayout()
+        offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        height = self.viewport().height()
+        for index, position in self._footers:
+            block = document.findBlock(position)
+            line = layout.blockBoundingRect(block).translated(offset)
+            line.adjust(block.blockFormat().leftMargin(), 0, 0, 0)               # the page's side margin is the block's own, so the text starts after it
+            if line.bottom() < -FOOTER_BUTTON or line.top() > height + FOOTER_BUTTON: continue
+            yield index, self._footer_parts(index, line)
+
+    def _part_at(self, point):
+        for index, parts in self._visible_footers() or ():
+            for name, rect, tip, enabled in parts:
+                if name != "status" and rect.contains(QPointF(point)): return index, name, rect, tip, enabled
+        return None
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self._footers: return
+        painter = QPainter(self.viewport())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setClipRegion(event.region())
+        painter.setFont(self._footer_font())
+        for index, parts in self._visible_footers():
+            for name, rect, tip, enabled in parts:
+                hovered = self._hover is not None and self._hover[:2] == (index, name) and enabled
+                if name == "status":
+                    painter.setPen(QColor(C["text_muted"])); painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, tip if rect.width() >= painter.fontMetrics().horizontalAdvance(tip) else painter.fontMetrics().elidedText(tip, Qt.TextElideMode.ElideRight, int(rect.width())))
+                    continue
+                if hovered:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(C["pressed"] if self._pressed is not None and self._pressed[:2] == (index, name) else C["hover"]))
+                    painter.drawRoundedRect(rect, 6, 6)
+                if name == "speed":
+                    painter.setPen(QColor(C["text"] if hovered else C["text_muted"]))
+                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._speed_text(self._message(index))[0])
+                    continue
+                kind = "check" if name == "copy" and self._reply_copied == index else "trash" if name == "delete" else name
+                if not enabled: color = C["text_disabled"]
+                elif name == "delete" and self._armed == index: color = C["danger"]
+                elif name == "copy" and self._reply_copied == index: color = C["success"]
+                else: color = C["text"] if hovered else C["text_muted"]
+                draw_line_icon(painter, kind, rect.center(), color, size=15)
+        painter.end()
+
+    def _set_hover(self, hit):
+        key = None if hit is None else hit[:2]
+        if key == (self._hover[:2] if self._hover else None): return
+        self._hover = hit
+        self.viewport().update()
+        if hit is not None and hit[1] == "speed":              # the speed explains itself at once rather than after the usual tooltip delay
+            rect = hit[2].toRect()
+            QToolTip.showText(self.viewport().mapToGlobal(rect.bottomLeft()) + QPoint(0, 4), hit[3], self.viewport(), rect)
+        elif QToolTip.isVisible():                              # leaving the speed (for nothing, or for a button with a tip of its own)
+            QToolTip.hideText()
+
+    def mouseMoveEvent(self, event):
+        super().mouseMoveEvent(event)
+        hit = self._part_at(event.position().toPoint()) if self._footers else None
+        self._set_hover(hit)
+        if hit is not None and hit[4] and hit[1] != "speed": self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._set_hover(None)
+
+    def mousePressEvent(self, event):
+        hit = self._part_at(event.position().toPoint()) if self._footers and event.button() == Qt.MouseButton.LeftButton else None
+        if hit is not None:
+            self._pressed = hit; self.viewport().update(); event.accept(); return       # a button press is not the start of a text selection
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        pressed, self._pressed = self._pressed, None
+        if pressed is not None:
+            self.viewport().update()
+            hit = self._part_at(event.position().toPoint())
+            if hit is not None and hit[:2] == pressed[:2] and hit[4] and hit[1] != "speed": self._activate(hit[0], hit[1])
+            event.accept(); return
+        super().mouseReleaseEvent(event)
+
+    def viewportEvent(self, event):
+        if event.type() == QEvent.Type.ToolTip and self._footers:
+            hit = self._part_at(event.pos())
+            if hit is not None:
+                if hit[1] != "speed":                       # the speed's own text is shown as soon as the pointer arrives
+                    QToolTip.showText(event.globalPos(), hit[3], self.viewport(), hit[2].toRect())
+                return True
+        return super().viewportEvent(event)
+
+    def _activate(self, index: int, name: str):
+        if name == "copy":
+            QGuiApplication.clipboard().setText(str(self._message(index).get("content", "")))
+            self._reply_copied = index; self.viewport().update()
+            QTimer.singleShot(1600, lambda: self._forget_reply_copied(index))
+        elif name == "delete" and self._armed != index:      # the first click only arms the button; a second one deletes
+            self._armed = index; self.viewport().update()
+            QTimer.singleShot(3000, lambda: self._disarm(index))
+        else:
+            self._armed = -1
+            self.message_action.emit(name, index)
+
+    def _forget_reply_copied(self, index: int):
+        if self._reply_copied == index: self._reply_copied = -1; self.viewport().update()
+
+    def _disarm(self, index: int):
+        if self._armed == index: self._armed = -1; self.viewport().update()
+
+    def createMimeDataFromSelection(self):
+        data = super().createMimeDataFromSelection()          # the invisible footer marker is not part of what the reader copied
+        if data.hasText(): data.setText(data.text().replace(FOOTER_MARK, ""))
+        if data.hasHtml(): data.setHtml(data.html().replace(FOOTER_MARK, ""))
+        return data
 
 
 class LossChart(QWidget):

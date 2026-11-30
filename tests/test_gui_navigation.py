@@ -188,17 +188,18 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(self.window.chat_title.text(),"New Chat")
 
     def test_embedded_send_stop_and_header_export_keep_their_behavior(self):
-        for widget in (self.window.send_button,self.window.stop_button):
-            self.assertTrue(self.window.composer_panel.isAncestorOf(widget))
+        self.assertTrue(self.window.composer_panel.isAncestorOf(self.window.send_button))
         self.assertFalse(self.window.composer_panel.isAncestorOf(self.window.model_controls))
+        self.assertEqual(self.window.send_button.mode(),"send")
         self.assertFalse(self.window.transcript.toPlainText().strip())
         self.load_mock()
         self.window.composer.setPlainText("send from the embedded button")
         QTest.mouseClick(self.window.send_button,Qt.MouseButton.LeftButton)
         self.assertEqual(self.mock_generate.call_args.args[1][-1]["content"],"send from the embedded button")
-        self.assertTrue(self.window.stop_button.isEnabled())
+        self.assertEqual(self.window.send_button.mode(),"stop")          # the same button now stops the reply
+        self.assertTrue(self.window.send_button.isEnabled())
         with patch.object(self.window.engine,"cancel") as cancel:
-            QTest.mouseClick(self.window.stop_button,Qt.MouseButton.LeftButton)
+            QTest.mouseClick(self.window.send_button,Qt.MouseButton.LeftButton)
             cancel.assert_called_once()
         self.window._delta("mock reply")
         self.window._finished({"reason":"end","generated_tokens":3,"elapsed_seconds":.01})
