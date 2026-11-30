@@ -145,6 +145,26 @@ def supports_thinking(template: str) -> bool:
     return any(marker in template for marker in _THINKING_MARKERS)
 
 
+# Chat templates that take a reasoning effort (gpt-oss reads ``reasoning_effort``) rather than only an on/off switch.
+THINKING_LEVELS = ("low", "medium", "high")
+
+
+def thinking_levels(template: str) -> tuple[str, ...]:
+    """The thinking levels a chat template offers, lowest first, or an empty tuple when it only has an on/off switch.
+
+    A template that reads ``reasoning_effort`` takes Low, Medium and High, plus Minimal when the template names that
+    level itself. Level names are the ones the model's own template documents; the app does not invent any.
+    """
+    if "reasoning_effort" not in template: return ()
+    extra = ("minimal",) if re.search(r"""['"]minimal['"]""", template) else ()
+    return extra + THINKING_LEVELS
+
+
+def thinking_can_turn_off(template: str) -> bool:
+    """Whether a template can also have thinking switched off entirely (a model that always reasons cannot)."""
+    return "enable_thinking" in template
+
+
 def default_model_folders() -> list[Path]:
     home = Path.home()
     hub = Path(os.environ.get("HF_HOME", home / ".cache" / "huggingface")) / "hub"

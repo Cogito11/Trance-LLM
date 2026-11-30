@@ -207,7 +207,7 @@ class ChatNavigationTests(unittest.TestCase):
         path=self.state/"export.json"
         with patch("gui.app.QFileDialog.getSaveFileName",return_value=(str(path),"JSON")):
             shown=self.choose_from_menu(lambda:QTest.mouseClick(self.window.chat_menu_button,Qt.MouseButton.LeftButton),"Export")
-        self.assertEqual(shown,["Rename","Export","Delete"])
+        self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
         self.assertEqual(read_json(path)["messages"][-1]["content"],"mock reply")
 
     def test_message_box_grows_for_wrapped_text_and_shrinks_when_cleared(self):
@@ -636,7 +636,7 @@ class ChatNavigationTests(unittest.TestCase):
         w._finished({"reason":"stop","generated_tokens":2,"elapsed_seconds":0.5,"prompt_tokens":7,"context_length":2048})
         message=w.current_chat["messages"][-1]
         self.assertEqual((message["content"],message["status"],message["prompt_tokens"]),("Hi there","complete",7))
-        self.assertEqual(w.chat_hint.text(),"Context: 9/2,048 tokens")
+        self.assertEqual(w.context_label.text(),"Context <1% Used");self.assertEqual(w.context_label.toolTip(),"9 / 2,048 tokens")
 
     def test_max_tokens_defaults_to_no_limit_for_gguf_and_remembers_each_kind(self):
         w=self.window;info=self.gguf_info("Chatty",ctx=4096)
@@ -692,9 +692,9 @@ class ChatNavigationTests(unittest.TestCase):
         w=self.window
         self.assertEqual(w.think_button.text(),"Think");self.assertTrue(w.think_button.isCheckable())
         left=lambda widget:widget.mapTo(w,widget.rect().topLeft()).x()
-        self.assertLess(left(w.think_button),left(w.chat_hint))
-        self.assertLess(left(w.chat_hint),left(w.send_button))
-        self.assertEqual(w.think_button.mapTo(w,w.think_button.rect().center()).y()//12,w.chat_hint.mapTo(w,w.chat_hint.rect().center()).y()//12)
+        self.assertLess(left(w.think_button),left(w.context_label))
+        self.assertLess(left(w.context_label),left(w.send_button))
+        self.assertEqual(w.think_button.mapTo(w,w.think_button.rect().center()).y()//12,w.context_label.mapTo(w,w.context_label.rect().center()).y()//12)
 
     def test_think_is_only_available_for_models_that_can_think_and_is_remembered(self):
         w=self.window
@@ -729,6 +729,112 @@ class ChatNavigationTests(unittest.TestCase):
         with patch("gui.app.read_chat_template",side_effect=AssertionError("should be cached")):
             w._thinking_support(thinker["path"])                                      # cached by file, not read again
         self.assertEqual(w._think_cache[thinker["path"]][0],stamp)
+
+    def pick_think_level(self,label):
+        """Click the Think button and choose `label` from the drop-up it opens; returns the labels offered and where the list opened."""
+        shown,where=[],[]
+        class Menu(QMenu):
+            def exec(menu,position=None,*args):
+                shown.extend(action.text() for action in menu.actions());where.append(position)
+                return next((action for action in menu.actions() if action.text()==label),None)
+        with patch("gui.widgets.QMenu",Menu): self.window.think_button.click()
+        return shown,where
+
+    def test_a_model_with_thinking_levels_gets_a_drop_up_and_the_button_names_the_level(self):
+        w=self.window
+        oss=self.thinking_model("Levelled","{% set e = reasoning_effort | default('medium') %}Reasoning: {{ e }}")
+        qwen=self.thinking_model("Switch","{% if enable_thinking %}<think>{% endif %}")
+        with patch("gui.app.discover_gguf",return_value=[oss,qwen]): w.refresh_models()
+        self.load_mock(qwen["path"]);self.assertEqual(w.think_button.text(),"Think");self.assertFalse(w.think_button.has_levels())
+        w.think_button.click();self.assertTrue(w.think_button.isChecked())                       # an ordinary model: the same on/off button as before
+        w.think_button.click();self.assertFalse(w.think_button.isChecked())
+        self.load_mock(oss["path"]);self.assertTrue(w.think_button.has_levels());self.assertEqual(w.think_button.text(),"Think: Medium")
+        shown,where=self.pick_think_level("High")
+        self.assertEqual(shown,["Low","Medium","High"])
+        self.assertLess(where[0].y(),w.think_button.mapToGlobal(w.think_button.rect().topLeft()).y(),"it opens above the button")
+        self.assertEqual((w.think_button.text(),w.think_button.level(),w.think_button.isChecked()),("Think: High","high",True))
+        settings=w._generation_settings(oss["path"])
+        self.assertEqual(settings["thinking_level"],"high");self.assertNotIn("thinking",settings,"no on/off switch for a model that always reasons")
+        saved=read_json(self.state/"settings.json");self.assertEqual(saved["thinking_level"],"high")
+        self.pick_think_level("Low");self.assertEqual(read_json(self.state/"settings.json")["thinking_level"],"low")     # saved even though the button stayed on
+        self.load_mock(qwen["path"]);self.assertEqual(w.think_button.text(),"Think");self.assertFalse(w.think_button.isChecked(),"the plain switch has its own setting")
+        self.assertNotIn("thinking_level",w._generation_settings(qwen["path"]))
+        self.assertNotIn("thinking_level",w._generation_settings("/m/trance.bin"))
+        self.load_mock(oss["path"]);self.assertEqual(w.think_button.text(),"Think: Low","the level is remembered")
+
+    def test_a_levelled_model_that_can_also_switch_thinking_off_gets_an_off_row(self):
+        w=self.window
+        both=self.thinking_model("Both","{% if enable_thinking %}x{% endif %}{{ reasoning_effort }}")
+        with patch("gui.app.discover_gguf",return_value=[both]): w.refresh_models()
+        self.load_mock(both["path"])
+        shown,_=self.pick_think_level("Off");self.assertEqual(shown,["Off","Low","Medium","High"])
+        self.assertEqual((w.think_button.text(),w.think_button.isChecked()),("Think",False))
+        settings=w._generation_settings(both["path"]);self.assertIs(settings["thinking"],False);self.assertNotIn("thinking_level",settings)
+        self.pick_think_level("Medium");settings=w._generation_settings(both["path"])
+        self.assertEqual((settings["thinking"],settings["thinking_level"]),(True,"medium"));self.assertEqual(w.think_button.text(),"Think: Medium")
+
+    def test_the_context_counter_is_always_there_and_the_exact_count_is_on_hover(self):
+        w=self.window;label=w.context_label
+        self.assertTrue(label.isVisible());self.assertEqual(label.text(),"Context 0% Used")           # a new chat with no model
+        self.assertNotIn("Enter to send",label.text())
+        self.load_mock();self.assertEqual(label.text(),"Context 0% Used")
+        w.models.append({"path":"/unused-cpu-model.bin","context_length":2048,"parameters":1,"step":1});w._update_context()
+        w.current_chat["messages"]=[{"role":"user","content":"hi"},{"role":"assistant","content":"yo","status":"generating","prompt_tokens":512,"context_length":2048}]
+        w._update_context();self.assertEqual(label.text(),"Context 25% Used");self.assertEqual(label.toolTip(),"512 / 2,048 tokens")
+        w.current_chat["messages"][1].update(status="complete",prompt_tokens=1024,metrics={"generated_tokens":512})
+        w._update_context();self.assertEqual(label.text(),"Context 75% Used");self.assertEqual(label.toolTip(),"1,536 / 2,048 tokens")
+        w.current_chat["messages"][1].update(dropped_messages=4)
+        w._update_context();self.assertIn("2 older exchanges left out",label.toolTip())
+        w.current_chat["messages"][1].update(prompt_tokens=5000);w._update_context();self.assertEqual(label.text(),"Context 100% Used")   # never over
+        QTest.mouseMove(label);self.assertTrue(label.toolTip())
+
+    def test_the_context_counter_follows_the_chat_that_is_open_and_the_model_that_is_loaded(self):
+        w=self.window;self.load_mock()
+        w.models.append({"path":"/unused-cpu-model.bin","context_length":1000,"parameters":1,"step":1})
+        full=new_chat("");full["messages"]=[{"role":"user","content":"a"},{"role":"assistant","content":"b","status":"complete","prompt_tokens":400,"metrics":{"generated_tokens":100}}]
+        empty=new_chat("");w.chats[:]=[full,empty];w._refresh_chats()
+        w.current_chat=full;w._display_chat();self.assertEqual(w.context_label.text(),"Context 50% Used")
+        w.current_chat=empty;w._display_chat();self.assertEqual(w.context_label.text(),"Context 0% Used")
+        old=new_chat("");old["messages"]=[{"role":"user","content":"x"*400},{"role":"assistant","content":"y"*400,"status":"complete"}]
+        w.current_chat=old;w._display_chat()                                                          # saved before counts were kept: estimated from the text
+        self.assertEqual(w.context_label.text(),"Context 20% Used");self.assertIn("About",w.context_label.toolTip());self.assertIn("estimated",w.context_label.toolTip())
+        self.load_mock("");w._display_chat();self.assertIn("tokens",w.context_label.text());self.assertIn("Load a model",w.context_label.toolTip())
+
+    def test_events_from_the_engine_update_the_counter(self):
+        w=self.window;self.load_mock();w.operation="chat"
+        w.current_chat["messages"]=[{"role":"user","content":"hi"},{"role":"assistant","content":"","status":"generating"}]
+        w._generation_started({"prompt_tokens":512,"dropped_messages":0,"context_length":2048})
+        self.assertEqual(w.context_label.text(),"Context 25% Used");self.assertEqual(w.context_label.toolTip(),"512 / 2,048 tokens")
+        w._finished({"reason":"stop","generated_tokens":512,"elapsed_seconds":1.0,"prompt_tokens":512,"context_length":2048})
+        self.assertEqual(w.context_label.text(),"Context 50% Used");self.assertEqual(w.current_chat["messages"][-1]["context_length"],2048)
+
+    def test_duplicate_copies_a_chat_to_the_top_without_leaving_the_one_that_is_open(self):
+        w=self.window
+        self.reply("first chat");first=w.current_chat;w._finished({"reason":"end","generated_tokens":3,"elapsed_seconds":.01})
+        w._new_chat();self.reply("second chat");second=w.current_chat;w._finished({"reason":"end","generated_tokens":3,"elapsed_seconds":.01})
+        first_title=first["title"]
+        position=w.chat_list.visualItemRect(w.chat_list.item(w.chats.index(first))).center()
+        shown=self.choose_from_menu(lambda:w._chat_context_menu(position),"Duplicate")
+        self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
+        self.assertIs(w.current_chat,second,"the chat that was open stays open")
+        copy_=w.chats[0];self.assertEqual(copy_["title"],f"{first_title} (copy)");self.assertNotEqual(copy_["id"],first["id"])
+        self.assertEqual(copy_["messages"],first["messages"]);self.assertIsNot(copy_["messages"],first["messages"])
+        copy_["messages"][0]["content"]="changed";self.assertNotEqual(first["messages"][0]["content"],"changed")      # a real copy, not a shared list
+        self.assertEqual(len(w.chats),3);self.assertEqual(len(read_json(self.state/"chats.json")),3)
+        w._duplicate_chat(copy_["id"]);self.assertEqual(w.chats[0]["title"],f"{first_title} (copy 2)","copying a copy does not stack suffixes")
+        w._duplicate_chat(first["id"]);self.assertEqual(w.chats[0]["title"],f"{first_title} (copy 3)")
+
+    def test_duplicate_is_unavailable_for_a_temporary_chat_and_while_a_reply_is_written(self):
+        w=self.window
+        self.reply("saved");w._finished({"reason":"end","generated_tokens":3,"elapsed_seconds":.01})
+        w._new_chat(temporary=True);self.reply("private");w._finished({"reason":"end","generated_tokens":3,"elapsed_seconds":.01})
+        states=[]
+        class Menu(QMenu):
+            def exec(menu,position=None,*args):
+                states.append({action.text():action.isEnabled() for action in menu.actions()});return None
+        with patch("gui.app.QMenu",Menu): w._open_chat_menu()
+        self.assertFalse(states[0]["Duplicate"]);self.assertTrue(states[0]["Export"])
+        before=len(w.chats);w._duplicate_chat(w.current_chat["id"]);self.assertEqual(len(w.chats),before,"a temporary chat is never copied into history")
 
     def test_reasoning_streams_into_a_fold_that_collapses_when_the_answer_starts(self):
         w=self.window;w.operation="chat"
@@ -800,7 +906,7 @@ class ChatNavigationTests(unittest.TestCase):
         doc=w.transcript.document()
         y=lambda text:w.transcript.cursorRect(doc.find(text)).top()
         gap=y("GEMMA")-y("Make me a workout plan")
-        self.assertLess(gap,75,f"{gap}px between the user's text and the reply label")    # it was about 110px
+        self.assertLess(gap,100,f"{gap}px between the user's text and the reply label")   # it was about 110px; your message now carries a row of buttons too
         self.assertGreater(gap,30)
         html=w.transcript.toHtml()
         self.assertNotIn("<br />\n<br />",html)
@@ -821,9 +927,9 @@ class ChatNavigationTests(unittest.TestCase):
     def test_composer_text_is_short(self):
         w=self.window
         self.assertEqual(w.composer.placeholderText(),"Enter a Message…")
-        self.assertEqual(w.chat_hint.text(),"Enter to send")
+        self.assertNotIn("Enter to send",w.context_label.text())                       # the counter has the spot the hint used to have
         w._display_chat()
-        self.assertEqual(w.chat_hint.text(),"Enter to send")                            # and it comes back after a reply
+        self.assertEqual(w.context_label.text(),"Context 0% Used")
 
     def test_the_transcript_follows_new_text_only_while_the_reader_is_at_the_end(self):
         t=self.window.transcript;bar=t.verticalScrollBar();self.window.resize(1100,700);self.window.show();self.window.chat_content.setCurrentIndex(0)
@@ -881,8 +987,8 @@ class ChatNavigationTests(unittest.TestCase):
     def test_the_composer_says_enter_to_send_and_asks_for_a_message(self):
         w=self.window
         self.assertEqual(w.composer.placeholderText(),"Enter a Message…")
-        self.assertEqual(w.chat_hint.text(),"Enter to send");self.assertNotIn("Shift",w.chat_hint.text())
-        w._display_chat();self.assertEqual(w.chat_hint.text(),"Enter to send")           # the hint is restored whenever a chat is shown
+        self.assertEqual(w.context_label.text(),"Context 0% Used");self.assertTrue(w.context_label.isVisible())     # always on screen, even in a new chat
+        w._display_chat();self.assertEqual(w.context_label.text(),"Context 0% Used");self.assertTrue(w.context_label.isVisible())
 
     @staticmethod
     def long_reply_stream(transcript,chunks,pause=8):
@@ -1009,7 +1115,7 @@ class ChatNavigationTests(unittest.TestCase):
             QTest.mouseMove(vp,QPoint(rect.right()-12,rect.center().y()))
             self.assertEqual(lst.dots_row,1);self.assertEqual(vp.cursor().shape(),Qt.CursorShape.PointingHandCursor)
             with patch("gui.app.QMenu",Menu): QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.right()-12,rect.center().y()))
-            self.assertEqual(states,[{"Rename":False,"Export":True,"Delete":False}])   # the menu opens; only what cannot happen mid-reply is greyed out
+            self.assertEqual(states,[{"Rename":False,"Duplicate":False,"Export":True,"Delete":False}])   # the menu opens; only what cannot happen mid-reply is greyed out
             with patch("gui.app.QMenu",Menu): w.chat_list.customContextMenuRequested.emit(QPoint(rect.right()-12,rect.center().y()))
             self.assertEqual(len(states),2)                                          # right-click opens it too
             QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.left()+20,rect.center().y()))
@@ -1100,10 +1206,10 @@ class ChatNavigationTests(unittest.TestCase):
         QTest.mousePress(self.window.chat_list.viewport(),Qt.MouseButton.RightButton,pos=position)
         QTest.mouseRelease(self.window.chat_list.viewport(),Qt.MouseButton.RightButton,pos=position)
         self.assertEqual(self.window.current_chat["id"],temporary_id)
-        for label,method in (("Rename","_rename_chat"),("Export","_export_chat"),("Delete","_delete_chat")):
+        for label,method in (("Rename","_rename_chat"),("Duplicate","_duplicate_chat"),("Export","_export_chat"),("Delete","_delete_chat")):
             with patch.object(self.window,method) as callback:
                 shown=self.choose_from_menu(lambda:self.window._chat_context_menu(position),label)
-                self.assertEqual(shown,["Rename","Export","Delete"])
+                self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
                 callback.assert_called_once_with(saved_id)
 
     def test_rename_persists_while_temporary_chat_remains_private(self):
@@ -1135,7 +1241,7 @@ class ChatNavigationTests(unittest.TestCase):
         with patch("PySide6.QtWidgets.QInputDialog.getText") as native:
             shown=self.choose_from_menu(lambda:self.window._open_chat_menu(),"Rename")
             native.assert_not_called()
-        self.assertEqual(shown,["Rename","Export","Delete"])
+        self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
         self.assertTrue(prompt.isVisible());self.assertIs(prompt.parent(),self.window)          # drawn inside the window
         self.assertEqual(prompt.geometry(),self.window.rect())                                  # covering all of it
         self.assertEqual(prompt.input.text(),"first chat");self.assertEqual(prompt.input.selectedText(),"first chat")   # typing replaces the old name

@@ -33,8 +33,18 @@ def can_update_in_place() -> bool:
     return bool(path and path.is_file() and os.access(path.parent, os.W_OK))
 
 
+def install_format() -> str:
+    """How the running copy was packaged, in the words the About block shows."""
+    return {APPIMAGE: "AppImage", FROZEN: "Packaged app", SOURCE: "Source"}[install_kind()]
+
+
+def system_description() -> str:
+    """The operating system and CPU architecture, for example ``Linux x86_64``."""
+    system = {"Linux": "Linux", "Windows": "Windows", "Darwin": "macOS"}.get(platform.system(), platform.system())
+    return f"{system} {platform.machine()}"
+
+
 def install_description() -> str:
     kind = install_kind()
     where = {APPIMAGE: "AppImage", FROZEN: "packaged app", SOURCE: "running from source"}[kind]
-    system = {"Linux": "Linux", "Windows": "Windows", "Darwin": "macOS"}.get(platform.system(), platform.system())
-    return f"{APP_NAME} {APP_VERSION} \u00b7 {where} \u00b7 {system} {platform.machine()}"
+    return f"{APP_NAME} {APP_VERSION} \u00b7 {where} \u00b7 {system_description()}"

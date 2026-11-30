@@ -64,7 +64,7 @@ class GuiIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.window.current_chat['messages']),4)
         saved=read_json(self.state/'chats.json')
         self.assertEqual(saved[0]['messages'][-1]['content'],second['content'])
-        self.assertIn('Context:',self.window.chat_hint.text())
+        self.assertRegex(self.window.context_label.text(),r'^Context (<1|\d+)% Used$');self.assertRegex(self.window.context_label.toolTip(),r'^[\d,]+ / [\d,]+ tokens')
         self.assertTrue(self.window.send_button.isEnabled())
 
     def test_sequential_comparison_with_identical_seed(self):

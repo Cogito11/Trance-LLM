@@ -25,8 +25,13 @@ def build_payload(model: str, messages: list[dict], settings: dict) -> dict:
             payload[target] = settings[source]
     if not payload.get("max_tokens"):
         payload.pop("max_tokens", None)    # 0 means "no limit": the model decides when it is done, up to the context window
+    template_kwargs = {}
     if settings.get("thinking") is not None:
-        payload["chat_template_kwargs"] = {"enable_thinking": bool(settings["thinking"])}
+        template_kwargs["enable_thinking"] = bool(settings["thinking"])
+    if settings.get("thinking_level"):
+        template_kwargs["reasoning_effort"] = str(settings["thinking_level"])       # models with several thinking levels
+    if template_kwargs:
+        payload["chat_template_kwargs"] = template_kwargs
     return payload
 
 

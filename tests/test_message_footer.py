@@ -133,13 +133,16 @@ class SendStopButtonTests(FooterCase):
 
 
 class FooterTests(FooterCase):
-    def test_a_finished_reply_ends_with_the_speed_and_four_buttons_and_nothing_else_does(self):
+    def test_a_finished_message_ends_with_its_buttons_and_the_replys_speed_follows_them(self):
         w = self.window([saved_chat()])
-        self.assertEqual([i for i, _ in w.transcript._footers], [1, 3], "replies only, not your own messages")
+        self.assertEqual([i for i, _ in w.transcript._footers], [0, 1, 2, 3], "your messages have a footer too")
         parts = self.parts(w, 1)
-        self.assertEqual(list(parts), ["speed", "copy", "edit", "branch", "delete"])
+        self.assertEqual(list(parts), ["copy", "edit", "branch", "delete", "speed"], "the speed comes after Delete")
         self.assertTrue(all(enabled for _, _, enabled in parts.values()))
         xs = [parts[name][0].left() for name in parts]; self.assertEqual(xs, sorted(xs), "left to right, in that order")
+        between = parts["edit"][0].left() - parts["copy"][0].right()
+        apart = parts["speed"][0].left() - parts["delete"][0].right()
+        self.assertGreater(apart, between + 8, "extra room sets the speed apart from the buttons")
 
     def test_the_counter_shows_tokens_per_second_and_the_tokens_and_seconds_appear_on_hover(self):
         w = self.window([saved_chat()]); t = w.transcript
@@ -185,7 +188,7 @@ class FooterTests(FooterCase):
         chat = saved_chat(exchanges=1); chat["messages"] += [{"role": "user", "content": "more"}, {"role": "assistant", "content": "par", "status": "generating"}]
         w = self.window([chat])
         w.current_chat["messages"][3]["status"] = "generating"; w.transcript.render(w.current_chat["messages"])    # (a saved one would have been marked interrupted on load)
-        self.assertEqual([i for i, _ in w.transcript._footers], [1])
+        self.assertEqual([i for i, _ in w.transcript._footers], [0, 1], "nothing under the message being answered or under the reply being written")
 
     def test_the_comparison_pages_keep_the_plain_note(self):
         w = self.window(); view = w.compare_views[0]
@@ -200,7 +203,7 @@ class FooterTests(FooterCase):
     def test_message_text_cannot_fake_a_footer(self):
         chat = saved_chat(exchanges=1); chat["messages"][1]["content"] = f"sneaky{FOOTER_MARK}text"
         w = self.window([chat])
-        self.assertEqual([i for i, _ in w.transcript._footers], [1]); self.assertEqual(w.transcript.toPlainText().count(FOOTER_MARK), 1)
+        self.assertEqual([i for i, _ in w.transcript._footers], [0, 1]); self.assertEqual(w.transcript.toPlainText().count(FOOTER_MARK), 2)
 
     def test_buttons_are_disabled_while_a_reply_is_being_written_except_copy(self):
         w = self.window([saved_chat()])
@@ -225,7 +228,7 @@ class FooterTests(FooterCase):
         self.assertAlmostEqual(self.parts(w, 1)["copy"][0].center().y(), first[1] - 60, delta=1)
         visible = [i for i, _ in t._visible_footers()]; self.assertLess(len(visible), 12, "only what is on screen is laid out")
         w.resize(700, 860); self.settle(); self.assertTrue(self.parts(w, visible[0]))
-        self.assertEqual(len(t._footers), 12)
+        self.assertEqual(len(t._footers), 24, "one for every message, yours and the replies")
 
 
 class CopyTests(FooterCase):
@@ -355,7 +358,7 @@ class DeleteTests(FooterCase):
         self.click(w, 3, "delete")
         self.assertEqual(w.current_chat["messages"], before[:2] + before[4:], "the second exchange is gone, as a pair")
         self.assertEqual(read_json(self.state / "chats.json")[0]["messages"], before[:2] + before[4:])
-        self.assertEqual([i for i, _ in w.transcript._footers], [1, 3]); self.assertNotIn("answer 2", w.transcript.toPlainText())
+        self.assertEqual([i for i, _ in w.transcript._footers], [0, 1, 2, 3]); self.assertNotIn("answer 2", w.transcript.toPlainText())
         self.assertEqual(w.transcript._armed, -1)
 
     def test_the_pairs_stay_aligned_so_later_prompts_still_carry_the_right_history(self):
@@ -401,3 +404,85 @@ class DeleteTests(FooterCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class YourMessageTests(FooterCase):
+    """Your own messages sit in a bubble and have the same four buttons as a reply."""
+
+    def test_your_message_has_copy_edit_branch_and_delete_under_its_bubble_lined_up_on_the_right(self):
+        w = self.window([saved_chat(exchanges=1)]); t = w.transcript
+        parts = self.parts(w, 0)
+        self.assertEqual(list(parts), ["copy", "edit", "branch", "delete"])
+        self.assertTrue(all(enabled for _, _, enabled in parts.values()))
+        bubble = next(iter(t._bubble_rects())); reply = self.parts(w, 1)
+        self.assertGreater(parts["copy"][0].top(), bubble.bottom() - 4, "below the bubble")
+        self.assertAlmostEqual(parts["delete"][0].right(), bubble.right(), delta=10, msg="against the bubble's right edge")
+        self.assertGreater(parts["copy"][0].left(), reply["copy"][0].left() + 200, "not where a reply's buttons are")
+
+    def test_a_message_is_drawn_in_a_bubble_that_hugs_short_text_and_is_capped_when_long(self):
+        short = saved_chat(exchanges=1); long_chat = saved_chat(exchanges=1); long_chat["messages"][0]["content"] = "word " * 200
+        w = self.window([short]); t = w.transcript
+        small = next(iter(t._bubble_rects())); room = t.viewport().width() - 56
+        self.assertLess(small.width(), room * 0.5); self.assertAlmostEqual(small.right(), t.viewport().width() - 28, delta=2, msg="flush right")
+        w = self.window([long_chat]); big = next(iter(w.transcript._bubble_rects())); room = w.transcript.viewport().width() - 56
+        self.assertLessEqual(big.width(), room * 0.8 + 2); self.assertGreater(big.width(), room * 0.6)
+
+    def test_the_bubble_follows_the_width_of_the_window(self):
+        w = self.window([saved_chat(exchanges=1)]); t = w.transcript
+        wide = next(iter(t._bubble_rects())).right()
+        w.resize(900, 860); QTest.qWait(150); self.app.processEvents()
+        self.assertEqual(t._bubble_width, t.viewport().width())
+        self.assertAlmostEqual(next(iter(t._bubble_rects())).right(), t.viewport().width() - 28, delta=2); self.assertLess(t.viewport().width() - 28, wide)
+
+    def test_the_replies_are_not_in_bubbles_and_the_marker_stays_off_the_clipboard(self):
+        w = self.window([saved_chat(exchanges=2)]); t = w.transcript
+        self.assertEqual(len(list(t._bubble_rects())), 2, "one for each of your messages")
+        t.selectAll(); self.assertNotIn("\u2064", t.createMimeDataFromSelection().text())
+        self.assertNotIn("YOU", t.toPlainText(), "the bubble replaces the role label")
+        chat = saved_chat(exchanges=1); chat["messages"][0]["content"] = "sneaky\u2064text"
+        w = self.window([chat]); self.assertEqual(w.transcript.toPlainText().count("\u2064"), 1)
+
+    def test_a_message_has_no_buttons_while_its_reply_is_being_written(self):
+        w = self.window([saved_chat(exchanges=1)])
+        msgs = w.current_chat["messages"] + [{"role": "user", "content": "more"}, {"role": "assistant", "content": "par", "status": "generating"}]
+        w.transcript.render(msgs); self.settle()
+        self.assertEqual([i for i, _ in w.transcript._footers], [0, 1])
+
+    def test_edit_changes_your_message_and_marks_it_edited_without_touching_the_reply(self):
+        w = self.window([saved_chat(exchanges=1)]); reply = copy.deepcopy(w.current_chat["messages"][1])
+        self.click(w, 0, "edit"); self.assertTrue(w.edit_prompt.isVisible()); self.assertEqual(w.edit_prompt.title.text(), "Edit message")
+        w.edit_prompt.input.setPlainText("a better question"); w.edit_prompt.save_button.click(); self.settle()
+        message = w.current_chat["messages"][0]
+        self.assertEqual((message["content"], message.get("edited")), ("a better question", True))
+        self.assertEqual(w.current_chat["messages"][1], reply)
+        self.assertIn("edited", self.parts(w, 0)["status"][1]); self.assertEqual(read_json(self.state / "chats.json")[0]["messages"][0]["content"], "a better question")
+
+    def test_branch_at_your_message_copies_up_to_its_reply_so_the_pairs_stay_aligned(self):
+        w = self.window([saved_chat(exchanges=3)]); original = copy.deepcopy(w.current_chat["messages"])
+        self.click(w, 2, "branch")
+        self.assertEqual(w.current_chat["messages"], original[:4]); self.assertEqual(len(w.chats), 2)
+        self.assertTrue(w.current_chat["title"].endswith("(branch)"))
+        self.assertEqual(len(completed_context(w.current_chat["messages"])), 4)
+
+    def test_delete_at_your_message_removes_it_with_its_reply_after_a_second_click(self):
+        w = self.window([saved_chat(exchanges=3)]); before = copy.deepcopy(w.current_chat["messages"])
+        self.click(w, 2, "delete"); self.assertEqual(w.current_chat["messages"], before, "the first click only arms it")
+        self.assertIn("Click again", self.parts(w, 2)["delete"][1]); self.assertIn("message and its reply", self.parts(w, 2)["delete"][1])
+        self.click(w, 2, "delete")
+        self.assertEqual(w.current_chat["messages"], before[:2] + before[4:]); self.assertEqual(read_json(self.state / "chats.json")[0]["messages"], before[:2] + before[4:])
+
+    def test_deleting_the_only_exchange_from_your_message_deletes_the_chat(self):
+        w = self.window([saved_chat(exchanges=1)])
+        self.click(w, 0, "delete"); self.click(w, 0, "delete")
+        self.assertEqual(w.chats, [])
+
+    def test_only_copy_works_on_your_message_while_a_reply_is_being_written(self):
+        w = self.window([saved_chat()]); self.busy(w); self.settle()
+        parts = self.parts(w, 0)
+        self.assertTrue(parts["copy"][2])
+        for name in ("edit", "branch", "delete"): self.assertFalse(parts[name][2], name)
+        w._message_action("delete", 0); self.assertEqual(len(w.current_chat["messages"]), 4)
+
+    def test_copy_puts_your_message_on_the_clipboard(self):
+        w = self.window([saved_chat(exchanges=1)]); QGuiApplication.clipboard().clear()
+        self.click(w, 0, "copy"); self.assertEqual(QGuiApplication.clipboard().text(), "question 1")

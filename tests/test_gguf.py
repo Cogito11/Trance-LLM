@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from gui.gguf import discover_gguf, read_chat_template, read_gguf_info, supports_thinking
+from gui.gguf import discover_gguf, read_chat_template, read_gguf_info, supports_thinking, thinking_can_turn_off, thinking_levels
 
 
 def _s(text: str) -> bytes:
@@ -102,6 +102,16 @@ class ChatTemplateTests(unittest.TestCase):
             self.assertTrue(supports_thinking(yes), yes)
         for no in ("", "<start_of_turn>user\n{{ content }}<end_of_turn>", "[INST] {{ content }} [/INST]"):
             self.assertFalse(supports_thinking(no), no)
+
+    def test_a_template_that_takes_a_reasoning_effort_offers_levels_and_an_on_off_one_does_not(self):
+        gpt_oss = "{% set e = reasoning_effort | default('medium') %}Reasoning: {{ e }}"
+        self.assertEqual(thinking_levels(gpt_oss), ("low", "medium", "high"))
+        self.assertEqual(thinking_levels("{{ reasoning_effort }}"), ("low", "medium", "high"))
+        self.assertEqual(thinking_levels("{% if reasoning_effort == 'minimal' %}x{% endif %}{{ reasoning_effort }}"), ("minimal", "low", "medium", "high"))
+        for none in ("", "{% if enable_thinking %}<think>{% endif %}", "assistant: <think>\n", "{{ message.reasoning_content }}"):
+            self.assertEqual(thinking_levels(none), (), none)
+        self.assertFalse(thinking_can_turn_off(gpt_oss))                               # a model that always reasons has no Off
+        self.assertTrue(thinking_can_turn_off("{% if enable_thinking %}x{% endif %}{{ reasoning_effort }}"))
 
 
 class DiscoveryTests(unittest.TestCase):

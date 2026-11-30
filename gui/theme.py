@@ -247,7 +247,11 @@ QPushButton#themeCard {{ background: {surface}; border: 1px solid {border_strong
 QPushButton#themeCard:hover {{ border-color: {border_hover}; background: {surface}; }}
 QPushButton#themeCard:checked {{ border: 2px solid {accent}; background: {accent_wash}; }}
 QLabel#themeName {{ font-size: 15px; font-weight: 700; }}
-QFrame#settingsCard {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
+QFrame#settingsCard, QFrame#aboutCard {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
+QFrame#aboutRule {{ background: {border}; border: none; }}
+QLabel#aboutName {{ font-size: 19px; font-weight: 700; }}
+QLabel#aboutLabel {{ color: {text_muted}; font-size: 13px; }}
+QLabel#aboutValue {{ color: {text}; font-size: 13px; }}
 QFrame#runtimeRow {{ background: {control}; border: 1px solid {border}; border-radius: 10px; }}
 QLabel#rowName {{ font-weight: 600; }}
 QLabel#badge {{ background: {accent_wash}; color: {accent}; border-radius: 9px; padding: 2px 9px; font-size: 11px; font-weight: 600; }}

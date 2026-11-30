@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
 
 from .backends.llama_server import NO_RUNTIME
 from .backends.router import BackendRouter, backend_kind
-from .gguf import default_model_folders, discover_gguf, read_chat_template, read_gguf_info, supports_thinking
+from .gguf import (default_model_folders, discover_gguf, read_chat_template, read_gguf_info, supports_thinking, thinking_can_turn_off,
+                   thinking_levels)
 from .library import record as library_record
 from .runtime import FROZEN
 from .edit_prompt import EditPrompt
@@ -33,7 +34,7 @@ from . import APP_NAME
 from .storage import ROOT, STATE, atomic_json, read_json, new_chat, completed_context, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, PageStack, PaneToggle,
-                      ReflowGrid, ReflowRow, SendStopButton, dot_icon, round_popup, style_combo_popup, STYLE)
+                      ReflowGrid, ReflowRow, SendStopButton, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
 from .config_builder import ConfigBuilder, parameter_count
@@ -62,6 +63,7 @@ HEADER_HYSTERESIS = 24                               # how much extra room the c
 # Side panels the person can hide: side -> the saved preference that says it is hidden. The sidebar can be hidden on any
 # screen; the generation panel only exists on Chat and Compare, and its button is on Chat.
 PANES = {"left": "hide_sidebar", "right": "hide_generation"}
+GENERATION_PAGES = (0, 1)                             # the screens that use the generation settings: Chat and Compare
 GREETINGS = ("Welcome", "What\u2019s up next?", "What are we making today?", "Ready when you are", "What\u2019s on your mind?",
              "Let\u2019s get started", "What shall we explore?", "Good to see you")
 SUGGESTIONS = ("Write a fantasy story", "Explain how black holes work", "Make me an email template", "Plan a trip to Rome",
@@ -354,6 +356,7 @@ class MainWindow(QMainWindow):
         for widget in (self.eject_button,self.save_chat_button,self.chat_menu_button): widget.setFixedHeight(38)
         # The generation panel's button is the last thing on the right, after the ⋯ menu.
         self.settings_toggle = PaneToggle("right"); self.settings_toggle.clicked.connect(lambda: self._toggle_pane("right"))
+        self.generation_toggles = [self.settings_toggle]                   # Compare adds its own (see _add_sidebar_toggles)
         self.chat_actions = QHBoxLayout(); self.chat_actions.setSpacing(10); self.chat_actions.setContentsMargins(0,0,0,0)
         self.chat_actions.addWidget(self.save_chat_button); self.chat_actions.addWidget(self.chat_menu_button); self.chat_actions.addWidget(self.settings_toggle)
         header.addLayout(self.chat_actions,0,2,Qt.AlignmentFlag.AlignRight); box.addLayout(header)
@@ -403,11 +406,12 @@ class MainWindow(QMainWindow):
         self.send_button = SendStopButton(); self.send_button.clicked.connect(self._send_or_stop); actions.addWidget(self.send_button)   # "Send" until a reply is being written, then "Stop"
         for widget in (self.eject_button,self.send_button): widget.setProperty("compact",True)
         footer = QHBoxLayout(); footer.setSpacing(10)
-        self.think_button = QPushButton("Think"); self.think_button.setObjectName("thinkToggle"); self.think_button.setCheckable(True)
-        self.think_button.setCursor(Qt.CursorShape.PointingHandCursor); self.think_button.setChecked(self.preferences.get("thinking",False) is True)
+        self.think_button = ThinkButton(); self.think_button.setChecked(self.preferences.get("thinking",False) is True)
         self.think_button.toggled.connect(lambda _on: self._save_preferences()); self._think_cache = {}
-        self.chat_hint = label("Enter to send","composerHint"); self.chat_hint.setWordWrap(True)
-        footer.addWidget(self.think_button); footer.addWidget(self.chat_hint,1); footer.addWidget(self.response_controls); panel.addLayout(footer)
+        self.think_button.level_changed.connect(lambda _level: self._save_preferences())      # Medium -> High does not toggle the button
+        # Always on screen: the share of the model's context window the chat uses, with the exact count on hover.
+        self.context_label = label("Context 0% Used","composerHint"); self._engine_context = {}
+        footer.addWidget(self.think_button); footer.addWidget(self.context_label); footer.addStretch(1); footer.addWidget(self.response_controls); panel.addLayout(footer)
         self.suggestion_row = QWidget(); self.suggestion_row.setObjectName("sidebarPanel"); self.suggestion_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row = QHBoxLayout(self.suggestion_row); row.setContentsMargins(0,0,0,0); row.setSpacing(8)
         box.addWidget(self.suggestion_row); box.addWidget(self.composer_panel)
@@ -494,7 +498,8 @@ class MainWindow(QMainWindow):
 
     # ---- side panels -----------------------------------------------------------------------------------------------
     # The sidebar can be hidden on every screen: each one has a button for it to the left of its heading, and that
-    # button is also the way back. The generation panel only belongs to Chat (and Compare), and is hidden from Chat.
+    # button is also the way back. The generation panel belongs to Chat and Compare; both can hide it, with a button at
+    # the right end of their heading row, and the choice is shared between them.
 
     def _add_sidebar_toggles(self):
         """Give every page except Chat (which has its own button in its header) a sidebar button before its heading."""
@@ -513,16 +518,22 @@ class MainWindow(QMainWindow):
                 row.addWidget(toggle, 0, Qt.AlignmentFlag.AlignVCenter); row.addWidget(heading, 1)
                 owner.insertLayout(place, row)
             self.page_toggles.append(toggle)
+            if number in GENERATION_PAGES and number != 0:                        # Compare: the generation panel's button ends the heading row
+                holder = next((box for box in page.findChildren(QLayout) if isinstance(box, QHBoxLayout) and box.indexOf(heading) >= 0), None)
+                if holder is not None:
+                    self.compare_settings_toggle = PaneToggle("right"); self.compare_settings_toggle.clicked.connect(lambda: self._toggle_pane("right"))
+                    holder.addWidget(self.compare_settings_toggle, 0, Qt.AlignmentFlag.AlignVCenter); self.generation_toggles.append(self.compare_settings_toggle)
 
     def _pane_hidden(self, side):
         if self.preferences.get(PANES[side]) is not True: return False
-        return side == "left" or self.pages.currentIndex() == 0
+        return side == "left" or self.pages.currentIndex() in GENERATION_PAGES
 
     def _apply_panes(self):
         page = self.pages.currentIndex()
         self.sidebar.setVisible(not self._pane_hidden("left"))
-        self.settings.setVisible(page in (0,1) and not self._pane_hidden("right"))
-        sets = ((("left", "sidebar", toggle) for toggle in (self.sidebar_toggle, *self.page_toggles)), (("right", "generation settings", self.settings_toggle),))
+        self.settings.setVisible(page in GENERATION_PAGES and not self._pane_hidden("right"))
+        sets = ((("left", "sidebar", toggle) for toggle in (self.sidebar_toggle, *self.page_toggles)),
+                (("right", "generation settings", toggle) for toggle in self.generation_toggles))
         for side, name, toggle in (entry for group in sets for entry in group):
             hidden = self.preferences.get(PANES[side]) is True
             toggle.set_open(not hidden)
@@ -531,7 +542,7 @@ class MainWindow(QMainWindow):
         self._layout_header()
 
     def _toggle_pane(self, side):
-        if side == "right" and self.pages.currentIndex() != 0: return
+        if side == "right" and self.pages.currentIndex() not in GENERATION_PAGES: return
         self.preferences[PANES[side]] = not self.preferences.get(PANES[side])
         self._save_preferences(); self._apply_panes()
 
@@ -775,27 +786,46 @@ class MainWindow(QMainWindow):
             context = info["context_length"] if info else 0
             self._apply_max_tokens(kind, context-1 if context else (131071 if kind=="gguf" else 1023))
         if hasattr(self,"think_button"): self._update_think_button()
+        if hasattr(self,"context_label"): self._update_context()
         self._refresh_model_ui()
         if hasattr(self,"my_models_page"): self._refresh_library()
 
-    def _thinking_support(self, model):
-        """Whether a GGUF model's chat template has a thinking mode (read once per file, then remembered)."""
-        if backend_kind(model) != "gguf": return False
+    def _thinking_info(self, model):
+        """(has a thinking mode, its levels, can be switched off) for a GGUF model's chat template, read once per file then remembered."""
+        if backend_kind(model) != "gguf": return False, (), False
         try: stamp = Path(model).stat().st_mtime
-        except OSError: return False
+        except OSError: return False, (), False
         cached = self._think_cache.get(model)
         if cached is None or cached[0] != stamp:
-            try: supported = supports_thinking(read_chat_template(Path(model)))
-            except ValueError: supported = False
-            cached = self._think_cache[model] = (stamp, supported)
-        return cached[1]
+            try: template = read_chat_template(Path(model))
+            except ValueError: template = ""
+            cached = self._think_cache[model] = (stamp, supports_thinking(template), thinking_levels(template), thinking_can_turn_off(template))
+        return cached[1:]
+
+    def _thinking_support(self, model):
+        """Whether a GGUF model's chat template has a thinking mode."""
+        return self._thinking_info(model)[0]
+
+    def _chosen_thinking_level(self, levels, can_off):
+        """The level to use with a model that has these levels: the one picked on the button, or the remembered one."""
+        choices = levels + (ThinkButton.OFF,) if can_off else levels
+        for level in (self.think_button.level(), self.preferences.get("thinking_level")):
+            if level in choices: return level
+        return "medium" if "medium" in levels else levels[len(levels) // 2]
 
     def _update_think_button(self):
         model = self.active_model
+        supported, levels, can_off = self._thinking_info(model) if model else (False, (), False)
         if not model: enabled, tip = False, "Thinking mode, for models that support it. Load a model first."
         elif backend_kind(model) == "trance": enabled, tip = False, "Trance models do not have a thinking mode."
-        elif self._thinking_support(model): enabled, tip = True, "Let the model think before it answers. The reasoning is shown in a fold above the reply."
+        elif levels: enabled, tip = True, "Choose how much this model thinks before it answers. The reasoning is shown in a fold above the reply."
+        elif supported: enabled, tip = True, "Let the model think before it answers. The reasoning is shown in a fold above the reply."
         else: enabled, tip = False, "This model does not have a thinking mode."
+        self.think_button.blockSignals(True)                      # picking a model is not the person changing a setting
+        if levels and enabled: self.think_button.set_levels(levels, self._chosen_thinking_level(levels, can_off), can_off)   # reads "Think: Medium" and so on
+        elif self.think_button.has_levels():                      # back to a plain toggle: it shows the person's own on/off choice again
+            self.think_button.set_levels(()); self.think_button.setChecked(self.preferences.get("thinking", False) is True)
+        self.think_button.blockSignals(False)
         self.think_button.setEnabled(enabled); self.think_button.setToolTip(tip)
 
     def _apply_max_tokens(self, kind, maximum):
@@ -914,8 +944,49 @@ class MainWindow(QMainWindow):
         self.transcript.follow_end()                  # opening a chat shows its latest messages
         self.transcript.render(self.current_chat.get("messages",[]))
         self._show_chat_content()
-        self.chat_hint.setText("Enter to send")
+        self._update_context()
         self._show_page(0)
+
+    # ---- the context counter -----------------------------------------------------------------------------------------
+    # "Context 12% Used" sits under the message box at all times; hovering it gives the exact count.
+
+    def _note_context_window(self, event):
+        """Remember the context window a backend reported for the loaded model (a server can run with less than the file allows)."""
+        if event.get("context_length") and self.active_model: self._engine_context[self.active_model] = event["context_length"]
+
+    def _context_window(self):
+        """The loaded model's context window in tokens, or 0 when no model is loaded."""
+        model = self.active_model
+        if not model: return 0
+        info = next((m for m in self.models if m["path"] == model), None)
+        return self._engine_context.get(model) or (info or {}).get("context_length") or 0
+
+    def _context_usage(self):
+        """What the open chat takes up of the window, as (tokens, is_estimate, older exchanges omitted, window the count was made against).
+        The count comes from the last reply that reported one; a chat from before that was recorded is estimated from its text."""
+        messages = self.current_chat.get("messages", []) if self.current_chat else []
+        for message in reversed(messages):
+            if message.get("role") == "assistant" and message.get("prompt_tokens") is not None:
+                generated = (message.get("metrics") or {}).get("generated_tokens") or 0
+                return message["prompt_tokens"] + generated, False, (message.get("dropped_messages") or 0) // 2, message.get("context_length") or 0
+        context = completed_context(messages)
+        return sum(len(str(m.get("content", ""))) for m in context) // 4, bool(context), 0, 0     # about four characters a token
+
+    def _update_context(self):
+        used, estimated, omitted, recorded = self._context_usage()
+        window = self._context_window() or recorded
+        if window:
+            percent = min(100, round(100 * used / window))
+            self.context_label.setText(f"Context {'<1' if used and not percent else percent}% Used")
+            tip = f"{'About ' if estimated else ''}{used:,} / {window:,} tokens" + (" (estimated)" if estimated else "")
+        elif used:
+            self.context_label.setText(f"Context {used:,} tokens")
+            tip = f"About {used:,} tokens (estimated). Load a model to see how much of its context window that is."
+        else:
+            self.context_label.setText("Context 0% Used")
+            tip = "Load a model to see its context window."
+        if omitted: tip += f" \u00b7 {omitted} older exchange{'s' if omitted != 1 else ''} left out to make room"
+        self.context_label.setToolTip(tip)
 
     def _show_chat_content(self):
         chat = self.current_chat
@@ -979,7 +1050,8 @@ class MainWindow(QMainWindow):
 
     def _save_preferences(self):
         self._max_values[self._max_kind] = self.max_tokens.value()
-        preferences = {**self.preferences, **self.sampling(), "thinking": self.think_button.isChecked(),
+        preferences = {**self.preferences, **self.sampling(), "thinking": self.preferences.get("thinking", False) if self.think_button.has_levels() else self.think_button.isChecked(),
+                       "thinking_level": self.think_button.level() or self.preferences.get("thinking_level", ""),   # a level picker keeps its own setting
                        "max_new_tokens": self._max_values["trance"], "max_new_tokens_gguf": self._max_values["gguf"]}   # sampling() only has the current kind's value
         try:
             atomic_json(self.state_dir/"settings.json",preferences)
@@ -999,16 +1071,20 @@ class MainWindow(QMainWindow):
         """The one chat menu (Rename, Export, Delete), shared by the sidebar's right-click and ⋯ and the header's ⋯."""
         menu = QMenu(self); round_popup(menu)
         rename = menu.addAction("Rename")
+        duplicate = menu.addAction("Duplicate")
         export = menu.addAction("Export")
         delete = menu.addAction("Delete")
+        menu.setToolTipsVisible(True)
+        if not any(chat["id"] == chat_id for chat in self.chats):        # a temporary chat is never saved, so it has nothing to copy into history
+            duplicate.setEnabled(False); duplicate.setToolTip("Temporary chats are not saved. Use Save Chat first")
         if self.engine.busy:                          # a reply is being written (or a model is loading): Export still works
-            menu.setToolTipsVisible(True)
-            for action in (rename, delete):
+            for action in (rename, duplicate, delete):
                 action.setEnabled(False); action.setToolTip("Available when the current reply has finished")
         if anchor is not None:                       # drop down under the button, right edges aligned
             position = anchor.mapToGlobal(QPoint(anchor.width() - menu.sizeHint().width(), anchor.height() + 4))
         action = menu.exec(position)
         if action == rename: self._rename_chat(chat_id)
+        elif action == duplicate: self._duplicate_chat(chat_id)
         elif action == export: self._export_chat(chat_id)
         elif action == delete: self._delete_chat(chat_id)
 
@@ -1055,8 +1131,8 @@ class MainWindow(QMainWindow):
         chat = self.current_chat
         if not chat or self.engine.busy or self._busy: return           # these wait until the reply being written has finished
         messages = chat["messages"]
-        if not 0 <= index < len(messages) or messages[index].get("role") != "assistant": return
-        if action == "edit": self.edit_prompt.ask(chat["id"], index, messages[index].get("content",""))
+        if not 0 <= index < len(messages) or messages[index].get("role") not in ("user", "assistant"): return
+        if action == "edit": self.edit_prompt.ask(chat["id"], index, messages[index].get("content",""), yours=messages[index]["role"] == "user")
         elif action == "branch": self._branch_chat(index)
         elif action == "delete": self._delete_message(index)
 
@@ -1064,7 +1140,7 @@ class MainWindow(QMainWindow):
         chat = self._chat_by_id(chat_id)           # looked up again: the popup does not block, so the chat may have changed meanwhile
         if chat is None or not 0 <= index < len(chat["messages"]): return
         message = chat["messages"][index]
-        if message.get("role") != "assistant" or message.get("status") == "generating": return
+        if message.get("role") not in ("user", "assistant") or message.get("status") == "generating": return
         previous = (message.get("content",""), message.get("edited"))
         message["content"], message["edited"] = text, True
         if any(c is chat for c in self.chats) and not self._save_chats():
@@ -1074,20 +1150,40 @@ class MainWindow(QMainWindow):
             return
         if chat is self.current_chat: self.transcript.render(chat["messages"])
 
-    def _branch_title(self, title):
-        """\"Title (branch)\", or \"Title (branch 2)\" and so on when that name is taken; branching a branch does not stack suffixes."""
-        base = re.sub(r" \(branch(?: \d+)?\)$", "", title) or "Conversation"
+    def _suffixed_title(self, title, word):
+        """\"Title (word)\", or \"Title (word 2)\" and so on when that name is taken; doing it to a copy does not stack suffixes."""
+        base = re.sub(rf" \({word}(?: \d+)?\)$", "", title) or "Conversation"
         taken = {chat.get("title") for chat in self.chats}
-        name, number = f"{base} (branch)", 1
+        name, number = f"{base} ({word})", 1
         while name in taken:
-            number += 1; name = f"{base} (branch {number})"
+            number += 1; name = f"{base} ({word} {number})"
         return name
 
+    def _branch_title(self, title):
+        return self._suffixed_title(title, "branch")
+
+    def _duplicate_chat(self, chat_id):
+        """Copy a saved chat, whole, to the top of the history as "Title (copy)". The open chat stays open."""
+        if self.engine.busy: return
+        source = next((chat for chat in self.chats if chat["id"] == chat_id), None)
+        if source is None: return
+        duplicate = copy.deepcopy(source)
+        duplicate["id"] = uuid.uuid4().hex
+        duplicate["title"] = self._suffixed_title(source.get("title", "Conversation"), "copy")
+        self.chats.insert(0, duplicate)
+        if not self._save_chats():
+            self.chats.pop(0); return
+        self._refresh_chats()
+        self.statusBar().showMessage(f"Duplicated as \u201c{duplicate['title']}\u201d")
+
     def _branch_chat(self, index):
-        """Copy the open chat, up to and including the reply at `index`, into a new chat and open it."""
+        """Copy the open chat, up to and including the reply at `index`, into a new chat and open it. Branching at one of
+        your messages includes the reply it got, because history is kept in question-and-answer pairs."""
         source = self.current_chat
         branch = new_chat(source.get("model",""))
-        branch["messages"] = copy.deepcopy(source["messages"][:index+1])
+        end = index + 1
+        if source["messages"][index].get("role") == "user" and index + 1 < len(source["messages"]): end = index + 2
+        branch["messages"] = copy.deepcopy(source["messages"][:end])
         if source.get("temporary"):                  # a private chat stays private: its branch is temporary too and never enters history
             branch.update(temporary=True, title="Temporary chat")
         else:
@@ -1099,15 +1195,19 @@ class MainWindow(QMainWindow):
         self._display_chat()
 
     def _delete_message(self, index):
-        """Delete the reply at `index` together with the message it answers (history is kept in question-and-answer pairs)."""
+        """Delete the reply at `index` together with the message it answers, or your message together with its reply
+        (history is kept in question-and-answer pairs)."""
         chat = self.current_chat; messages = chat["messages"]
-        start = index - 1 if index > 0 and messages[index-1].get("role") == "user" else index
-        if index + 1 - start >= len(messages) and not chat.get("temporary"):
+        if messages[index].get("role") == "user":
+            start, end = index, index + 1 if index + 1 < len(messages) and messages[index+1].get("role") == "assistant" else index
+        else:
+            start, end = (index - 1 if index > 0 and messages[index-1].get("role") == "user" else index), index
+        if end + 1 - start >= len(messages) and not chat.get("temporary"):
             self._delete_chat(chat["id"]); return    # nothing else would be left, so the whole chat goes
-        removed = messages[start:index+1]; del messages[start:index+1]
+        removed = messages[start:end+1]; del messages[start:end+1]
         if any(c is chat for c in self.chats) and not self._save_chats():
             messages[start:start] = removed; return
-        self.chat_hint.setText("Enter to send")
+        self._update_context()
         self.transcript.render(messages); self._show_chat_content(); self._update_chat_actions()
 
     def _save_temporary_chat(self):
@@ -1165,7 +1265,14 @@ class MainWindow(QMainWindow):
         if backend_kind(model) == "trance" and not settings.get("max_new_tokens"):
             info = next((m for m in self.models if m["path"] == model), None)
             settings["max_new_tokens"] = max(1, (info["context_length"] if info else 1024) // 2)   # "No limit": half the window leaves room for the prompt
-        if backend_kind(model) == "gguf" and self._thinking_support(model):
+        supported, levels, can_off = self._thinking_info(model) if backend_kind(model) == "gguf" else (False, (), False)
+        if levels:                                                      # several thinking levels: send the chosen one
+            level = self._chosen_thinking_level(levels, can_off)
+            if level == ThinkButton.OFF: settings["thinking"] = False
+            else:
+                settings["thinking_level"] = level
+                if can_off: settings["thinking"] = True
+        elif supported:
             settings["thinking"] = self.think_button.isChecked()        # models without a thinking mode get no switch at all
         return settings
 
@@ -1249,9 +1356,9 @@ class MainWindow(QMainWindow):
         if "prompt_tokens" not in event: return      # other backends report context use when the reply finishes
         if message is not None:
             message["prompt_tokens"]=event["prompt_tokens"]; message["dropped_messages"]=event["dropped_messages"]
-        if self.operation=="chat":
-            dropped=event["dropped_messages"]//2
-            self.chat_hint.setText(f"Context: {event['prompt_tokens']:,}/{event['context_length']:,} tokens" + (f" · {dropped} older exchanges omitted" if dropped else ""))
+            if event.get("context_length"): message["context_length"]=event["context_length"]
+        self._note_context_window(event)
+        if self.operation=="chat": self._update_context()
 
     def _finished(self,event):
         if self.operation=="load":                   # the only way a load finishes without `loaded` is that it was cancelled
@@ -1265,8 +1372,9 @@ class MainWindow(QMainWindow):
         message["metrics"]={"generated_tokens":tokens,"elapsed_seconds":elapsed,"reason":reason,"tokens_per_second":speed}
         if message.get("thinking") and "thinking_seconds" not in message: message["thinking_seconds"]=round(time.monotonic()-self._think_started,1)
         if event.get("prompt_tokens") is not None and event.get("context_length"):
-            message["prompt_tokens"]=event["prompt_tokens"]
-            if self.operation=="chat": self.chat_hint.setText(f"Context: {event['prompt_tokens']+tokens:,}/{event['context_length']:,} tokens")
+            message["prompt_tokens"]=event["prompt_tokens"]; message["context_length"]=event["context_length"]
+            self._note_context_window(event)
+            if self.operation=="chat": self._update_context()
         message["note"]=(f"{speed:,.1f} tok/s · " if speed else "")+f"{tokens:,} tokens · {elapsed:.1f}s" + (" · stopped" if reason=="cancelled" else (" · response limit reached" if message.get("token_limit") else " · context window full") if reason=="length" else "")
         self._render_active()
         if self.operation=="chat": self._save_chats()

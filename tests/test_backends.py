@@ -96,6 +96,10 @@ class ChatStreamTests(AppCase):
         self.assertNotIn("chat_template_kwargs", build_payload("m", [], {"thinking": None}))
         self.assertEqual(build_payload("m", [], {"thinking": True})["chat_template_kwargs"], {"enable_thinking": True})
         self.assertEqual(build_payload("m", [], {"thinking": False})["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(build_payload("m", [], {"thinking_level": "high"})["chat_template_kwargs"], {"reasoning_effort": "high"})
+        self.assertEqual(build_payload("m", [], {"thinking": True, "thinking_level": "low"})["chat_template_kwargs"],
+                         {"enable_thinking": True, "reasoning_effort": "low"})
+        self.assertNotIn("chat_template_kwargs", build_payload("m", [], {"thinking_level": ""}))
         rec = self.run_stream(build_payload("fake-model", [], {"max_new_tokens": 0, "thinking": False}))
         self.assertEqual(rec.payload("done")["reason"], "stop")
         sent = self.server.RequestHandlerClass.seen[-1]["body"]

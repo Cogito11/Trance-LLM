@@ -272,7 +272,7 @@ class PanelToggleTests(WindowCase):
         saved = read_json(self.state / "settings.json")
         self.assertEqual((saved["theme"], saved["temperature"], saved["hide_sidebar"]), ("amber", 0.3, True))
 
-    def test_the_sidebar_can_be_hidden_on_every_screen_and_the_generation_panel_stays_with_chat(self):
+    def test_the_sidebar_can_be_hidden_on_every_screen_and_the_generation_panel_on_chat_and_compare(self):
         w = self.window(preferences={"hide_sidebar": True, "hide_generation": True}); self.chat(w)
         self.assertFalse(w.sidebar.isVisibleTo(w))
         for index in (5, 2, 3, 4, 6, 7, 8):
@@ -280,9 +280,46 @@ class PanelToggleTests(WindowCase):
             self.assertFalse(w.sidebar.isVisibleTo(w), f"page {index} follows the hidden sidebar")
             self.assertFalse(w.settings.isVisibleTo(w))
         w._show_page(1); self.settle()
-        self.assertFalse(w.sidebar.isVisibleTo(w)); self.assertTrue(w.settings.isVisibleTo(w), "Compare uses the generation settings, whatever the sidebar does")
+        self.assertFalse(w.sidebar.isVisibleTo(w)); self.assertFalse(w.settings.isVisibleTo(w), "Compare follows the hidden generation panel too")
+        self.assertTrue(w.compare_settings_toggle.isVisibleTo(w), "and keeps the way back on screen")
         w._show_page(0); self.settle()
         self.assertFalse(w.sidebar.isVisibleTo(w)); self.assertFalse(w.settings.isVisibleTo(w))
+
+    def test_compare_has_its_own_generation_button_at_the_right_end_of_its_heading_row(self):
+        w = self.window(); self.chat(w); w._show_page(1); self.settle()
+        toggle = w.compare_settings_toggle; heading = w.pages.widget(1).findChild(QLabel, "title")
+        self.assertTrue(toggle.isVisibleTo(w)); self.assertTrue(toggle.is_open()); self.assertTrue(w.settings.isVisibleTo(w))
+        self.assertGreater(toggle.mapTo(w, toggle.rect().topLeft()).x(), heading.mapTo(w, heading.rect().topRight()).x())
+        self.assertGreater(toggle.mapTo(w, toggle.rect().topRight()).x(), w.pages.mapTo(w, w.pages.rect().topRight()).x() - 31, "against the right edge")
+        top = lambda widget: widget.mapTo(w, widget.rect().topLeft()).y()
+        self.assertEqual(top(w.page_toggles[0]), top(toggle), "one row with the sidebar button")
+        before = w.pages.width()
+        QTest.mouseClick(toggle, Qt.MouseButton.LeftButton); self.settle()
+        self.assertFalse(w.settings.isVisibleTo(w)); self.assertFalse(toggle.is_open()); self.assertIn("Show", toggle.toolTip())
+        self.assertTrue(toggle.isVisibleTo(w)); self.assertEqual(w.pages.width(), before + 264, "Compare gets the room")
+        self.assertTrue(w.sidebar.isVisibleTo(w), "the sidebar is a separate choice")
+        QTest.mouseClick(toggle, Qt.MouseButton.LeftButton); self.settle()
+        self.assertTrue(w.settings.isVisibleTo(w)); self.assertTrue(toggle.is_open()); self.assertIn("Hide", toggle.toolTip())
+
+    def test_chat_and_compare_share_one_generation_panel_choice_which_is_remembered(self):
+        w = self.window(); self.chat(w)
+        QTest.mouseClick(w.settings_toggle, Qt.MouseButton.LeftButton); self.settle()
+        w._show_page(1); self.settle()
+        self.assertFalse(w.settings.isVisibleTo(w)); self.assertFalse(w.compare_settings_toggle.is_open())
+        QTest.mouseClick(w.compare_settings_toggle, Qt.MouseButton.LeftButton); self.settle()
+        w._show_page(0); self.settle()
+        self.assertTrue(w.settings.isVisibleTo(w)); self.assertTrue(w.settings_toggle.is_open())
+        w._show_page(1); QTest.mouseClick(w.compare_settings_toggle, Qt.MouseButton.LeftButton)
+        self.assertIs(read_json(self.state / "settings.json")["hide_generation"], True)
+        w.close(); again = self.window(); again._show_page(1); self.settle()
+        self.assertFalse(again.settings.isVisibleTo(again)); self.assertFalse(again.compare_settings_toggle.is_open())
+
+    def test_the_generation_shortcut_works_on_compare_and_nowhere_else(self):
+        w = self.window(); self.chat(w); w._show_page(1); self.settle()
+        w._toggle_pane("right"); self.settle(); self.assertFalse(w.settings.isVisibleTo(w))
+        w._toggle_pane("right"); self.settle(); self.assertTrue(w.settings.isVisibleTo(w))
+        w._show_page(2); self.settle(); before = w.settings.isVisibleTo(w); w._toggle_pane("right"); self.settle()
+        self.assertEqual(w.settings.isVisibleTo(w), before); self.assertFalse(before)
 
     def test_every_screen_has_a_sidebar_button_left_of_its_heading_that_hides_and_shows_the_sidebar(self):
         w = self.window(); self.chat(w)

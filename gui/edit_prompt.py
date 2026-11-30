@@ -34,9 +34,10 @@ class EditPrompt(ModalOverlay):
         self.input.installEventFilter(self)
 
     # ---- showing
-    def ask(self, chat_id: str, index: int, text: str):
-        """Open the popup for one reply, with its text ready to change."""
+    def ask(self, chat_id: str, index: int, text: str, *, yours: bool = False):
+        """Open the popup for one reply (or one of your own messages), with its text ready to change."""
         self._chat_id, self._index, self._original = chat_id, index, text
+        self.title.setText("Edit message" if yours else "Edit response"); self.input.setAccessibleName("Message text" if yours else "Response text")
         self.input.setPlainText(text)
         self._update_save()
         self.open()

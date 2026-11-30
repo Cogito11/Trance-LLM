@@ -5,6 +5,7 @@ import os
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -13,7 +14,7 @@ from PySide6.QtCore import QEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from gui import APP_VERSION, huggingface as hub, library
+from gui import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION, huggingface as hub, library
 from gui.gguf import read_gguf_info
 from gui.models_pages import FindModelsPage, MyModelsPage
 from gui.settings import SettingsPage
@@ -210,11 +211,32 @@ class FindModelsPageTests(unittest.TestCase):
 
 
 class SettingsVersionTests(unittest.TestCase):
-    def test_settings_shows_the_version_at_the_top(self):
+    def test_settings_shows_the_version_in_the_title_row(self):
         page = SettingsPage(); self.addCleanup(dispose, page); page.show()
         self.assertEqual(page.version_badge.text(), f"Version {APP_VERSION}")
-        self.assertIn(APP_VERSION, page.version_info.text())
         self.assertLess(page.version_badge.mapTo(page, page.version_badge.rect().topLeft()).y(), 60)      # in the title row, not further down
+
+    def test_the_about_block_lists_the_app_its_build_and_its_author(self):
+        from gui.version import install_format, system_description
+        page = SettingsPage(); self.addCleanup(dispose, page); page.show()
+        card = page.about_card
+        self.assertEqual(card.name_label.text(), APP_NAME)
+        self.assertEqual({key: label.text() for key, label in card.values.items()},
+                         {"Version": APP_VERSION, "Format": install_format(), "System": system_description(),
+                          "Developed by": f"{APP_DEVELOPER} ({APP_DEVELOPER_HANDLE})"})
+        self.assertEqual(card.values["Developed by"].text(), "Cole Bishop (@cogito11)")
+        self.assertRegex(card.values["System"].text(), r"^\w+ \S+$")                                        # an OS and a CPU, for example "Linux x86_64"
+        self.assertEqual(card.github_button.toolTip(), APP_REPO_URL)
+        order = [card.name_label, *card.values.values(), card.github_button]                               # name at the top, the link at the bottom
+        ys = [w.mapTo(page, w.rect().topLeft()).y() for w in order]
+        self.assertEqual(ys, sorted(ys))
+
+    def test_the_github_button_opens_the_project_page_only_when_clicked(self):
+        page = SettingsPage(); self.addCleanup(dispose, page); page.show()
+        with patch("gui.settings.QDesktopServices.openUrl") as opened:
+            opened.assert_not_called()
+            page.about_card.github_button.click()
+        self.assertEqual(opened.call_args.args[0].toString(), APP_REPO_URL)
 
     def test_install_kind_is_detected(self):
         from gui import version
@@ -224,7 +246,7 @@ class SettingsVersionTests(unittest.TestCase):
             image = Path(tempfile.mkdtemp()) / "TranceLLM.AppImage"; image.write_bytes(b"x")
             os.environ["APPIMAGE"] = str(image)
             self.assertEqual(version.install_kind(), version.APPIMAGE); self.assertTrue(version.can_update_in_place())
-            self.assertIn("AppImage", version.install_description())
+            self.assertIn("AppImage", version.install_description()); self.assertEqual(version.install_format(), "AppImage")
         finally:
             os.environ.pop("APPIMAGE", None)
             if old: os.environ["APPIMAGE"] = old

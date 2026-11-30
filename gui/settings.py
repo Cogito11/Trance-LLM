@@ -4,13 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
-from . import APP_VERSION
+from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
 from .theme import PALETTES, PALETTE_INFO
-from .version import install_description
+from .version import install_format, system_description
 from .widgets import NoWheelComboBox
 
 
@@ -402,6 +402,41 @@ class DefaultModelCard(QFrame):
         self.combo.blockSignals(False)
 
 
+class AboutCard(QFrame):
+    """The About block at the bottom of Settings: the app's name, then one labelled row each for the version, how it was
+    packaged, the system it runs on and who made it, and a link to the project at the bottom."""
+    ICON = Path(__file__).parent / "assets" / "trance.svg"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("aboutCard")
+        box = QVBoxLayout(self); box.setContentsMargins(20, 18, 20, 16); box.setSpacing(0)
+        brand = QHBoxLayout(); brand.setSpacing(14); brand.setContentsMargins(0, 0, 0, 14)
+        icon = QLabel(); icon.setFixedSize(44, 44); icon.setPixmap(QIcon(str(self.ICON)).pixmap(44, 44))
+        self.name_label = QLabel(APP_NAME); self.name_label.setObjectName("aboutName")
+        brand.addWidget(icon); brand.addWidget(self.name_label, 1); box.addLayout(brand)
+        self.values = {}
+        for title, value in (("Version", APP_VERSION), ("Format", install_format()), ("System", system_description()),
+                             ("Developed by", f"{APP_DEVELOPER} ({APP_DEVELOPER_HANDLE})")):
+            box.addWidget(self._rule())
+            row = QHBoxLayout(); row.setContentsMargins(0, 10, 0, 10); row.setSpacing(8)
+            caption = QLabel(title); caption.setObjectName("aboutLabel"); caption.setFixedWidth(130)
+            text = QLabel(value); text.setObjectName("aboutValue"); text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            row.addWidget(caption); row.addWidget(text, 1); box.addLayout(row)
+            self.values[title] = text
+        box.addWidget(self._rule())
+        links = QHBoxLayout(); links.setContentsMargins(0, 14, 0, 0)
+        self.github_button = QPushButton("GitHub"); self.github_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.github_button.setToolTip(APP_REPO_URL); self.github_button.setAccessibleName("Open the Trance LLM project on GitHub")
+        self.github_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(APP_REPO_URL)))       # opens only when clicked
+        links.addWidget(self.github_button); links.addStretch(1); box.addLayout(links)
+
+    @staticmethod
+    def _rule() -> QFrame:
+        rule = QFrame(); rule.setObjectName("aboutRule"); rule.setFixedHeight(1)
+        return rule
+
+
 def _scrolling_page(page: QWidget, title: str, trailing: QWidget | None = None) -> QVBoxLayout:
     """Give a page the standard scrolling form layout with its title; returns the layout to fill.
     ``trailing`` is an optional widget shown at the right end of the title row."""
@@ -428,8 +463,6 @@ class SettingsPage(QWidget):
         self.version_badge = QLabel(f"Version {APP_VERSION}"); self.version_badge.setObjectName("badge")
         self.version_badge.setAccessibleName(f"Trance LLM version {APP_VERSION}")
         layout = _scrolling_page(self, "Settings", self.version_badge)
-        self.version_info = QLabel(install_description()); self.version_info.setObjectName("muted")
-        self.version_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); layout.addWidget(self.version_info)
         eyebrow = QLabel("APPEARANCE"); eyebrow.setObjectName("eyebrow"); layout.addWidget(eyebrow)
         intro = QLabel("Choose a theme: Black and White are plain dark and light modes, the others add a color. It applies immediately and is remembered next time."); intro.setObjectName("muted"); intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -441,6 +474,8 @@ class SettingsPage(QWidget):
         heading = QLabel("MODELS"); heading.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(heading)
         self.default_model_card = DefaultModelCard(); layout.addWidget(self.default_model_card)
         self.default_model_card.selected.connect(self.default_model_selected)
+        about = QLabel("ABOUT"); about.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(about)
+        self.about_card = AboutCard(); layout.addWidget(self.about_card)
         layout.addStretch(1)
         self.select(current)
 

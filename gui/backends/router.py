@@ -9,7 +9,7 @@ from ..engine import EngineClient
 from .llama_server import LlamaServerBackend
 
 _SIGNALS = ("delta", "thinking", "started", "finished", "failed", "state_changed", "ready", "loaded")
-GGUF_ONLY_SETTINGS = ("thinking",)
+GGUF_ONLY_SETTINGS = ("thinking", "thinking_level")
 
 
 def backend_kind(model: str) -> str:

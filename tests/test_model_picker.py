@@ -582,22 +582,22 @@ class ChatActionTests(WindowCase):
         w = self.w; chat = self.chat_with(w); w.chats.append(chat); self.show_chat(w, chat)
         w._save_temporary_chat(); self.assertEqual(len(w.chats), 1)
 
-    def test_header_menu_is_the_same_rename_export_delete_as_the_sidebar(self):
+    def test_header_menu_is_the_same_rename_duplicate_export_delete_as_the_sidebar(self):
         w = self.w; chat = self.chat_with(w); w.chats.append(chat); w._refresh_chats(); self.show_chat(w, chat)
         header = self.choose_from_menu(lambda: w._open_chat_menu(), "")
         sidebar = self.choose_from_menu(lambda: w._chat_context_menu(w.chat_list.visualItemRect(w.chat_list.item(0)).center()), "")
-        self.assertEqual([t for t, _ in header], ["Rename", "Export", "Delete"])
+        self.assertEqual([t for t, _ in header], ["Rename", "Duplicate", "Export", "Delete"])
         self.assertEqual(header, sidebar)
 
     def test_rename_and_delete_are_unavailable_but_export_still_works_while_a_reply_is_written(self):
         w = self.w; self.show_chat(w, self.chat_with(w))
         with patch.object(type(w.engine), "busy", property(lambda self: True)):
             shown = self.choose_from_menu(lambda: w._open_chat_menu(), "")
-        self.assertEqual(shown, [("Rename", False), ("Export", True), ("Delete", False)])
+        self.assertEqual(shown, [("Rename", False), ("Duplicate", False), ("Export", True), ("Delete", False)])
 
     def test_header_menu_actions_target_the_open_chat(self):
         w = self.w; chat = self.chat_with(w); w.chats.append(chat); w._refresh_chats(); self.show_chat(w, chat)
-        for label, method in (("Rename", "_rename_chat"), ("Export", "_export_chat"), ("Delete", "_delete_chat")):
+        for label, method in (("Rename", "_rename_chat"), ("Duplicate", "_duplicate_chat"), ("Export", "_export_chat"), ("Delete", "_delete_chat")):
             with patch.object(w, method) as callback:
                 self.choose_from_menu(lambda: QTest.mouseClick(w.chat_menu_button, Qt.MouseButton.LeftButton), label)
                 callback.assert_called_once_with(chat["id"])

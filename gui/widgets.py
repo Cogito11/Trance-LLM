@@ -8,7 +8,7 @@ from urllib.parse import unquote
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPoint, QPointF, QRect, QRectF, QSize
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap,
                            QTextCursor)
-from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QListWidget, QPlainTextEdit, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QListWidget, QMenu, QPlainTextEdit, QPushButton, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QToolTip, QWidget)
 
 from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
@@ -315,6 +315,74 @@ class SendStopButton(QPushButton):
         return icon
 
 
+class ThinkButton(QPushButton):
+    """The Think switch under the message box.
+
+    For a model with one thinking mode it is a plain toggle that reads "Think". For a model with several thinking
+    levels (``set_levels``) a click opens a drop-up list above the button instead, and the button then reads
+    "Think: Medium" (or whichever level is picked). A model that can also have thinking switched off gets an Off row.
+    """
+    OFF = "off"
+    level_changed = Signal(str)                    # the level that was picked, or OFF
+
+    def __init__(self, parent=None):
+        super().__init__("Think", parent)
+        self.setObjectName("thinkToggle"); self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._levels, self._level, self._can_off = (), "", False
+        self.clicked.connect(self._clicked)
+
+    # ---- levels
+    def has_levels(self) -> bool:
+        return bool(self._levels)
+
+    def levels(self) -> tuple:
+        return self._levels
+
+    def level(self) -> str:
+        """The picked level (or OFF); empty for a button that is a plain toggle."""
+        return self._level if self._levels else ""
+
+    def set_levels(self, levels, level: str = "", can_off: bool = False):
+        """Make the button a level picker (or, with no levels, a plain toggle again). Does not emit level_changed."""
+        self._levels, self._can_off = tuple(levels), bool(can_off) and bool(levels)
+        if not self._levels:
+            self._level = ""
+            self.setText("Think")
+            return
+        choices = self._levels + ((self.OFF,) if self._can_off else ())
+        self._level = level if level in choices else "medium" if "medium" in choices else self._levels[len(self._levels) // 2]
+        self._sync()
+
+    def set_level(self, level: str):
+        if self._levels and level in self._levels + ((self.OFF,) if self._can_off else ()):
+            self._level = level
+            self._sync()
+
+    def _sync(self):
+        on = self._level != self.OFF
+        self.setText(f"Think: {self._level.capitalize()}" if on else "Think")
+        self.setChecked(on)
+
+    # ---- behaviour
+    def nextCheckState(self):
+        if not self._levels: super().nextCheckState()      # a level picker is not flipped by a click: it opens its list
+
+    def _clicked(self):
+        if not self._levels: return
+        menu = QMenu(self); round_popup(menu); menu.setObjectName("thinkMenu")
+        picked = {}
+        for level in ((self.OFF,) if self._can_off else ()) + self._levels:
+            action = menu.addAction(level.capitalize()); action.setCheckable(True); action.setChecked(level == self._level)
+            picked[action] = level
+        height = menu.sizeHint().height()
+        chosen = menu.exec(self.mapToGlobal(QPoint(0, -height - 6)))           # opens upward from the button
+        level = picked.get(chosen)
+        if level is not None:
+            self.set_level(level); self.level_changed.emit(level)
+        self.setChecked(self._level != self.OFF)                                # keep the look in step with the pick
+
+
 class PageStack(QStackedWidget):
     """A stack of pages that is only as wide as the page being shown needs.
 
@@ -458,6 +526,11 @@ class Composer(QPlainTextEdit):
 FOOTER_MARK = "\u2063"                      # an invisible character: it marks the line a reply's footer is drawn on
 FOOTER_BUTTON = 28                           # the footer's icon buttons are this many pixels square
 FOOTER_ACTIONS = (("copy", "Copy"), ("edit", "Edit"), ("branch", "Branch"), ("delete", "Delete"))
+FOOTER_GAP = 14                              # extra room between the buttons and the speed that follows them
+BUBBLE_MARK = "\u2064"                      # an invisible character: it starts the paragraph of a message that is drawn in a bubble
+BUBBLE_PAD_X, BUBBLE_PAD_V, BUBBLE_RADIUS = 16, 10, 16
+BUBBLE_SHARE = 0.8                           # a bubble is at most this share of the width, so it reads as yours rather than as a full-width block
+PAGE_SIDE = 28                               # the text's distance from the viewport's edge: the page's margin plus the document's
 
 
 def reply_status(message: dict) -> str:
@@ -484,6 +557,9 @@ class Transcript(QTextBrowser):
         super().__init__(parent)
         self._actions, self._locked = actions, False
         self._footers = []                         # (message index, document position of its footer line), in order
+        self._bubbles = []                         # document positions of the paragraphs drawn in a bubble
+        self._bubble_width = 0                     # the width the bubbles were laid out for
+        self._reflow = QTimer(self); self._reflow.setSingleShot(True); self._reflow.setInterval(60); self._reflow.timeout.connect(self.restyle)
         self._hover = self._pressed = None         # (message index, part) under the pointer / being pressed
         self._reply_copied = -1                    # index of the reply whose text was just copied
         self._armed = -1                           # index of the reply whose Delete button has been clicked once
@@ -579,18 +655,25 @@ class Transcript(QTextBrowser):
                 user = m["role"] == "user"
                 role = "You" if user else (m.get("model_name") or "Trance")
                 color = C["text_subtle"] if user else C["accent"]
-                content = m.get("content", "").replace(FOOTER_MARK, "")
-                if user: text = f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px">{html.escape(content).replace(chr(10), "<br>")}</p>'
+                content = m.get("content", "").replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "")
+                bubble = user and self._actions                                                # your messages sit in a bubble beside the replies
+                if bubble:
+                    left, right = self._bubble_margins(content)
+                    spacer = f'<p style="margin-top:0px;margin-bottom:0px;font-size:{BUBBLE_PAD_V - 2}px">&nbsp;</p>'
+                    text = (spacer + f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px;margin-left:{left}px;margin-right:{right}px">'
+                            f'{BUBBLE_MARK}{html.escape(content).replace(chr(10), "<br>")}</p>' + spacer)
+                elif user: text = f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px">{html.escape(content).replace(chr(10), "<br>")}</p>'
                 elif content.strip(): text = to_markdown_html(content)
                 elif m.get("status") == "generating": text = "" if m.get("thinking") else f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">Generating\u2026</p>'
                 else: text = f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">No response text.</p>'
-                footer = self._actions and not user and m.get("status") != "generating"
+                answering = user and index + 1 < len(messages) and messages[index + 1].get("status") == "generating"      # its reply is still being written
+                footer = self._actions and m.get("status") != "generating" and not answering
                 # A footer shows the speed itself; a reply without numbers (an error, an older chat) keeps its note as text.
                 note = "" if footer and isinstance(m.get("metrics"), dict) and m.get("status") != "failed" else html.escape(m.get("note", ""))
                 note_html = f'<p style="color:{muted};font-size:11px;margin-top:2px;margin-bottom:0px">{note}</p>' if note else ""
                 footer_html = f'<p style="margin-top:6px;margin-bottom:0px;font-size:20px">{FOOTER_MARK}</p>' if footer else ""
                 if footer: order.append(index)
-                blocks.append(f'<p style="color:{color};font-size:12px;margin-top:0px;margin-bottom:8px"><b>{html.escape(role.upper())}</b></p>'
+                blocks.append(("" if bubble else f'<p style="color:{color};font-size:12px;margin-top:0px;margin-bottom:8px"><b>{html.escape(role.upper())}</b></p>')
                               + ("" if user else self._thinking_html(index, m)) + text + note_html + footer_html
                               + f'<p style="margin-top:0px;margin-bottom:0px;font-size:{14 if footer else 26}px">&nbsp;</p>')     # the gap between messages
             body = "".join(blocks)
@@ -606,7 +689,7 @@ class Transcript(QTextBrowser):
         try:
             self.setHtml('<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>')
             self.document().idealWidth()                       # lay the whole document out now instead of lazily
-            self._find_footers(order)
+            self._find_footers(order); self._find_bubbles()
             bar.setRange(0, max(0, round(self.document().size().height()) - viewport.height()))
             if self._stick:
                 bar.setValue(bar.maximum()); self._restore = None
@@ -626,6 +709,46 @@ class Transcript(QTextBrowser):
         self._locked = locked
         if locked: self._armed = -1
         self.viewport().update()
+
+    # ---- your messages in a bubble -------------------------------------------------------------------------------------
+
+    def _bubble_margins(self, text: str):
+        """(left, right) margins that push a message's paragraph to the right edge, as wide as its text needs and no wider.
+        The paragraph is measured with the page font, so it is as close as can be told before Qt lays the text out."""
+        self._bubble_width = self.viewport().width()
+        room = max(120, self._bubble_width - 2 * PAGE_SIDE)                              # the text column
+        limit = max(120, int(room * BUBBLE_SHARE) - 2 * BUBBLE_PAD_X)
+        font = QFont("DejaVu Sans"); font.setPixelSize(14)
+        wanted = QFontMetrics(font).boundingRect(QRect(0, 0, limit, 100000), Qt.TextFlag.TextWordWrap.value, text or " ").width() + 10    # a little slack so it never wraps early
+        wide = min(limit, wanted) + 2 * BUBBLE_PAD_X
+        return (room - wide) + BUBBLE_PAD_X, BUBBLE_PAD_X                               # added to the page's own 24px side margins
+
+    def _find_bubbles(self):
+        """Remember where each bubble's paragraph landed, as document positions that stay valid until the next render."""
+        self._bubbles = []
+        document, cursor = self.document(), QTextCursor(self.document())
+        while True:
+            cursor = document.find(BUBBLE_MARK, cursor)
+            if cursor.isNull(): break
+            self._bubbles.append(cursor.selectionStart())
+
+    def _bubble_rects(self):
+        """The bubbles that are on screen now, in viewport coordinates."""
+        document, layout = self.document(), self.document().documentLayout()
+        offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        for position in self._bubbles:
+            block = document.findBlock(position)
+            above, below = block.previous(), block.next()                                  # the blank lines that give the bubble its top and bottom padding
+            rect = layout.blockBoundingRect(block).translated(offset)
+            top = layout.blockBoundingRect(above).translated(offset).top() if above.isValid() else rect.top() - BUBBLE_PAD_V
+            bottom = layout.blockBoundingRect(below).translated(offset).bottom() if below.isValid() else rect.bottom() + BUBBLE_PAD_V
+            if bottom < 0 or top > self.viewport().height(): continue
+            left = rect.left() + block.blockFormat().leftMargin() - BUBBLE_PAD_X                 # the text starts after the paragraph's own margin
+            yield QRectF(left, top, rect.width() + 2 * BUBBLE_PAD_X, bottom - top)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._bubbles and self.viewport().width() != self._bubble_width: self._reflow.start()      # the bubbles were sized for another width
 
     def _find_footers(self, order):
         """Remember where each footer line landed, as document positions that stay valid until the next render."""
@@ -655,25 +778,42 @@ class Transcript(QTextBrowser):
         return font
 
     def _footer_parts(self, index: int, line: QRectF):
-        """The pieces of one footer, as (name, rectangle, tip, enabled), laid out from the left edge of its line."""
+        """The pieces of one footer, as (name, rectangle, tip, enabled). A reply's footer starts at the left edge of its
+        line: the buttons, a gap, then the speed and why it ended. Your own message's footer is lined up under its bubble,
+        against the right edge, and holds just the buttons (and "edited")."""
         message, metrics = self._message(index), QFontMetrics(self._footer_font())
+        yours = message.get("role") == "user"
         top = line.center().y() - FOOTER_BUTTON / 2
-        x, parts = line.left() - 6, []
-        text, detail = self._speed_text(message)
-        if text:
-            width = metrics.horizontalAdvance(text) + 14
-            parts.append(("speed", QRectF(x, top + 3, width, FOOTER_BUTTON - 6), detail, True)); x += width + 6
         has_text = bool(str(message.get("content", "")).strip())
+        buttons = []
         for name, title in FOOTER_ACTIONS:
             enabled = has_text or name in ("branch", "delete")
             tip = title
             if name == "copy" and self._reply_copied == index: tip = "Copied"
-            elif name == "delete" and self._armed == index: tip = "Click again to delete this reply and the message it answers"
-            elif name == "delete": tip = "Delete this reply and the message it answers"
-            elif name == "branch": tip = "Branch: copy the chat up to this reply into a new chat"
+            elif name == "delete" and self._armed == index: tip = "Click again to delete this message and its reply" if yours else "Click again to delete this reply and the message it answers"
+            elif name == "delete": tip = "Delete this message and its reply" if yours else "Delete this reply and the message it answers"
+            elif name == "branch": tip = "Branch: copy the chat up to and including this exchange into a new chat" if yours else "Branch: copy the chat up to this reply into a new chat"
             if self._locked and name != "copy": enabled, tip = False, f"{title} (available when the current reply has finished)"
-            parts.append((name, QRectF(x, top, FOOTER_BUTTON, FOOTER_BUTTON), tip, enabled)); x += FOOTER_BUTTON + 2
+            buttons.append((name, tip, enabled))
+        width = len(buttons) * (FOOTER_BUTTON + 2)
         status = reply_status(message)
+        if yours:
+            shown = metrics.elidedText(status, Qt.TextElideMode.ElideRight, 160) if status else ""
+            used = width + ((metrics.horizontalAdvance(shown) + 12) if shown else 0)
+            x = self.viewport().width() - PAGE_SIDE - used + 2                         # flush with the bubble above
+            parts = []
+            if shown:
+                parts.append(("status", QRectF(x, top, metrics.horizontalAdvance(shown) + 2, FOOTER_BUTTON), status, False)); x += metrics.horizontalAdvance(shown) + 12
+        else:
+            x, parts = line.left() - 6, []
+        for name, tip, enabled in buttons:
+            parts.append((name, QRectF(x, top, FOOTER_BUTTON, FOOTER_BUTTON), tip, enabled)); x += FOOTER_BUTTON + 2
+        if yours: return parts
+        text, detail = self._speed_text(message)
+        if text:                                                                      # the speed follows the buttons, set apart from them
+            x += FOOTER_GAP
+            speed_width = metrics.horizontalAdvance(text) + 14
+            parts.append(("speed", QRectF(x, top + 3, speed_width, FOOTER_BUTTON - 6), detail, True)); x += speed_width + 6
         if status:
             room = self.viewport().width() - 24 - (x + 8)
             if room > 48:
@@ -701,6 +841,11 @@ class Transcript(QTextBrowser):
         return None
 
     def paintEvent(self, event):
+        if self._bubbles:                                                              # behind the text, which Qt draws next
+            back = QPainter(self.viewport()); back.setRenderHint(QPainter.RenderHint.Antialiasing); back.setClipRegion(event.region())
+            back.setPen(QPen(QColor(C["border_strong"]), 1)); back.setBrush(QColor(C["selected_bg"]))
+            for rect in self._bubble_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), BUBBLE_RADIUS, BUBBLE_RADIUS)
+            back.end()
         super().paintEvent(event)
         if not self._footers: return
         painter = QPainter(self.viewport())
@@ -794,8 +939,8 @@ class Transcript(QTextBrowser):
 
     def createMimeDataFromSelection(self):
         data = super().createMimeDataFromSelection()          # the invisible footer marker is not part of what the reader copied
-        if data.hasText(): data.setText(data.text().replace(FOOTER_MARK, ""))
-        if data.hasHtml(): data.setHtml(data.html().replace(FOOTER_MARK, ""))
+        if data.hasText(): data.setText(data.text().replace(FOOTER_MARK, "").replace(BUBBLE_MARK, ""))
+        if data.hasHtml(): data.setHtml(data.html().replace(FOOTER_MARK, "").replace(BUBBLE_MARK, ""))
         return data
 
 
