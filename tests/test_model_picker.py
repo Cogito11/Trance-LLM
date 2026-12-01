@@ -430,7 +430,7 @@ class PickerAndLoadingTests(WindowCase):
         header = w.pages.currentWidget().layout().itemAt(0).layout()
         self.assertTrue(w.save_chat_button.isVisibleTo(w) and w.chat_menu_button.isVisibleTo(w) and w.eject_button.isVisibleTo(w))
         self.assertLessEqual(header.minimumSize().width(), w.pages.currentWidget().width() - 60)
-        self.assertGreaterEqual(w.chat_title.width(), w.chat_title.sizeHint().width())          # the heading is never clipped
+        self.assertGreaterEqual(w.chat_title.width(), w.chat_title.minimumSizeHint().width())   # the heading is shortened with an ellipsis before anything is pushed off the row
 
 
 class WithFakeProcessesTests(WindowCase):

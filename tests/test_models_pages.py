@@ -216,6 +216,15 @@ class SettingsVersionTests(unittest.TestCase):
         self.assertEqual(page.version_badge.text(), f"Version {APP_VERSION}")
         self.assertLess(page.version_badge.mapTo(page, page.version_badge.rect().topLeft()).y(), 60)      # in the title row, not further down
 
+    def test_about_comes_first_and_there_is_no_theme_blurb(self):
+        from PySide6.QtWidgets import QLabel
+        page = SettingsPage(); self.addCleanup(dispose, page); page.show()
+        top = lambda widget: widget.mapTo(page, widget.rect().topLeft()).y()
+        eyebrows = {label.text(): top(label) for label in page.findChildren(QLabel) if label.objectName() == "eyebrow"}
+        self.assertLess(eyebrows["ABOUT"], eyebrows["APPEARANCE"]); self.assertLess(eyebrows["APPEARANCE"], eyebrows["MODELS"])
+        self.assertLess(top(page.about_card), eyebrows["APPEARANCE"])
+        self.assertFalse([label.text() for label in page.findChildren(QLabel) if label.text().startswith("Choose a theme")])
+
     def test_the_about_block_lists_the_app_its_build_and_its_author(self):
         from gui.version import install_format, system_description
         page = SettingsPage(); self.addCleanup(dispose, page); page.show()

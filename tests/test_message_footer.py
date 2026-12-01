@@ -142,7 +142,39 @@ class FooterTests(FooterCase):
         xs = [parts[name][0].left() for name in parts]; self.assertEqual(xs, sorted(xs), "left to right, in that order")
         between = parts["edit"][0].left() - parts["copy"][0].right()
         apart = parts["speed"][0].left() - parts["delete"][0].right()
-        self.assertGreater(apart, between + 8, "extra room sets the speed apart from the buttons")
+        self.assertLessEqual(abs(apart - between), 2, "the speed follows Delete at the buttons' own spacing, with no extra room")
+
+    def test_a_users_text_is_centered_in_its_bubble(self):
+        """The same gap above the capitals of the first line as below the descenders of the last one, and the same at the sides."""
+        from PySide6.QtGui import QColor
+        w = self.window([saved_chat(exchanges=1)]); t = w.transcript; self.settle()
+        image = t.viewport().grab().toImage(); fill = QColor(theme.COLORS["selected_bg"])
+        rect = next(iter(t._bubble_rects())); left, right = int(rect.left()) + 3, int(rect.right()) - 3
+        top, bottom = int(rect.top()), int(rect.bottom())
+        ink = [(x, y) for y in range(top + 3, bottom - 2) for x in range(left + 8, right - 8) if abs(QColor(image.pixel(x, y)).lightness() - fill.lightness()) > 40]
+        self.assertTrue(ink)
+        above = min(y for _, y in ink) - top; below = bottom - max(y for _, y in ink)
+        self.assertLessEqual(abs(above - below), 2, f"{above}px above the text, {below}px below")
+        side_left = min(x for x, _ in ink) - int(rect.left()); side_right = int(rect.right()) - max(x for x, _ in ink)
+        self.assertLessEqual(abs(side_left - side_right), 4, f"{side_left}px left of the text, {side_right}px right of it")
+
+    def test_a_bubble_stays_centered_with_a_wrapped_message(self):
+        chat = saved_chat(exchanges=1); chat["messages"][0]["content"] = "a longer question that has to wrap over several lines " * 12
+        w = self.window([chat]); t = w.transcript; self.settle()
+        from PySide6.QtGui import QColor
+        image = t.viewport().grab().toImage(); fill = QColor(theme.COLORS["selected_bg"])
+        rect = next(iter(t._bubble_rects())); top, bottom = int(rect.top()), int(rect.bottom())
+        ink = [y for y in range(top + 3, bottom - 2) for x in range(int(rect.left()) + 20, int(rect.right()) - 20) if abs(QColor(image.pixel(x, y)).lightness() - fill.lightness()) > 40]
+        self.assertLessEqual(abs((min(ink) - top) - (bottom - max(ink))), 2)
+
+    def test_a_transcript_that_is_scrolled_to_the_bottom_is_not_redrawn_while_nothing_changes(self):
+        """Replacing the document makes the viewport resize itself; that used to queue another redraw, forever (the jitter at half a screen)."""
+        w = self.window([saved_chat(exchanges=6)]); w.resize(768, 830); QTest.qWait(300)
+        t = w.transcript; t.verticalScrollBar().setValue(t.verticalScrollBar().maximum()); QTest.qWait(300)
+        renders = []; original = t.render; t.render = lambda *a, **k: (renders.append(1), original(*a, **k))[1]
+        QTest.qWait(600)
+        self.assertEqual(renders, [], "the transcript redrew itself with nothing to show")
+        self.assertEqual(t.verticalScrollBar().value(), t.verticalScrollBar().maximum())
 
     def test_the_counter_shows_tokens_per_second_and_the_tokens_and_seconds_appear_on_hover(self):
         w = self.window([saved_chat()]); t = w.transcript

@@ -9,7 +9,7 @@ from unittest.mock import PropertyMock, patch, sentinel
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QMenu, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QMenu, QPushButton, QScrollArea
 
 from gui import APP_NAME, theme
 from gui.app import GREETINGS, SUGGESTIONS, MainWindow
@@ -600,12 +600,38 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(card.rows[key].update_button.text(),"Update");self.assertTrue(card.rows[key].isEnabled())
         self.assertTrue(card.rows[manager.install_key("cpu")].download_button.isVisibleTo(card))
 
+    def test_the_runtimes_card_describes_each_engine_in_a_few_words_and_says_nothing_about_the_network(self):
+        w=self.window;w.runtimes._path_lookup=lambda name:None;w.runtimes.refresh()
+        texts=[label.text() for label in w.runtimes_page.findChildren(QLabel)]
+        self.assertIn("Runs GGUF models",texts);self.assertIn("Runs models trained with Trance",texts)
+        self.assertFalse([t for t in texts if "github.com" in t or "Downloading contacts" in t or "LM Studio" in t])
+
+    def test_a_runtime_row_fits_a_narrow_page_by_moving_its_buttons_below_the_text(self):
+        card,manager=self.runtime_card();self.fake_download("vulkan",tag="b1111");manager.refresh()
+        row=card.rows["managed:b1111-vulkan"];self.window._show_page(6);self.window.resize(1300,860);QTest.qWait(60)
+        self.assertFalse(row._buttons_below);self.assertEqual(row.actions.geometry().top()<row.path_label.geometry().bottom(),True)
+        self.window.resize(768,860);QTest.qWait(120);QApplication.processEvents()
+        self.assertTrue(row._buttons_below);self.assertGreaterEqual(row.actions.geometry().top(),row.path_label.geometry().bottom())
+        scroller=self.window.runtimes_page.findChild(QScrollArea)
+        self.assertEqual(scroller.horizontalScrollBar().maximum(),0,"nothing on the page is wider than the page")
+
+    def test_every_available_runtime_shows_a_version_tag(self):
+        card,manager=self.runtime_card()
+        for flavor in manager.flavors:                                       # nothing installed: the newest build on offer
+            row=card.rows[manager.install_key(flavor.id)]
+            self.assertEqual(row.version_tag.text(),manager.tag);self.assertTrue(row.version_tag.isVisibleTo(row))
+            self.assertIn("Latest version available",row.version_tag.toolTip())
+        self.fake_download("cpu",tag="b1111");manager.refresh()              # installed: the build that is on disk, not the newest
+        row=card.rows["managed:b1111-cpu"]
+        self.assertEqual(row.version_tag.text(),"b1111");self.assertIn("Installed version",row.version_tag.toolTip())
+        self.assertNotIn("b1111",row.name_label.text(),"the tag is where the build is said")
+
     def test_other_builds_stay_manageable_beside_the_catalog(self):
         card,manager=self.runtime_card()
         old=self.fake_download("cpu",tag="bOLD")
         manager.refresh()
         row=card.rows["managed:bOLD-cpu"]
-        self.assertEqual(list(card.rows)[-1],"managed:bOLD-cpu");self.assertIn("bOLD",row.name_label.text())
+        self.assertEqual(list(card.rows)[-1],"managed:bOLD-cpu");self.assertEqual(row.version_tag.text(),"bOLD");self.assertNotIn("bOLD",row.name_label.text())
         self.assertEqual(card.list_box.indexOf(row),len(manager.flavors))                          # after the catalog, in the same list
         QTest.mouseClick(row.remove_button,Qt.MouseButton.LeftButton)
         self.assertFalse(old.exists());self.assertNotIn("managed:bOLD-cpu",card.rows)

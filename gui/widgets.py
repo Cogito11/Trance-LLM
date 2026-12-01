@@ -6,9 +6,9 @@ import math
 from urllib.parse import unquote
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPoint, QPointF, QRect, QRectF, QSize
-from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap,
-                           QTextCursor)
-from PySide6.QtWidgets import (QComboBox, QGridLayout, QHBoxLayout, QListWidget, QMenu, QPlainTextEdit, QPushButton, QSizePolicy,
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QIcon, QPainter, QPainterPath, QPen,
+                           QPixmap, QTextCursor, QTextDocument, QTextOption)
+from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QToolTip, QWidget)
 
 from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
@@ -384,33 +384,93 @@ class ThinkButton(QPushButton):
 
 
 class PageStack(QStackedWidget):
-    """A stack of pages that is only as wide as the page being shown needs.
+    """A stack of pages that asks for the same width whichever page is showing.
 
-    QStackedWidget asks for the width of its widest page, so the widest page (Training) kept every other page, and the
-    whole window, from getting any narrower. Only the current page counts here, and the size is asked for again
-    whenever the page changes. `resized` lets the window re-fit anything that depends on how much room the page has.
+    Every page can be narrowed to `MIN_WIDTH`, so the window has one minimum width on every screen and can always be
+    snapped to half of a screen. A page that needs more room than it is given (Train's side-by-side panels, say) scrolls
+    sideways instead of holding the whole window wide: each page lives inside a scroll area that only shows a scroll
+    bar when the page really cannot fit. The pages themselves are what `widget`, `currentWidget` and `indexOf` hand
+    back, as if the scroll areas were not there. `resized` lets the window re-fit anything that depends on how much room
+    the page has.
     """
     resized = Signal()
-    MIN_WIDTH = 420                                # no page is squeezed narrower than this, however little it asks for
+    MIN_WIDTH = 420                                # the narrowest any page is made to be
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._floors = {}
         self.currentChanged.connect(lambda _index: self.updateGeometry())
 
-    def set_floor(self, page: QWidget, width: int):
-        """A page that scrolls, or was laid out for a wide window, asks for next to nothing; this is the least it is given."""
-        self._floors[page] = width
+    def addWidget(self, page: QWidget) -> int:
+        scroller = QScrollArea(); scroller.setObjectName("pageScroll"); scroller.setFrameShape(QFrame.Shape.NoFrame)
+        scroller.setWidgetResizable(True); scroller.setWidget(page)
+        page.setAutoFillBackground(False)           # QScrollArea paints its widget; the page keeps drawing nothing of its own
+        return super().addWidget(scroller)
+
+    @staticmethod
+    def _page(scroller: QWidget | None) -> QWidget | None:
+        return scroller.widget() if isinstance(scroller, QScrollArea) else scroller
+
+    def widget(self, index: int) -> QWidget | None:
+        return self._page(super().widget(index))
+
+    def currentWidget(self) -> QWidget | None:
+        return self._page(super().currentWidget())
+
+    def indexOf(self, page: QWidget) -> int:
+        return next((n for n in range(self.count()) if self.widget(n) is page), -1)
 
     def minimumSizeHint(self) -> QSize:
         page = self.currentWidget()
         if page is None: return super().minimumSizeHint()
-        hint = page.minimumSizeHint().expandedTo(page.minimumSize()).boundedTo(page.maximumSize())
-        return QSize(max(hint.width(), self.MIN_WIDTH, self._floors.get(page, 0)), hint.height())
+        return QSize(self.MIN_WIDTH, page.minimumSizeHint().height())
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.resized.emit()
+
+
+class ShrinkableLabel(QLabel):
+    """A label that gives up width instead of holding its layout wide: squeezed, its text ends in an ellipsis.
+
+    It still asks for the whole text when there is room, so a layout that sizes things by `sizeHint` is unchanged."""
+    MIN_WIDTH = 64
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        return QSize(min(self.MIN_WIDTH, hint.width()), hint.height())
+
+    def paintEvent(self, event):
+        room = self.contentsRect().width()
+        if QFontMetrics(self.font()).horizontalAdvance(self.text()) <= room:
+            if self.toolTip() == self.text(): self.setToolTip("")           # only the tip this label gave itself, never one set from outside
+            return super().paintEvent(event)
+        if not self.toolTip(): self.setToolTip(self.text())
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(self.foregroundRole())); painter.setFont(self.font())
+        painter.drawText(self.contentsRect(), int(self.alignment()), QFontMetrics(self.font()).elidedText(self.text(), Qt.TextElideMode.ElideRight, room))
+
+
+class SidePanel(QFrame):
+    """A side panel that is `width` wide when there is room and never holds the window wide when there is not.
+
+    The window hides it (see `MainWindow._apply_panes`) once the page beside it would drop below `PageStack.MIN_WIDTH`;
+    a plain fixed-width panel would instead add its whole width to the window's minimum.
+    """
+    def __init__(self, width: int, parent=None):
+        super().__init__(parent)
+        self._width = width
+        self.setMaximumWidth(width)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._width, super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
 
 
 class ReflowGrid(QGridLayout):
@@ -526,9 +586,9 @@ class Composer(QPlainTextEdit):
 FOOTER_MARK = "\u2063"                      # an invisible character: it marks the line a reply's footer is drawn on
 FOOTER_BUTTON = 28                           # the footer's icon buttons are this many pixels square
 FOOTER_ACTIONS = (("copy", "Copy"), ("edit", "Edit"), ("branch", "Branch"), ("delete", "Delete"))
-FOOTER_GAP = 14                              # extra room between the buttons and the speed that follows them
+FOOTER_GAP = 0                               # extra room between the buttons and the speed that follows them: none, the speed keeps the buttons' own rhythm
 BUBBLE_MARK = "\u2064"                      # an invisible character: it starts the paragraph of a message that is drawn in a bubble
-BUBBLE_PAD_X, BUBBLE_PAD_V, BUBBLE_RADIUS = 16, 10, 16
+BUBBLE_PAD_X, BUBBLE_PAD_V, BUBBLE_RADIUS = 16, 15, 16     # the space between a bubble's edge and the text's ink: at the sides, and above and below
 BUBBLE_SHARE = 0.8                           # a bubble is at most this share of the width, so it reads as yours rather than as a full-width block
 PAGE_SIDE = 28                               # the text's distance from the viewport's edge: the page's margin plus the document's
 
@@ -559,6 +619,7 @@ class Transcript(QTextBrowser):
         self._footers = []                         # (message index, document position of its footer line), in order
         self._bubbles = []                         # document positions of the paragraphs drawn in a bubble
         self._bubble_width = 0                     # the width the bubbles were laid out for
+        self._rendering = False                    # true while `render` is replacing the document: the viewport resizes itself then, and that is not the reader resizing it
         self._reflow = QTimer(self); self._reflow.setSingleShot(True); self._reflow.setInterval(60); self._reflow.timeout.connect(self.restyle)
         self._hover = self._pressed = None         # (message index, part) under the pointer / being pressed
         self._reply_copied = -1                    # index of the reply whose text was just copied
@@ -659,9 +720,10 @@ class Transcript(QTextBrowser):
                 bubble = user and self._actions                                                # your messages sit in a bubble beside the replies
                 if bubble:
                     left, right = self._bubble_margins(content)
-                    spacer = f'<p style="margin-top:0px;margin-bottom:0px;font-size:{BUBBLE_PAD_V - 2}px">&nbsp;</p>'
-                    text = (spacer + f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px;margin-left:{left}px;margin-right:{right}px">'
-                            f'{BUBBLE_MARK}{html.escape(content).replace(chr(10), "<br>")}</p>' + spacer)
+                    above, below = self._bubble_spacers()
+                    spacer = lambda size: f'<p style="margin-top:0px;margin-bottom:0px;font-size:{size}px">&nbsp;</p>'
+                    text = (spacer(above) + f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px;margin-left:{left}px;margin-right:{right}px">'
+                            f'{BUBBLE_MARK}{html.escape(content).replace(chr(10), "<br>")}</p>' + spacer(below))
                 elif user: text = f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px">{html.escape(content).replace(chr(10), "<br>")}</p>'
                 elif content.strip(): text = to_markdown_html(content)
                 elif m.get("status") == "generating": text = "" if m.get("thinking") else f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">Generating\u2026</p>'
@@ -685,7 +747,7 @@ class Transcript(QTextBrowser):
         # now, set the true range from the document itself, then position the view and let exactly one frame through.
         viewport = self.viewport()
         viewport.setUpdatesEnabled(False)
-        self._programmatic = True
+        self._programmatic = self._rendering = True
         try:
             self.setHtml('<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>')
             self.document().idealWidth()                       # lay the whole document out now instead of lazily
@@ -697,8 +759,9 @@ class Transcript(QTextBrowser):
                 bar.setValue(min(target, bar.maximum()))
                 self._restore = target if target > bar.maximum() else None            # layout is not finished yet: finish restoring later
         finally:
-            self._programmatic = False
+            self._programmatic = self._rendering = False
             viewport.setUpdatesEnabled(True)
+        self._queue_reflow()                                   # only if the scroll bar came or went and so changed the width the bubbles were sized for
 
 
     # ---- the footer under each finished reply ----------------------------------------------------------------------
@@ -712,16 +775,40 @@ class Transcript(QTextBrowser):
 
     # ---- your messages in a bubble -------------------------------------------------------------------------------------
 
+    @staticmethod
+    def _bubble_font() -> QFont:
+        font = QFont("DejaVu Sans"); font.setPixelSize(14)                               # the page font (see `render`)
+        return font
+
     def _bubble_margins(self, text: str):
         """(left, right) margins that push a message's paragraph to the right edge, as wide as its text needs and no wider.
-        The paragraph is measured with the page font, so it is as close as can be told before Qt lays the text out."""
+        The text is laid out here the way the transcript will lay it out (same font, same wrapping), so the widest line it
+        reports is the width the paragraph needs, and the bubble has the same space at its right as at its left."""
         self._bubble_width = self.viewport().width()
         room = max(120, self._bubble_width - 2 * PAGE_SIDE)                              # the text column
         limit = max(120, int(room * BUBBLE_SHARE) - 2 * BUBBLE_PAD_X)
-        font = QFont("DejaVu Sans"); font.setPixelSize(14)
-        wanted = QFontMetrics(font).boundingRect(QRect(0, 0, limit, 100000), Qt.TextFlag.TextWordWrap.value, text or " ").width() + 10    # a little slack so it never wraps early
+        probe = QTextDocument(); probe.setDefaultFont(self._bubble_font()); probe.setDocumentMargin(0)
+        option = QTextOption(); option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere); probe.setDefaultTextOption(option)
+        probe.setTextWidth(limit); probe.setPlainText(text or " ")
+        wanted = math.ceil(probe.idealWidth()) + 1                                       # one pixel so rounding can never wrap a line early
         wide = min(limit, wanted) + 2 * BUBBLE_PAD_X
         return (room - wide) + BUBBLE_PAD_X, BUBBLE_PAD_X                               # added to the page's own 24px side margins
+
+    def _bubble_ink(self):
+        """How far the ink of ordinary text reaches above its baseline and below it, and the leading `line-height:150%` adds under each line."""
+        metrics = QFontMetricsF(self._bubble_font())
+        ink = metrics.tightBoundingRect("Hlg")                                            # a capital and ascender, and a descender
+        return -ink.top(), ink.bottom(), metrics
+
+    def _bubble_spacers(self):
+        """Font sizes (px) of the blank lines above and below a bubble's text. They only have to reserve the room the
+        bubble is painted into (see `_bubble_rects`, which centers it on the ink), so each is sized to just cover it:
+        the one below is much smaller because the text line's own leading already sits under the text."""
+        up, down, metrics = self._bubble_ink()
+        per_px = metrics.height() / 14.0                                                 # a blank line's height for each pixel of its font size
+        above = BUBBLE_PAD_V - (metrics.ascent() - up)                                   # room above the text line: the gap, less the empty space over the ink inside it
+        below = BUBBLE_PAD_V + down - (metrics.descent() + 0.5 * metrics.height())       # room under it: the gap, less what the line already has under the ink
+        return max(1, math.ceil(above / per_px)), max(1, math.ceil(below / per_px))
 
     def _find_bubbles(self):
         """Remember where each bubble's paragraph landed, as document positions that stay valid until the next render."""
@@ -733,22 +820,36 @@ class Transcript(QTextBrowser):
             self._bubbles.append(cursor.selectionStart())
 
     def _bubble_rects(self):
-        """The bubbles that are on screen now, in viewport coordinates."""
+        """The bubbles that are on screen now, in viewport coordinates.
+
+        A bubble is drawn around the ink of its text, the same distance (BUBBLE_PAD_V) above the first line's capitals
+        and below the last line's descenders, rather than around the paragraph's boxes: `line-height:150%` puts its extra
+        room under every line, so the paragraph's box is lopsided and a bubble hugging it had more space below than above."""
         document, layout = self.document(), self.document().documentLayout()
         offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        up, down, _metrics = self._bubble_ink()
         for position in self._bubbles:
             block = document.findBlock(position)
-            above, below = block.previous(), block.next()                                  # the blank lines that give the bubble its top and bottom padding
+            lines = block.layout()
+            if lines.lineCount() == 0: continue
+            first, last = lines.lineAt(0), lines.lineAt(lines.lineCount() - 1)
             rect = layout.blockBoundingRect(block).translated(offset)
-            top = layout.blockBoundingRect(above).translated(offset).top() if above.isValid() else rect.top() - BUBBLE_PAD_V
-            bottom = layout.blockBoundingRect(below).translated(offset).bottom() if below.isValid() else rect.bottom() + BUBBLE_PAD_V
+            top = lines.position().y() + offset.y() + first.y() + first.ascent() - up - BUBBLE_PAD_V               # the first baseline, less the ink above it, less the gap
+            bottom = lines.position().y() + offset.y() + last.y() + last.ascent() + down + BUBBLE_PAD_V            # the last baseline, plus the ink below it, plus the gap
             if bottom < 0 or top > self.viewport().height(): continue
             left = rect.left() + block.blockFormat().leftMargin() - BUBBLE_PAD_X                 # the text starts after the paragraph's own margin
             yield QRectF(left, top, rect.width() + 2 * BUBBLE_PAD_X, bottom - top)
 
+    def _queue_reflow(self):
+        """Size the bubbles again if the viewport is not the width they were sized for."""
+        if self._bubbles and self.viewport().width() != self._bubble_width: self._reflow.start()
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self._bubbles and self.viewport().width() != self._bubble_width: self._reflow.start()      # the bubbles were sized for another width
+        # While `render` swaps the document the scroll bar briefly goes away and comes back, which resizes the viewport
+        # twice. Reacting to that started another render, whose own swap started another, and so on forever: the
+        # transcript redrew itself about sixteen times a second, which is the jitter seen when scrolled to the bottom.
+        if not self._rendering: self._queue_reflow()
 
     def _find_footers(self, order):
         """Remember where each footer line landed, as document positions that stay valid until the next render."""

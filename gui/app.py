@@ -34,7 +34,7 @@ from . import APP_NAME
 from .storage import ROOT, STATE, atomic_json, read_json, new_chat, completed_context, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, PageStack, PaneToggle,
-                      ReflowGrid, ReflowRow, SendStopButton, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
+                      ReflowGrid, ReflowRow, SendStopButton, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
 from .config_builder import ConfigBuilder, parameter_count
@@ -58,7 +58,7 @@ def label(text, name=None):
 
 MODEL_CONTROLS_WIDTH, EJECT_WIDTH = 280, 64          # the centered model group never changes size
 PAGE_MARGIN = 30                                     # left and right margin of every page
-PAGE_FLOOR = 540                                     # the least width Settings, Runtimes and Find models are given
+SIDEBAR_WIDTH, GENERATION_WIDTH = 230, 264           # the two side panels
 HEADER_HYSTERESIS = 24                               # how much extra room the chat header needs before it goes back to one row
 # Side panels the person can hide: side -> the saved preference that says it is hidden. The sidebar can be hidden on any
 # screen; the generation panel only exists on Chat and Compare, and its button is on Chat.
@@ -112,7 +112,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(str(Path(__file__).parent/"assets/trance.svg")))
         self.resize(1300, 860)
-        self.setMinimumHeight(690)          # the width is not fixed: it is whatever the visible side panels and the current page need
+        self.setMinimumHeight(690)          # one minimum height for every screen. The width is not fixed either: it is the sidebar plus PageStack.MIN_WIDTH on every screen
         self.statusBar().hide()
         self.statusBar().messageChanged.connect(lambda message: self.statusBar().setVisible(bool(message) and message != "Ready"))
         self.state_dir = Path(state_dir or STATE)
@@ -195,7 +195,7 @@ class MainWindow(QMainWindow):
     def _build(self):
         central = QWidget(); layout = QHBoxLayout(central); layout.setContentsMargins(0,0,0,0); layout.setSpacing(0)
         self.setCentralWidget(central)
-        sidebar = self.sidebar = QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(230)
+        sidebar = self.sidebar = QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(SIDEBAR_WIDTH)
         left = QVBoxLayout(sidebar); left.setContentsMargins(18,28,18,20); left.setSpacing(10)
         brand = QHBoxLayout(); brand.setSpacing(8)
         brand.addWidget(label("TRANCE", "brand")); brand.addWidget(label("LLM", "brandAccent")); brand.addStretch()
@@ -283,9 +283,8 @@ class MainWindow(QMainWindow):
         self.find_models_page.downloaded.connect(self._models_downloaded)
         self.find_models_page.load_requested.connect(self._load_model)
         self.find_models_page.folder_changed.connect(self._set_download_folder)
-        for page in (self.settings_page, self.runtimes_page, self.find_models_page): self.pages.set_floor(page, PAGE_FLOOR)   # pages that scroll or were laid out for width
         self._add_sidebar_toggles()
-        self.settings = QFrame(); self.settings.setObjectName("settings"); self.settings.setFixedWidth(264)
+        self.settings = SidePanel(GENERATION_WIDTH); self.settings.setObjectName("settings")
         outer = QVBoxLayout(self.settings); outer.setContentsMargins(0,0,0,0)
         scroll = QScrollArea(); scroll.setObjectName("generationScroll"); scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); outer.addWidget(scroll)
@@ -333,7 +332,7 @@ class MainWindow(QMainWindow):
         header.setColumnStretch(0,1); header.setColumnStretch(2,1)
         # The button that hides or shows the sidebar sits to the left of the heading.
         self.sidebar_toggle = PaneToggle("left"); self.sidebar_toggle.clicked.connect(lambda: self._toggle_pane("left"))
-        self.chat_title = label("New Chat","title")
+        self.chat_title = ShrinkableLabel("New Chat"); self.chat_title.setObjectName("title")     # gives up width before the buttons beside it do
         self.title_cell = QHBoxLayout(); self.title_cell.setSpacing(10); self.title_cell.setContentsMargins(0,0,0,0)
         self.title_cell.addWidget(self.sidebar_toggle); self.title_cell.addWidget(self.chat_title)
         header.addLayout(self.title_cell,0,0,Qt.AlignmentFlag.AlignLeft)
@@ -528,27 +527,43 @@ class MainWindow(QMainWindow):
         if self.preferences.get(PANES[side]) is not True: return False
         return side == "left" or self.pages.currentIndex() in GENERATION_PAGES
 
+    def _generation_squeezed(self):
+        """True when the window is too narrow to show the generation panel and still give the page its minimum width.
+
+        The window can always be made as narrow as the sidebar plus one page (so it can be snapped to half a screen); the
+        generation panel is what gives way. This only looks at the window's width, so it cannot flip back and forth as the
+        layout settles, and it leaves the saved choice alone: the panel returns when the window is wide enough again."""
+        sidebar = 0 if self._pane_hidden("left") else SIDEBAR_WIDTH
+        return self.width() - sidebar - GENERATION_WIDTH < PageStack.MIN_WIDTH
+
+    def _fit_generation_panel(self):
+        shown = self.pages.currentIndex() in GENERATION_PAGES and not self._pane_hidden("right") and not self._generation_squeezed()
+        if shown != self.settings.isVisibleTo(self): self.settings.setVisible(shown)
+        squeezed = self.pages.currentIndex() in GENERATION_PAGES and self.preferences.get(PANES["right"]) is not True and self._generation_squeezed()
+        for toggle in self.generation_toggles: toggle.set_open(not squeezed and self.preferences.get(PANES["right"]) is not True)
+
     def _apply_panes(self):
-        page = self.pages.currentIndex()
         self.sidebar.setVisible(not self._pane_hidden("left"))
-        self.settings.setVisible(page in GENERATION_PAGES and not self._pane_hidden("right"))
+        self._fit_generation_panel()
         sets = ((("left", "sidebar", toggle) for toggle in (self.sidebar_toggle, *self.page_toggles)),
                 (("right", "generation settings", toggle) for toggle in self.generation_toggles))
         for side, name, toggle in (entry for group in sets for entry in group):
             hidden = self.preferences.get(PANES[side]) is True
-            toggle.set_open(not hidden)
+            if side == "left": toggle.set_open(not hidden)
             keys = {"left": "Ctrl+B", "right": "Ctrl+Shift+B"}[side]
             toggle.setToolTip(f"{'Show' if hidden else 'Hide'} {name} ({keys})"); toggle.setAccessibleName(f"{'Show' if hidden else 'Hide'} {name}")
         self._layout_header()
 
     def _toggle_pane(self, side):
         if side == "right" and self.pages.currentIndex() not in GENERATION_PAGES: return
+        if side == "right" and self._generation_squeezed() and self.preferences.get(PANES[side]) is not True:
+            self.statusBar().showMessage("The window is too narrow for the generation settings. Make it wider to show them.", 4000); return
         self.preferences[PANES[side]] = not self.preferences.get(PANES[side])
         self._save_preferences(); self._apply_panes()
 
     def _header_floor(self):
         """The narrowest the header can be: the heading and the buttons on one row, the model controls on theirs."""
-        row = self.title_cell.sizeHint().width() + 2 * self.chat_header.horizontalSpacing() + self.chat_actions.sizeHint().width()
+        row = self.title_cell.minimumSize().width() + 2 * self.chat_header.horizontalSpacing() + self.chat_actions.sizeHint().width()
         return max(row, MODEL_CONTROLS_WIDTH)
 
     def _layout_header(self):
@@ -1040,6 +1055,7 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, "settings"): self._fit_generation_panel()          # the generation panel steps aside when the window is too narrow for it
         for overlay in (getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None), getattr(self, "edit_prompt", None)):
             if overlay is not None: overlay.setGeometry(self.rect())
         if hasattr(self, "suggestion_row") and self._welcome_active: self._fill_suggestions()

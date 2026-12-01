@@ -155,6 +155,7 @@ QLabel#temporaryNotice {{ color: {text_muted}; font-size: 14px; }}
 QLabel#composerHint {{ color: {text_muted}; font-size: 11px; }}
 QScrollArea#generationScroll {{ background: transparent; border: none; }}
 QScrollArea#formScroll {{ background: transparent; border: none; }}
+QScrollArea#pageScroll {{ background: transparent; border: none; }}
 QWidget#generationContent {{ background: {surface}; }}
 QFrame#composerPanel {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
 QWidget#responseControls {{ background: transparent; }}
@@ -255,6 +256,7 @@ QLabel#aboutValue {{ color: {text}; font-size: 13px; }}
 QFrame#runtimeRow {{ background: {control}; border: 1px solid {border}; border-radius: 10px; }}
 QLabel#rowName {{ font-weight: 600; }}
 QLabel#badge {{ background: {accent_wash}; color: {accent}; border-radius: 9px; padding: 2px 9px; font-size: 11px; font-weight: 600; }}
+QLabel#versionTag {{ background: transparent; color: {text_muted}; border: 1px solid {border_strong}; border-radius: 9px; padding: 1px 8px; font-size: 11px; }}
 QPushButton#thinkToggle {{ background: transparent; border: 1px solid {border_strong}; border-radius: 13px; padding: 5px 13px; color: {text_muted}; font-size: 12px; font-weight: 600; }}
 QPushButton#thinkToggle:hover {{ border-color: {border_hover}; color: {text}; background: transparent; }}
 QPushButton#thinkToggle:checked {{ border-color: {accent}; color: {accent}; background: {accent_wash}; }}

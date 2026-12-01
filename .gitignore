@@ -43,3 +43,4 @@ data/
 build/
 dist/
 packaging/downloads/
+configs/

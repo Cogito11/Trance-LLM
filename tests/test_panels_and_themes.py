@@ -383,18 +383,24 @@ class NarrowWindowTests(WindowCase):
 
     def test_chat_with_every_panel_showing_fits_half_of_a_1920_screen(self):
         w = self.window(); self.chat(w)
-        self.drag_narrower(w, 300)
+        w.resize(HALF_OF_1920, w.height()); self.settle()
+        self.assertEqual(w.width(), HALF_OF_1920)
+        self.assertTrue(w.sidebar.isVisibleTo(w) and w.settings.isVisibleTo(w), "960 px has room for both panels and a page")
+        self.drag_narrower(w, 300)                                                   # narrower than that, only the generation panel gives way
         self.assertLessEqual(w.width(), HALF_OF_1920)
-        self.assertTrue(w.sidebar.isVisibleTo(w) and w.settings.isVisibleTo(w))
+        self.assertTrue(w.sidebar.isVisibleTo(w)); self.assertFalse(w.settings.isVisibleTo(w))
 
     def test_hiding_panels_lowers_the_minimum_step_by_step(self):
         floors = {}
         for left, right in ((False, False), (False, True), (True, False), (True, True)):
             w = self.window(preferences={"hide_sidebar": left, "hide_generation": right}); self.chat(w)
             self.drag_narrower(w, 200); floors[(left, right)] = w.width(); w.close()
-        self.assertLessEqual(floors[(False, True)], 700); self.assertLessEqual(floors[(True, False)], 720)
+        # The generation panel gives way instead of holding the window wide, so it never raises the minimum: only the sidebar does.
+        self.assertEqual(floors[(False, False)], floors[(False, True)], "an open generation panel does not raise the minimum")
+        self.assertEqual(floors[(True, False)], floors[(True, True)])
+        self.assertLessEqual(floors[(False, True)], 700)
         self.assertLessEqual(floors[(True, True)], 460)
-        self.assertLess(floors[(True, True)], floors[(False, True)]); self.assertLess(floors[(False, True)], floors[(False, False)])
+        self.assertLess(floors[(True, True)], floors[(False, True)])
 
     def test_every_screen_can_be_narrowed_to_half_a_1920_screen(self):
         w = self.window(preferences={"hide_sidebar": False})
@@ -412,6 +418,45 @@ class NarrowWindowTests(WindowCase):
                 goal = target if name == "chat" else HALF_OF_1920          # the other pages always show the sidebar
                 w.resize(goal, w.height()); self.settle()
                 self.assertEqual(w.width(), goal, (preferences, name))
+
+    def test_every_screen_has_the_same_minimum_size(self):
+        """Chat, Compare, Train, Configs, Documentation and every More page: one minimum width, one minimum height."""
+        for preferences in ({}, {"hide_generation": True}, {"hide_sidebar": True}):
+            w = self.window(preferences=preferences); sizes = {}
+            for index, name in enumerate(PAGES):
+                w._show_page(index); self.settle(); sizes[name] = (w.minimumWidth(), w.minimumHeight())
+            self.assertEqual(len(set(sizes.values())), 1, (preferences, sizes)); w.close()
+
+    def test_every_screen_snaps_to_half_of_a_1536_screen_with_every_panel_open(self):
+        """1920 px at 125% scaling is 1536 px wide, and half of that is 768: below the old minimum of Settings (770) and of Chat with both sidebars (914)."""
+        for index, name in enumerate(PAGES):
+            w = self.window(); self.chat(w); w._show_page(index); self.settle()
+            w.resize(768, w.height()); self.settle()
+            self.assertEqual(w.width(), 768, name)
+            self.assertLessEqual(w.minimumWidth(), 700, name); w.close()
+
+    def test_the_generation_panel_steps_aside_when_the_window_is_narrow_and_comes_back_when_it_is_wide(self):
+        w = self.window(); self.chat(w); w.resize(1300, 860); self.settle()
+        self.assertTrue(w.settings.isVisibleTo(w))
+        w.resize(768, 860); self.settle()
+        self.assertFalse(w.settings.isVisibleTo(w), "no room for it beside the page")
+        self.assertGreaterEqual(w.pages.width(), 420)
+        self.assertIsNot(w.preferences.get("hide_generation"), True, "the saved choice is left alone")
+        w.resize(1300, 860); self.settle()
+        self.assertTrue(w.settings.isVisibleTo(w))
+
+    def test_asking_for_the_generation_panel_in_a_narrow_window_says_why_it_is_not_there(self):
+        w = self.window(); self.chat(w); w.resize(768, 860); self.settle()
+        w._toggle_pane("right"); self.settle()
+        self.assertFalse(w.settings.isVisibleTo(w)); self.assertIsNot(w.preferences.get("hide_generation"), True)
+        self.assertIn("wider", w.statusBar().currentMessage())
+
+    def test_a_page_wider_than_the_window_allows_scrolls_sideways_instead_of_holding_the_window_wide(self):
+        w = self.window(); self.chat(w); w._show_page(2); self.settle()                         # Train: the widest page
+        w.resize(w.minimumWidth(), w.height()); self.settle()
+        self.assertEqual(w.width(), w.minimumWidth())
+        scroller = w.pages.currentWidget().parentWidget().parentWidget()
+        self.assertGreater(scroller.horizontalScrollBar().maximum(), 0)
 
     def test_the_header_keeps_one_row_with_the_model_controls_centered_when_there_is_room(self):
         w = self.window(); self.chat(w)
@@ -432,7 +477,7 @@ class NarrowWindowTests(WindowCase):
         for widget in (w.sidebar_toggle, w.chat_title, w.save_chat_button, w.chat_menu_button, w.settings_toggle, w.model_controls, w.eject_button):
             self.assertTrue(widget.isVisibleTo(w)); corner = widget.mapTo(w, widget.rect().bottomRight())
             self.assertLessEqual(corner.x(), w.width()); self.assertGreaterEqual(widget.mapTo(w, widget.rect().topLeft()).x(), 0)
-        self.assertGreaterEqual(w.chat_title.width(), w.chat_title.sizeHint().width())          # the heading is never clipped
+        self.assertGreaterEqual(w.chat_title.width(), w.chat_title.minimumSizeHint().width())   # the heading may be shortened with an ellipsis, never pushed off the row
         header = w.chat_header
         self.assertLessEqual(header.minimumSize().width(), w.pages.width() - 60)
 
@@ -442,7 +487,7 @@ class NarrowWindowTests(WindowCase):
         self.drag_wider(w, 1300); self.assertFalse(w._header_stacked)
 
     def test_the_header_does_not_flicker_between_arrangements_while_dragging(self):
-        w = self.window(preferences={"hide_sidebar": True}); self.chat(w); flips = []
+        w = self.window(preferences={"hide_sidebar": True, "hide_generation": True}); self.chat(w); flips = []        # no panel appearing or going: it would move the page's width by itself
         previous = w._header_stacked
         for width in list(range(1300, 500, -4)) + list(range(500, 1300, 4)):
             w.resize(width, w.height()); QTest.qWait(2); self.app.processEvents()
@@ -453,7 +498,7 @@ class NarrowWindowTests(WindowCase):
         w = self.window(); self.chat(w)
         w._show_page(0); self.settle(); chat_min = w.pages.minimumSizeHint().width()
         training = w.pages.widget(2).minimumSizeHint().width()
-        self.assertLess(chat_min, training + 100)
+        self.assertLessEqual(chat_min, training)
         w.drag = None
         self.drag_narrower(w, 300); narrow_chat = w.width()
         w._show_page(2); self.settle(); self.drag_narrower(w, 300)

@@ -1,4 +1,4 @@
-"""The Settings page (color theme and the model loaded at launch) and the Runtimes page (the Trance engine and llama.cpp)."""
+"""The Settings page (About, the color theme and the model loaded at launch) and the Runtimes page (the Trance engine and llama.cpp)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QGridLayout, Q
 from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
 from .theme import PALETTES, PALETTE_INFO
 from .version import install_format, system_description
-from .widgets import NoWheelComboBox
+from .widgets import NoWheelComboBox, ShrinkableLabel
 
 
 class ThemePreview(QWidget):
@@ -112,16 +112,22 @@ class RuntimeRow(QFrame):
     update_requested = Signal(str)              # the key of an installed download
     cancel_requested = Signal()
 
-    def __init__(self, name, *, entry=None, flavor=None, recommended=False, parent=None):
-        """`entry` is the InstalledRuntime when it is on disk; `flavor` is the downloadable catalog entry, if any."""
+    def __init__(self, name, *, entry=None, flavor=None, recommended=False, version="", parent=None):
+        """`entry` is the InstalledRuntime when it is on disk; `flavor` is the downloadable catalog entry, if any.
+        `version` is the build to show beside the name: the installed one for a runtime that is on disk, otherwise the
+        newest one the Download button would fetch."""
         super().__init__(parent)
         self.entry, self.flavor = entry, flavor
         self.installed = entry is not None
         self.setObjectName("runtimeRow")
-        box = QHBoxLayout(self); box.setContentsMargins(14, 10, 12, 10); box.setSpacing(10)
+        box = self.grid = QGridLayout(self); box.setContentsMargins(14, 10, 12, 10); box.setHorizontalSpacing(10); box.setVerticalSpacing(8)
+        box.setColumnStretch(0, 1)
         text = QVBoxLayout(); text.setSpacing(2)
-        top = QHBoxLayout(); top.setSpacing(8)
-        self.name_label = QLabel(name); self.name_label.setObjectName("rowName"); top.addWidget(self.name_label)
+        self._top = top = QHBoxLayout(); top.setSpacing(8)
+        self.name_label = ShrinkableLabel(self._without_version(name, version)); self.name_label.setObjectName("rowName"); top.addWidget(self.name_label)
+        self.version_tag = QLabel(version); self.version_tag.setObjectName("versionTag"); self.version_tag.setVisible(bool(version))
+        self.version_tag.setToolTip(f"Installed version: llama.cpp {version}" if self.installed else f"Latest version available to download: llama.cpp {version}")
+        top.addWidget(self.version_tag)
         self.badge = QLabel("In use"); self.badge.setObjectName("badge"); self.badge.setVisible(bool(entry and entry.active)); top.addWidget(self.badge)
         self.recommended_badge = QLabel("Recommended"); self.recommended_badge.setObjectName("badge"); self.recommended_badge.setVisible(recommended)
         top.addWidget(self.recommended_badge)
@@ -137,7 +143,9 @@ class RuntimeRow(QFrame):
         self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse); self.path_label.setToolTip(tip)
         text.addWidget(self.path_label)
         self.progress = QProgressBar(); self.progress.setVisible(False); text.addWidget(self.progress)
-        box.addLayout(text, 1)
+        box.addLayout(text, 0, 0)
+        self.actions = QHBoxLayout(); self.actions.setSpacing(10); self._buttons_below = False
+        box.addLayout(self.actions, 0, 1, Qt.AlignmentFlag.AlignTop)
         self.download_button = QPushButton("Download"); self.download_button.setObjectName("primary")
         self.update_button = QPushButton("Update"); self.update_button.setObjectName("primary")
         if entry is not None and entry.update_tag:
@@ -147,7 +155,7 @@ class RuntimeRow(QFrame):
         self.use_button = QPushButton("Use"); self.open_button = QPushButton("Open folder")
         self.remove_button = QPushButton("Remove" if entry and entry.removable else "Stop using")
         for b in (self.download_button, self.update_button, self.use_button, self.open_button, self.remove_button):
-            b.setProperty("compact", True); box.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
+            b.setProperty("compact", True); self.actions.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
         self.download_button.setVisible(not self.installed)
         self.update_button.setVisible(bool(entry and entry.update_tag))
         self.use_button.setVisible(bool(entry and entry.source == "managed" and not entry.active))
@@ -162,6 +170,37 @@ class RuntimeRow(QFrame):
             self.download_button.clicked.connect(self._download_clicked)
         self._downloading = False
         self._updating = False
+
+    def _fit_buttons(self):
+        """The buttons sit beside the text while the whole name fits next to them, and drop to a row of their own below it
+        when it does not, so a narrow window never makes the row wider than the page."""
+        margins = self.grid.contentsMargins()
+        needed = self._top.sizeHint().width() + self.actions.sizeHint().width() + self.grid.horizontalSpacing() + margins.left() + margins.right()
+        below = self._buttons_below
+        if not below and self.width() < needed: below = True
+        elif below and self.width() > needed + 24: below = False
+        if below == self._buttons_below: return
+        self._buttons_below = below
+        self.grid.removeItem(self.actions)
+        if below: self.grid.addLayout(self.actions, 1, 0, 1, 2, Qt.AlignmentFlag.AlignRight)
+        else: self.grid.addLayout(self.actions, 0, 1, Qt.AlignmentFlag.AlignTop)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_buttons()
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        return hint.boundedTo(hint.__class__(max(self._top.minimumSize().width(), self.actions.minimumSize().width()) + 40, hint.height())) \
+            if self._buttons_below else hint
+
+    @staticmethod
+    def _without_version(name: str, version: str) -> str:
+        """The row's name minus the build number, which the version tag beside it now says on its own."""
+        if version:
+            for part in (f"llama.cpp {version} \u00b7 ", f" \u00b7 {version}"):
+                name = name.replace(part, "")
+        return name
 
     def _update_clicked(self):
         if self._updating: self.cancel_requested.emit()
@@ -231,10 +270,10 @@ class EngineCard(QFrame):
         head = QHBoxLayout(); head.setSpacing(10)
         title = QLabel("Trance engine"); title.setObjectName("themeName"); head.addWidget(title)
         badge = QLabel("Built in"); badge.setObjectName("badge"); head.addWidget(badge); head.addStretch(1); box.addLayout(head)
-        blurb = QLabel("Runs Trance models on your NVIDIA GPU with CUDA. It comes with the app, so there is nothing to download or choose.")
+        blurb = QLabel("Runs models trained with Trance")
         blurb.setObjectName("muted"); blurb.setWordWrap(True); box.addWidget(blurb)
         grid = QGridLayout(); grid.setHorizontalSpacing(16); grid.setVerticalSpacing(6); grid.setColumnStretch(1, 1)
-        self.status = QLabel(); self.location = ElidedLabel(); self.gpu = QLabel(); self.gpu.setWordWrap(True)
+        self.status = QLabel(); self.status.setWordWrap(True); self.location = ElidedLabel(); self.gpu = QLabel(); self.gpu.setWordWrap(True)
         for row, (name, widget) in enumerate((("Status", self.status), ("Location", self.location), ("GPU", self.gpu))):
             caption = QLabel(name); caption.setObjectName("muted"); grid.addWidget(caption, row, 0, Qt.AlignmentFlag.AlignTop)
             grid.addWidget(widget, row, 1)
@@ -271,7 +310,7 @@ class RuntimeCard(QFrame):
         self.setObjectName("settingsCard")
         box = QVBoxLayout(self); box.setContentsMargins(18, 16, 18, 16); box.setSpacing(10)
         title = QLabel("llama.cpp runtime"); title.setObjectName("themeName"); box.addWidget(title)
-        blurb = QLabel("Runs GGUF models with the same engine LM Studio uses. Trance models run on the built-in CUDA engine and do not need this.")
+        blurb = QLabel("Runs GGUF models")
         blurb.setObjectName("muted"); blurb.setWordWrap(True); box.addWidget(blurb)
         heading = QLabel("AVAILABLE RUNTIMES"); heading.setObjectName("eyebrow"); box.addSpacing(6); box.addWidget(heading)
         self.unavailable = QLabel("No prebuilt runtime is available for this system. Choose a llama-server you already have below.")
@@ -286,10 +325,6 @@ class RuntimeCard(QFrame):
         self.external_box = QVBoxLayout(); self.external_box.setSpacing(8); box.addLayout(self.external_box)
         self.external_empty = QLabel("No existing runtime in use. If you already have llama.cpp, choose its llama-server file and the app will use it.")
         self.external_empty.setObjectName("muted"); self.external_empty.setWordWrap(True); box.addWidget(self.external_empty)
-        note = QLabel("Downloading contacts github.com. Nothing else in this app uses the network. Files are checked against "
-                      "SHA-256 hashes built into the app before they are unpacked. Update installs the build this version of "
-                      "Trance is set up for and removes the old one only once the new one is ready.")
-        note.setObjectName("muted"); note.setWordWrap(True); box.addWidget(note)
         self.choose_button.clicked.connect(self._choose)
         manager.changed.connect(self.refresh); manager.progress.connect(self._progress); manager.install_failed.connect(self._failed)
         self.refresh()
@@ -317,7 +352,8 @@ class RuntimeCard(QFrame):
         used = set()
         for flavor in manager.flavors:                              # every build on offer, whether or not it is installed
             key = manager.install_key(flavor.id); entry = entries.get(key); used.add(key)
-            row = RuntimeRow(flavor.label, entry=entry, flavor=flavor, recommended=flavor.id == recommended)
+            row = RuntimeRow(flavor.label, entry=entry, flavor=flavor, recommended=flavor.id == recommended,
+                             version=entry.version if entry is not None else manager.tag)   # what is installed, or the newest build on offer
             row.name_label.setToolTip(flavor.detail)
             self._connect(row)
             if entry is None:
@@ -329,7 +365,7 @@ class RuntimeCard(QFrame):
             self.list_box.addWidget(row); self.rows[key] = row
         for key, entry in entries.items():                          # other downloads (an older build, say) stay manageable
             if key in used or entry.source != "managed": continue
-            row = RuntimeRow(entry.name, entry=entry); self._connect(row)
+            row = RuntimeRow(entry.name, entry=entry, version=entry.version); self._connect(row)
             if entry.update_tag:
                 updating = installing and key == manager.updating_key
                 row.set_update_state(updating=updating, locked=installing)
@@ -403,7 +439,7 @@ class DefaultModelCard(QFrame):
 
 
 class AboutCard(QFrame):
-    """The About block at the bottom of Settings: the app's name, then one labelled row each for the version, how it was
+    """The About block at the top of Settings: the app's name, then one labelled row each for the version, how it was
     packaged, the system it runs on and who made it, and a link to the project at the bottom."""
     ICON = Path(__file__).parent / "assets" / "trance.svg"
 
@@ -454,7 +490,7 @@ def _scrolling_page(page: QWidget, title: str, trailing: QWidget | None = None) 
 
 
 class SettingsPage(QWidget):
-    """Appearance and the model that loads at launch."""
+    """About, the color theme and the model that loads at launch."""
     theme_selected = Signal(str)
     default_model_selected = Signal(str)
 
@@ -463,9 +499,9 @@ class SettingsPage(QWidget):
         self.version_badge = QLabel(f"Version {APP_VERSION}"); self.version_badge.setObjectName("badge")
         self.version_badge.setAccessibleName(f"Trance LLM version {APP_VERSION}")
         layout = _scrolling_page(self, "Settings", self.version_badge)
-        eyebrow = QLabel("APPEARANCE"); eyebrow.setObjectName("eyebrow"); layout.addWidget(eyebrow)
-        intro = QLabel("Choose a theme: Black and White are plain dark and light modes, the others add a color. It applies immediately and is remembered next time."); intro.setObjectName("muted"); intro.setWordWrap(True)
-        layout.addWidget(intro)
+        about = QLabel("ABOUT"); about.setObjectName("eyebrow"); layout.addWidget(about)
+        self.about_card = AboutCard(); layout.addWidget(self.about_card)
+        eyebrow = QLabel("APPEARANCE"); eyebrow.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(eyebrow)
         self.group = QButtonGroup(self); self.group.setExclusive(True); self.cards = {}
         for name in PALETTES:
             card = ThemeCard(name); self.group.addButton(card); self.cards[name] = card
@@ -474,8 +510,6 @@ class SettingsPage(QWidget):
         heading = QLabel("MODELS"); heading.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(heading)
         self.default_model_card = DefaultModelCard(); layout.addWidget(self.default_model_card)
         self.default_model_card.selected.connect(self.default_model_selected)
-        about = QLabel("ABOUT"); about.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(about)
-        self.about_card = AboutCard(); layout.addWidget(self.about_card)
         layout.addStretch(1)
         self.select(current)
 

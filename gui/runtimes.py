@@ -161,6 +161,7 @@ class InstalledRuntime:
     removable: bool = False
     active: bool = False
     update_tag: str = ""   # the build an in-place update would install (only for downloads that are older than this app's build)
+    version: str = ""      # the llama.cpp build installed, for example "b12317" (empty when it is not known)
 
 
 def folder_size(folder: Path) -> int:
@@ -442,21 +443,21 @@ class RuntimeManager(QObject):
             binary = folder / meta["binary"]
             rows.append(InstalledRuntime(f"managed:{folder.name}", "managed", f"llama.cpp {meta.get('tag', '')} \u00b7 {self._flavor_label(meta.get('flavor', ''))}",
                                          binary, folder, folder_size(folder), True, bool(active and active.path == binary),
-                                         self._update_for(folder, meta)))
+                                         self._update_for(folder, meta), meta.get("tag", "")))
         custom = self._get_custom()
         if custom and Path(custom).is_file():
             path = Path(custom); version = probe_version(path) if self._cached(path) else ""
             rows.append(InstalledRuntime("custom", "custom", "Your chosen llama-server" + (f" \u00b7 {version}" if version else ""),
-                                         path, path.parent, 0, False, bool(active and active.path == path)))
+                                         path, path.parent, 0, False, bool(active and active.path == path), "", version))
         bundled = find_server(self.bundled_dir) if self.bundled_dir.is_dir() else None
         if bundled:
             rows.append(InstalledRuntime("bundled", "bundled", f"Bundled with the app \u00b7 {self.tag}", bundled, bundled.parent, 0, False,
-                                         bool(active and active.path == bundled)))
+                                         bool(active and active.path == bundled), "", self.tag))
         found = self._path_lookup("llama-server")
         if found:
             path = Path(found); version = probe_version(path) if self._cached(path) else ""
             rows.append(InstalledRuntime("path", "path", "llama-server on your PATH" + (f" \u00b7 {version}" if version else ""),
-                                         path, path.parent, 0, False, bool(active and active.path == path)))
+                                         path, path.parent, 0, False, bool(active and active.path == path), "", version))
         return rows
 
     def _update_for(self, folder: Path, meta: dict) -> str:
