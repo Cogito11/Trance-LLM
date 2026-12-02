@@ -850,7 +850,7 @@ class ChatNavigationTests(unittest.TestCase):
         w._duplicate_chat(copy_["id"]);self.assertEqual(w.chats[0]["title"],f"{first_title} (copy 2)","copying a copy does not stack suffixes")
         w._duplicate_chat(first["id"]);self.assertEqual(w.chats[0]["title"],f"{first_title} (copy 3)")
 
-    def test_duplicate_is_unavailable_for_a_temporary_chat_and_while_a_reply_is_written(self):
+    def test_duplicate_is_unavailable_for_a_temporary_chat(self):
         w=self.window
         self.reply("saved");w._finished({"reason":"end","generated_tokens":3,"elapsed_seconds":.01})
         w._new_chat(temporary=True);self.reply("private");w._finished({"reason":"end","generated_tokens":3,"elapsed_seconds":.01})
@@ -1136,18 +1136,21 @@ class ChatNavigationTests(unittest.TestCase):
             def exec(menu,position=None,*args):
                 states.append({action.text():action.isEnabled() for action in menu.actions()});return None
         with patch.object(type(w.engine),"busy",new_callable=PropertyMock,return_value=True):
-            w._set_busy(True)
+            w.operation="chat";w._set_busy(True)           # a reply is being written into the open chat ("two")
             self.assertTrue(lst.isEnabled())
             QTest.mouseMove(vp,QPoint(rect.right()-12,rect.center().y()))
             self.assertEqual(lst.dots_row,1);self.assertEqual(vp.cursor().shape(),Qt.CursorShape.PointingHandCursor)
             with patch("gui.app.QMenu",Menu): QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.right()-12,rect.center().y()))
-            self.assertEqual(states,[{"Rename":False,"Duplicate":False,"Export":True,"Delete":False}])   # the menu opens; only what cannot happen mid-reply is greyed out
+            self.assertEqual(states,[{"Rename":True,"Duplicate":True,"Export":True,"Delete":True}])   # another chat can be managed freely mid-reply
+            with patch("gui.app.QMenu",Menu): w._show_chat_menu(current,QPoint(0,0))
+            self.assertEqual(states[-1],{"Rename":True,"Duplicate":True,"Export":True,"Delete":False})   # the chat being written into can be anything but deleted
+            states.pop()
             with patch("gui.app.QMenu",Menu): w.chat_list.customContextMenuRequested.emit(QPoint(rect.right()-12,rect.center().y()))
             self.assertEqual(len(states),2)                                          # right-click opens it too
             QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.left()+20,rect.center().y()))
             self.assertEqual(w.current_chat["id"],current)                           # the row itself does not switch chats mid-reply
             QTest.keyClick(lst,Qt.Key.Key_Down);self.assertEqual(w.current_chat["id"],current)
-        w._set_busy(False)
+        w.operation=None;w._set_busy(False)
         QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.left()+20,rect.center().y()))
         self.assertEqual(w.current_chat["id"],older)                                 # and opens the chat again once the reply is done
 

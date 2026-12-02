@@ -101,8 +101,8 @@ class MarkdownTests(unittest.TestCase):
     def test_thinking_style_is_quieter_and_smaller(self):
         reply, thought = to_html("## Title\n\nSome *words*"), to_html("## Title\n\nSome *words*", "thinking")
         self.assertIn("font-size:20px", reply); self.assertIn("font-size:15px", thought)          # headings shrink
-        self.assertIn(C["text_muted"], thought); self.assertIn("margin-left:14px", thought); self.assertIn("font-style:italic", thought)
-        self.assertNotIn("margin-left:14px", reply)
+        self.assertIn(C["text_muted"], thought); self.assertIn("font-style:italic", thought)
+        self.assertNotIn("margin-left:14px", reply); self.assertNotIn("margin-left:14px", thought)       # the box around it pads it; no indent of its own
         self.assertIn(C["text"], reply)
 
     def test_thinking_gets_callouts_math_and_tables_too(self):

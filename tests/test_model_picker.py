@@ -589,11 +589,13 @@ class ChatActionTests(WindowCase):
         self.assertEqual([t for t, _ in header], ["Rename", "Duplicate", "Export", "Delete"])
         self.assertEqual(header, sidebar)
 
-    def test_rename_and_delete_are_unavailable_but_export_still_works_while_a_reply_is_written(self):
-        w = self.w; self.show_chat(w, self.chat_with(w))
+    def test_while_a_reply_is_written_the_open_chat_can_be_renamed_and_copied_but_not_deleted(self):
+        w = self.w; chat = self.chat_with(w); w.chats.append(chat); w._refresh_chats(); self.show_chat(w, chat)
         with patch.object(type(w.engine), "busy", property(lambda self: True)):
+            w.operation = "chat"; w._set_busy(True)               # the header menu always belongs to the open chat, which the reply is being written into
             shown = self.choose_from_menu(lambda: w._open_chat_menu(), "")
-        self.assertEqual(shown, [("Rename", False), ("Duplicate", False), ("Export", True), ("Delete", False)])
+            w.operation = None; w._set_busy(False)
+        self.assertEqual(shown, [("Rename", True), ("Duplicate", True), ("Export", True), ("Delete", False)])
 
     def test_header_menu_actions_target_the_open_chat(self):
         w = self.w; chat = self.chat_with(w); w.chats.append(chat); w._refresh_chats(); self.show_chat(w, chat)

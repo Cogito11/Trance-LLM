@@ -71,16 +71,43 @@ def new_chat(model: str = "") -> dict:
 
 
 def completed_context(messages: list[dict]) -> list[dict]:
-    """Only complete successful exchanges enter later prompts; partial output stays visible."""
-    context = []
-    for i in range(0, len(messages)-1, 2):
-        user, assistant = messages[i:i+2]
-        if (user.get("role") == "user" and assistant.get("role") == "assistant" and
-                assistant.get("status") == "complete" and assistant.get("content")):
-            context.extend({"role": m["role"], "content": m["content"]} for m in (user, assistant))
+    """The history later prompts carry: successful messages only, as strictly alternating user and assistant turns.
+
+    Partial output stays visible in the chat but is left out: a reply that failed, was stopped or is still being written
+    is dropped together with the message it answered. Messages can be deleted one at a time, so the list is not always
+    question-and-answer pairs; the native engine insists on alternation and models' chat templates expect it, so
+    neighbouring messages from the same side are joined into one turn (a question whose reply was deleted is asked
+    together with the next question) and a reply left at the very start, whose question is gone, is not sent.
+    The result may end with a question that has no reply yet; `prompt_messages` joins that to the new message."""
+    turns: list[list] = []                       # [role, [parts]]; roles alternate
+    for i, message in enumerate(messages):
+        role, text = message.get("role"), message.get("content")
+        if role == "user":
+            if not text: continue
+            if turns and turns[-1][0] == "user": turns[-1][1].append((i, text))
+            else: turns.append(["user", [(i, text)]])
+        elif role == "assistant":
+            if message.get("status") == "complete" and text:
+                if turns and turns[-1][0] == "assistant": turns[-1][1].append((i, text))
+                elif turns: turns.append(["assistant", [(i, text)]])
+            elif turns and turns[-1][0] == "user" and turns[-1][1][-1][0] == i - 1:
+                turns[-1][1].pop()               # the message this reply was for goes with it
+                if not turns[-1][1]: turns.pop()
+    context = [{"role": role, "content": "\n\n".join(text for _, text in parts)} for role, parts in turns]
     # Native protocol accepts at most 200 historic exchanges plus the current user.
     # Token-aware pruning happens in the engine, using the actual selected tokenizer.
-    return context[-400:]
+    context = context[-400:]
+    if context and context[0]["role"] != "user": context = context[1:]
+    return context
+
+
+def prompt_messages(messages: list[dict], text: str) -> list[dict]:
+    """What is sent to the model for a new message: the history, then `text`, still alternating and ending on a user turn."""
+    context = completed_context(messages)
+    if context and context[-1]["role"] == "user":    # a question still waiting for its reply joins the new one
+        context[-1] = {"role": "user", "content": context[-1]["content"] + "\n\n" + text}
+        return context
+    return context + [{"role": "user", "content": text}]
 
 
 CONFIG_KEYS = {"vocab_size", "context_length", "embedding_dim", "layers", "attention_heads",

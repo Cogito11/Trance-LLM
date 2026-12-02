@@ -383,7 +383,8 @@ def _body(text: str, style: str, depth: int = 0) -> str:
 def _render(text: str, signature: tuple, style: str) -> str:
     inner = _FIRST_TOP.sub("margin-top:0px", _body(text, style), count=1)      # the label above the reply provides the space
     if style == "thinking":
-        wrap = f"color:{C['text_muted']}; font-size:12px; line-height:140%; margin-left:14px; font-style:italic"
+        inner = _trim_edges(inner)                                              # the box around the reasoning pads it evenly: no stray space under its last block
+        wrap = f"color:{C['text_muted']}; font-size:12px; line-height:140%; font-style:italic"
     else:
         wrap = f"color:{C['text']}; line-height:150%"
     return f'<div style="{wrap}">{inner}</div>'

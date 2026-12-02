@@ -381,48 +381,47 @@ class BranchTests(FooterCase):
 
 
 class DeleteTests(FooterCase):
-    def test_the_first_click_only_arms_delete_and_the_second_removes_the_reply_with_its_question(self):
+    def test_the_first_click_only_arms_delete_and_the_second_removes_that_reply_and_nothing_else(self):
         w = self.window([saved_chat(exchanges=3)])
         before = copy.deepcopy(w.current_chat["messages"])
         self.click(w, 3, "delete")
         self.assertEqual(w.current_chat["messages"], before, "nothing yet")
         self.assertIn("Click again", self.parts(w, 3)["delete"][1])
         self.click(w, 3, "delete")
-        self.assertEqual(w.current_chat["messages"], before[:2] + before[4:], "the second exchange is gone, as a pair")
-        self.assertEqual(read_json(self.state / "chats.json")[0]["messages"], before[:2] + before[4:])
-        self.assertEqual([i for i, _ in w.transcript._footers], [0, 1, 2, 3]); self.assertNotIn("answer 2", w.transcript.toPlainText())
+        self.assertEqual(w.current_chat["messages"], before[:3] + before[4:], "only the reply is gone: the question it answered stays")
+        self.assertEqual(read_json(self.state / "chats.json")[0]["messages"], before[:3] + before[4:])
+        self.assertEqual([i for i, _ in w.transcript._footers], [0, 1, 2, 3, 4]); self.assertNotIn("answer 2", w.transcript.toPlainText())
+        self.assertIn("question 2", w.transcript.toPlainText())
         self.assertEqual(w.transcript._armed, -1)
-
-    def test_the_pairs_stay_aligned_so_later_prompts_still_carry_the_right_history(self):
+    def test_a_reply_deleted_on_its_own_leaves_a_history_the_model_can_still_be_given(self):
         w = self.window([saved_chat(exchanges=3)])
         self.click(w, 1, "delete"); self.click(w, 1, "delete")
-        self.assertEqual([m["content"] for m in completed_context(w.current_chat["messages"])], ["question 2", "**answer** 2", "question 3", "**answer** 3"])
-
+        self.assertEqual([m["content"] for m in completed_context(w.current_chat["messages"])],
+                         ["question 1\n\nquestion 2", "**answer** 2", "question 3", "**answer** 3"], "an unanswered question is asked together with the next one")
     def test_armed_delete_disarms_by_itself(self):
         w = self.window([saved_chat()]); self.click(w, 1, "delete"); self.assertEqual(w.transcript._armed, 1)
-        w.transcript._disarm(1); self.assertEqual(w.transcript._armed, -1); self.assertEqual(self.parts(w, 1)["delete"][1], "Delete this reply and the message it answers")
+        w.transcript._disarm(1); self.assertEqual(w.transcript._armed, -1); self.assertEqual(self.parts(w, 1)["delete"][1], "Delete this reply (the message it answers stays)")
         self.click(w, 1, "delete"); self.assertEqual(len(w.current_chat["messages"]), 4, "a click after it disarmed arms again instead of deleting")
-
     def test_arming_one_reply_does_not_delete_another(self):
         w = self.window([saved_chat()]); self.click(w, 1, "delete"); self.click(w, 3, "delete")
         self.assertEqual(len(w.current_chat["messages"]), 4); self.assertEqual(w.transcript._armed, 3)
 
-    def test_deleting_the_only_exchange_deletes_the_chat_and_opens_the_next_one(self):
+    def test_deleting_the_last_message_deletes_the_chat_and_opens_the_next_one(self):
         w = self.window([saved_chat("Newest", exchanges=1), saved_chat("Older", exchanges=1)])
         self.assertEqual(w.current_chat["title"], "Newest")
         self.click(w, 1, "delete"); self.click(w, 1, "delete")
+        self.assertEqual(len(w.chats), 2, "the question is still there, so the chat stays"); self.assertEqual(len(w.current_chat["messages"]), 1)
+        self.click(w, 0, "delete"); self.click(w, 0, "delete")
         self.assertEqual([c["title"] for c in w.chats], ["Older"]); self.assertEqual(w.current_chat["title"], "Older")
         self.assertEqual(self.saved_titles(), ["Older"])
-        self.click(w, 1, "delete"); self.click(w, 1, "delete")
+        for index in (1, 0): self.click(w, index, "delete"); self.click(w, index, "delete")
         self.assertEqual(w.chats, []); self.assertEqual(w.chat_title.text(), "New Chat"); self.assertEqual(read_json(self.state / "chats.json"), [])
-
-    def test_deleting_the_only_exchange_of_a_temporary_chat_leaves_an_empty_temporary_chat(self):
+    def test_deleting_every_message_of_a_temporary_chat_leaves_an_empty_temporary_chat(self):
         w = self.window(); chat = saved_chat(exchanges=1); chat["temporary"] = True
         w.current_chat = chat; w._display_chat(); self.settle()
-        self.click(w, 1, "delete"); self.click(w, 1, "delete")
+        for index in (1, 0): self.click(w, index, "delete"); self.click(w, index, "delete")
         self.assertIs(w.current_chat, chat); self.assertEqual(chat["messages"], [])
         self.assertTrue(w.temporary_notice.isVisibleTo(w)); self.assertFalse(w.chat_menu_button.isVisibleTo(w))
-
     def test_a_failed_history_write_keeps_the_messages(self):
         w = self.window([saved_chat()]); before = copy.deepcopy(w.current_chat["messages"])
         self.click(w, 1, "delete")
@@ -489,25 +488,26 @@ class YourMessageTests(FooterCase):
         self.assertEqual(w.current_chat["messages"][1], reply)
         self.assertIn("edited", self.parts(w, 0)["status"][1]); self.assertEqual(read_json(self.state / "chats.json")[0]["messages"][0]["content"], "a better question")
 
-    def test_branch_at_your_message_copies_up_to_its_reply_so_the_pairs_stay_aligned(self):
+    def test_branch_at_your_message_stops_at_that_message_and_leaves_its_reply_behind(self):
         w = self.window([saved_chat(exchanges=3)]); original = copy.deepcopy(w.current_chat["messages"])
         self.click(w, 2, "branch")
-        self.assertEqual(w.current_chat["messages"], original[:4]); self.assertEqual(len(w.chats), 2)
+        self.assertEqual(w.current_chat["messages"], original[:3], "up to and including the message that was branched, not the reply it got"); self.assertEqual(len(w.chats), 2)
         self.assertTrue(w.current_chat["title"].endswith("(branch)"))
-        self.assertEqual(len(completed_context(w.current_chat["messages"])), 4)
-
-    def test_delete_at_your_message_removes_it_with_its_reply_after_a_second_click(self):
+        self.assertNotIn("answer 2", w.transcript.toPlainText()); self.assertIn("question 2", w.transcript.toPlainText())
+        self.assertEqual([m["role"] for m in completed_context(w.current_chat["messages"])], ["user", "assistant", "user"])
+    def test_delete_at_your_message_removes_only_it_after_a_second_click(self):
         w = self.window([saved_chat(exchanges=3)]); before = copy.deepcopy(w.current_chat["messages"])
         self.click(w, 2, "delete"); self.assertEqual(w.current_chat["messages"], before, "the first click only arms it")
-        self.assertIn("Click again", self.parts(w, 2)["delete"][1]); self.assertIn("message and its reply", self.parts(w, 2)["delete"][1])
+        self.assertIn("Click again", self.parts(w, 2)["delete"][1]); self.assertNotIn("reply", self.parts(w, 2)["delete"][1])
         self.click(w, 2, "delete")
-        self.assertEqual(w.current_chat["messages"], before[:2] + before[4:]); self.assertEqual(read_json(self.state / "chats.json")[0]["messages"], before[:2] + before[4:])
-
-    def test_deleting_the_only_exchange_from_your_message_deletes_the_chat(self):
+        self.assertEqual(w.current_chat["messages"], before[:2] + before[3:], "its reply stays"); self.assertEqual(read_json(self.state / "chats.json")[0]["messages"], before[:2] + before[3:])
+        self.assertIn("answer 2", w.transcript.toPlainText()); self.assertNotIn("question 2", w.transcript.toPlainText())
+    def test_deleting_both_messages_of_the_only_exchange_deletes_the_chat(self):
         w = self.window([saved_chat(exchanges=1)])
         self.click(w, 0, "delete"); self.click(w, 0, "delete")
+        self.assertEqual(len(w.chats), 1, "the reply is still there")
+        self.click(w, 0, "delete"); self.click(w, 0, "delete")
         self.assertEqual(w.chats, [])
-
     def test_only_copy_works_on_your_message_while_a_reply_is_being_written(self):
         w = self.window([saved_chat()]); self.busy(w); self.settle()
         parts = self.parts(w, 0)

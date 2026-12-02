@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import math
+import re
 from urllib.parse import unquote
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPoint, QPointF, QRect, QRectF, QSize
@@ -588,6 +589,8 @@ FOOTER_BUTTON = 28                           # the footer's icon buttons are thi
 FOOTER_ACTIONS = (("copy", "Copy"), ("edit", "Edit"), ("branch", "Branch"), ("delete", "Delete"))
 FOOTER_GAP = 0                               # extra room between the buttons and the speed that follows them: none, the speed keeps the buttons' own rhythm
 BUBBLE_MARK = "\u2064"                      # an invisible character: it starts the paragraph of a message that is drawn in a bubble
+THINK_MARK = "\u2062"                       # an invisible character: it starts the header of a thinking box, whose outline is painted around the table that holds it
+THINK_PAD, THINK_PAD_FONT, THINK_RADIUS = 12, 9, 10      # a thinking box's side padding, the font size (px) of the blank lines that pad it above and below, and its corner radius
 BUBBLE_PAD_X, BUBBLE_PAD_V, BUBBLE_RADIUS = 16, 15, 16     # the space between a bubble's edge and the text's ink: at the sides, and above and below
 BUBBLE_SHARE = 0.8                           # a bubble is at most this share of the width, so it reads as yours rather than as a full-width block
 PAGE_SIDE = 28                               # the text's distance from the viewport's edge: the page's margin plus the document's
@@ -619,6 +622,8 @@ class Transcript(QTextBrowser):
         self._footers = []                         # (message index, document position of its footer line), in order
         self._bubbles = []                         # document positions of the paragraphs drawn in a bubble
         self._bubble_width = 0                     # the width the bubbles were laid out for
+        self._thinks = []                          # document positions of the thinking boxes' headers
+        self._think_width = 0                      # the width the thinking boxes were laid out for, or 0 when there are none
         self._rendering = False                    # true while `render` is replacing the document: the viewport resizes itself then, and that is not the reader resizing it
         self._reflow = QTimer(self); self._reflow.setSingleShot(True); self._reflow.setInterval(60); self._reflow.timeout.connect(self.restyle)
         self._hover = self._pressed = None         # (message index, part) under the pointer / being pressed
@@ -669,7 +674,7 @@ class Transcript(QTextBrowser):
             messages = getattr(self, "_last", ([],))[0]
             try: message = messages[int(url.path())]
             except (ValueError, IndexError): return
-            message["thinking_open"] = not message.get("thinking_open", False)
+            message["thinking_open"] = not self.thinking_opened(message)      # from what is showing now, so the first click on a block that opened by itself closes it
             self.restyle()
         elif url.scheme() in ("http", "https"):
             QDesktopServices.openUrl(url)        # only when the reader clicks; nothing is ever fetched automatically
@@ -689,23 +694,62 @@ class Transcript(QTextBrowser):
             self.restyle()
 
     @staticmethod
-    def _thinking_html(index: int, message: dict) -> str:
+    def thinking_opened(message: dict) -> bool:
+        """Whether a message's thinking is showing in full. The reader's own choice wins, at any time; until they have made one
+        it is open while the model is still thinking (so they can watch) and folds away once the answer starts."""
+        choice = message.get("thinking_open")
+        if choice is not None: return bool(choice)
+        return message.get("status") == "generating" and not message.get("content")
+
+    @staticmethod
+    def _preview_text(thinking: str) -> str:
+        """The line the model is writing right now, as plain text: the last line with any words in it, without markdown marks."""
+        for line in reversed(thinking.splitlines()):
+            plain = re.sub(r"^\s*(?:#{1,6}\s+|>+\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
+            plain = re.sub(r"[*_`$]+", "", plain)
+            plain = " ".join(plain.split())
+            if plain: return plain
+        return ""
+
+    def _thinking_font(self) -> QFont:
+        font = QFont("DejaVu Sans"); font.setPixelSize(12); font.setItalic(True)                  # the thinking text's own style (see gui/markdown.py)
+        return font
+
+    def _thinking_html(self, index: int, message: dict) -> str:
+        """A message's reasoning. Showing text (open, or a collapsed block that is still thinking) it sits in a rounded, outlined
+        box: the box is a one-cell table that only provides the padding, and `paintEvent` draws its outline. A finished block that is
+        folded away is just its header line, with room under it."""
         thinking = message.get("thinking", "")
         if not thinking: return ""
+        thinking = thinking.replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "").replace(THINK_MARK, "")
         waiting = message.get("status") == "generating" and not message.get("content")
-        opened = waiting or message.get("thinking_open", False)
+        opened = self.thinking_opened(message)
         seconds = message.get("thinking_seconds")
         title = "Thinking\u2026" if waiting else (f"Thought for {seconds:.0f} s" if seconds and seconds >= 1 else "Thoughts")
         muted = C["text_muted"]
         arrow = "\u25be" if opened else "\u25b8"
-        head = (f'<p style="font-size:12px;margin-top:0px;margin-bottom:2px"><a href="think:{index}" style="color:{muted};text-decoration:none">'
-                f'{arrow} {title}</a></p>')
-        if not opened: return head
-        return head + to_markdown_html(thinking, "thinking") + '<p style="margin-top:0px;margin-bottom:0px;font-size:8px">&nbsp;</p>'
+        link = f'<a href="think:{index}" style="color:{muted};text-decoration:none">{arrow} {title}</a>'
+        if not opened and not waiting:                                                              # finished and folded: only the header, with space before the answer
+            return f'<p style="font-size:12px;margin-top:0px;margin-bottom:12px">{link}</p>'
+        if opened:
+            inner = to_markdown_html(thinking, "thinking")
+            head_gap = 6
+        else:                                                                                       # still thinking, folded: the line being written, cut to one line
+            room = max(40, self.viewport().width() - 2 * PAGE_SIDE - 2 * THINK_PAD - 16)
+            line = QFontMetrics(self._thinking_font()).elidedText(self._preview_text(thinking), Qt.TextElideMode.ElideLeft, room)
+            inner = (f'<p style="margin-top:0px;margin-bottom:0px;color:{muted};font-size:12px;font-style:italic;white-space:pre">{html.escape(line)}</p>')
+            head_gap = 4
+        self._think_width = self.viewport().width()
+        # The sides' padding is the cell's. The padding above and below is two blank lines (the first carries the mark): Qt's
+        # own vertical cell padding is not the same on every side, and the outline is drawn from these two lines, so they set it exactly.
+        gap = f'<p style="margin-top:0px;margin-bottom:0px;font-size:{THINK_PAD_FONT}px">'
+        return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:8px;margin-bottom:14px"><tr><td style="padding-left:{THINK_PAD}px;padding-right:{THINK_PAD}px">'
+                f'{gap}{THINK_MARK}&nbsp;</p><p style="font-size:12px;margin-top:0px;margin-bottom:{head_gap}px">{link}</p>{inner}{gap}&nbsp;</p></td></tr></table>')
 
     def render(self, messages: list[dict], empty_title="", empty_text=""):
         self._last = (messages, empty_title, empty_text)
         order = []                                             # the replies that get a footer
+        self._think_width = 0                                  # set again below if a thinking box is drawn
         bar = self.verticalScrollBar()
         target = self._restore if self._restore is not None else bar.value()      # where the reader was, before this redraw
         if not messages:
@@ -716,7 +760,7 @@ class Transcript(QTextBrowser):
                 user = m["role"] == "user"
                 role = "You" if user else (m.get("model_name") or "Trance")
                 color = C["text_subtle"] if user else C["accent"]
-                content = m.get("content", "").replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "")
+                content = m.get("content", "").replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "").replace(THINK_MARK, "")
                 bubble = user and self._actions                                                # your messages sit in a bubble beside the replies
                 if bubble:
                     left, right = self._bubble_margins(content)
@@ -745,13 +789,21 @@ class Transcript(QTextBrowser):
         # at the wrong position and a second one at the right position (a jump that grows with the length of the
         # reply, which is the flicker seen while following a long response). So: hold painting back, finish the layout
         # now, set the true range from the document itself, then position the view and let exactly one frame through.
+        #
+        # The scroll bar must also stay on screen through the swap. `setHtml` empties the document for a moment, the range
+        # drops to nothing, and with the "as needed" policy Qt hides the bar and shows it again (about once per redraw, 25
+        # times a second while a reply streams). A scroll bar that is hidden forgets that the mouse is holding it: a drag
+        # was cut off at the next redraw, and the release that followed was never seen, so the bar stayed "held" and
+        # seemed dead. Holding the policy at "always on" for the swap means it is never hidden while it is in use.
         viewport = self.viewport()
         viewport.setUpdatesEnabled(False)
+        pinned = bar.isVisible()
+        if pinned: self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self._programmatic = self._rendering = True
         try:
             self.setHtml('<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>')
             self.document().idealWidth()                       # lay the whole document out now instead of lazily
-            self._find_footers(order); self._find_bubbles()
+            self._find_footers(order); self._find_bubbles(); self._find_thinks()
             bar.setRange(0, max(0, round(self.document().size().height()) - viewport.height()))
             if self._stick:
                 bar.setValue(bar.maximum()); self._restore = None
@@ -760,6 +812,7 @@ class Transcript(QTextBrowser):
                 self._restore = target if target > bar.maximum() else None            # layout is not finished yet: finish restoring later
         finally:
             self._programmatic = self._rendering = False
+            if pinned: self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)     # it goes away now only if the new text really fits
             viewport.setUpdatesEnabled(True)
         self._queue_reflow()                                   # only if the scroll bar came or went and so changed the width the bubbles were sized for
 
@@ -840,9 +893,39 @@ class Transcript(QTextBrowser):
             left = rect.left() + block.blockFormat().leftMargin() - BUBBLE_PAD_X                 # the text starts after the paragraph's own margin
             yield QRectF(left, top, rect.width() + 2 * BUBBLE_PAD_X, bottom - top)
 
+    # ---- the outlined boxes around thinking ------------------------------------------------------------------------
+
+    def _find_thinks(self):
+        """Remember where each thinking box's header landed, as document positions that stay valid until the next render."""
+        self._thinks = []
+        document, cursor = self.document(), QTextCursor(self.document())
+        while True:
+            cursor = document.find(THINK_MARK, cursor)
+            if cursor.isNull(): break
+            self._thinks.append(cursor.selectionStart())
+
+    def _think_rects(self):
+        """The thinking boxes that are on screen now, in viewport coordinates.
+
+        Each runs from the blank line above the header to the blank line under the text, and the width of the cell's padding
+        beyond the text on each side. (Qt's own rectangle for the table frame starts inside the padding and is no use for drawing.)"""
+        document, layout = self.document(), self.document().documentLayout()
+        offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        height = self.viewport().height()
+        for position in self._thinks:
+            cursor = QTextCursor(document); cursor.setPosition(position)
+            table = cursor.currentTable()
+            if table is None: continue
+            first = layout.blockBoundingRect(cursor.block()).translated(offset)           # the blank line above the header
+            last = layout.blockBoundingRect(table.cellAt(cursor).lastCursorPosition().block()).translated(offset)   # and the one under the text
+            rect = QRectF(first.left() - THINK_PAD, first.top(), first.width() + 2 * THINK_PAD, last.bottom() - first.top())
+            if rect.bottom() < 0 or rect.top() > height: continue
+            yield rect
+
     def _queue_reflow(self):
-        """Size the bubbles again if the viewport is not the width they were sized for."""
-        if self._bubbles and self.viewport().width() != self._bubble_width: self._reflow.start()
+        """Size the bubbles, and the live line of a collapsed thinking box, again if the viewport is not the width they were sized for."""
+        width = self.viewport().width()
+        if (self._bubbles and width != self._bubble_width) or (self._think_width and width != self._think_width): self._reflow.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -891,9 +974,9 @@ class Transcript(QTextBrowser):
             enabled = has_text or name in ("branch", "delete")
             tip = title
             if name == "copy" and self._reply_copied == index: tip = "Copied"
-            elif name == "delete" and self._armed == index: tip = "Click again to delete this message and its reply" if yours else "Click again to delete this reply and the message it answers"
-            elif name == "delete": tip = "Delete this message and its reply" if yours else "Delete this reply and the message it answers"
-            elif name == "branch": tip = "Branch: copy the chat up to and including this exchange into a new chat" if yours else "Branch: copy the chat up to this reply into a new chat"
+            elif name == "delete" and self._armed == index: tip = "Click again to delete this message" if yours else "Click again to delete this reply"
+            elif name == "delete": tip = "Delete this message (the reply stays)" if yours else "Delete this reply (the message it answers stays)"
+            elif name == "branch": tip = "Branch: copy the chat up to and including this message into a new chat"
             if self._locked and name != "copy": enabled, tip = False, f"{title} (available when the current reply has finished)"
             buttons.append((name, tip, enabled))
         width = len(buttons) * (FOOTER_BUTTON + 2)
@@ -942,10 +1025,14 @@ class Transcript(QTextBrowser):
         return None
 
     def paintEvent(self, event):
-        if self._bubbles:                                                              # behind the text, which Qt draws next
+        if self._bubbles or self._thinks:                                              # behind the text, which Qt draws next
             back = QPainter(self.viewport()); back.setRenderHint(QPainter.RenderHint.Antialiasing); back.setClipRegion(event.region())
-            back.setPen(QPen(QColor(C["border_strong"]), 1)); back.setBrush(QColor(C["selected_bg"]))
-            for rect in self._bubble_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), BUBBLE_RADIUS, BUBBLE_RADIUS)
+            if self._bubbles:
+                back.setPen(QPen(QColor(C["border_strong"]), 1)); back.setBrush(QColor(C["selected_bg"]))
+                for rect in self._bubble_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), BUBBLE_RADIUS, BUBBLE_RADIUS)
+            if self._thinks:                                                           # an outline only: the reasoning stays quieter than the answer
+                back.setPen(QPen(QColor(C["border_strong"]), 1)); back.setBrush(Qt.BrushStyle.NoBrush)
+                for rect in self._think_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), THINK_RADIUS, THINK_RADIUS)
             back.end()
         super().paintEvent(event)
         if not self._footers: return
@@ -1040,8 +1127,8 @@ class Transcript(QTextBrowser):
 
     def createMimeDataFromSelection(self):
         data = super().createMimeDataFromSelection()          # the invisible footer marker is not part of what the reader copied
-        if data.hasText(): data.setText(data.text().replace(FOOTER_MARK, "").replace(BUBBLE_MARK, ""))
-        if data.hasHtml(): data.setHtml(data.html().replace(FOOTER_MARK, "").replace(BUBBLE_MARK, ""))
+        if data.hasText(): data.setText(data.text().replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "").replace(THINK_MARK, ""))
+        if data.hasHtml(): data.setHtml(data.html().replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "").replace(THINK_MARK, ""))
         return data
 
 

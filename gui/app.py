@@ -31,7 +31,7 @@ from .rename_prompt import RenamePrompt
 from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager
 from . import APP_NAME
-from .storage import ROOT, STATE, atomic_json, read_json, new_chat, completed_context, discover_models, model_info, validate_config
+from .storage import ROOT, STATE, atomic_json, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, PageStack, PaneToggle,
                       ReflowGrid, ReflowRow, SendStopButton, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
@@ -946,8 +946,8 @@ class MainWindow(QMainWindow):
         if bool(seg.property("running")) != running or seg.text() != ("Train \u25cf" if running else "Train"):
             seg.setText("Train \u25cf" if running else "Train"); seg.setProperty("running", running); self._repolish(seg)
 
-    def _new_chat(self, *, temporary=False):
-        if self.engine.busy:
+    def _new_chat(self, *, temporary=False, force=False):
+        if (self.engine.busy or self._busy) and not force:
             self.statusBar().showMessage("Stop the current response before starting a new conversation"); return
         chat = new_chat(self.active_model)
         if temporary: chat.update(temporary=True,title="Temporary chat")
@@ -1093,9 +1093,8 @@ class MainWindow(QMainWindow):
         menu.setToolTipsVisible(True)
         if not any(chat["id"] == chat_id for chat in self.chats):        # a temporary chat is never saved, so it has nothing to copy into history
             duplicate.setEnabled(False); duplicate.setToolTip("Temporary chats are not saved. Use Save Chat first")
-        if self.engine.busy:                          # a reply is being written (or a model is loading): Export still works
-            for action in (rename, duplicate, delete):
-                action.setEnabled(False); action.setToolTip("Available when the current reply has finished")
+        if chat_id == self._replying_chat_id():       # the chat a reply is being written into can still be renamed and copied, but not deleted
+            delete.setEnabled(False); delete.setToolTip("Stop the response before deleting this chat")
         if anchor is not None:                       # drop down under the button, right edges aligned
             position = anchor.mapToGlobal(QPoint(anchor.width() - menu.sizeHint().width(), anchor.height() + 4))
         action = menu.exec(position)
@@ -1104,6 +1103,11 @@ class MainWindow(QMainWindow):
         elif action == export: self._export_chat(chat_id)
         elif action == delete: self._delete_chat(chat_id)
 
+    def _replying_chat_id(self):
+        """The id of the chat a reply is being written into right now, or None. That chat cannot be deleted until the reply is done."""
+        if self._busy and self.operation == "chat" and self.current_chat: return self.current_chat["id"]
+        return None
+
     def _chat_by_id(self, chat_id):
         """A saved chat, or the open chat when it is a temporary one (those never enter self.chats)."""
         chat = next((chat for chat in self.chats if chat["id"] == chat_id),None)
@@ -1111,7 +1115,6 @@ class MainWindow(QMainWindow):
         return chat
 
     def _rename_chat(self, chat_id):
-        if self.engine.busy: return
         chat = self._chat_by_id(chat_id)
         if chat is None: return
         self.rename_prompt.ask(chat_id, chat.get("title","Conversation"))        # an in-app popup; _apply_rename finishes the job
@@ -1126,19 +1129,20 @@ class MainWindow(QMainWindow):
         self._refresh_chats()
 
     def _delete_chat(self, chat_id):
-        if self.engine.busy: return
+        if chat_id == self._replying_chat_id():
+            self.statusBar().showMessage("Stop the current response before deleting this chat"); return
         index = next((i for i,chat in enumerate(self.chats) if chat["id"] == chat_id),None)
         if index is None:
             if self.current_chat and self.current_chat["id"] == chat_id and self.current_chat.get("temporary"):
-                self._new_chat()                     # a temporary chat is only in memory: deleting it discards it
+                self._new_chat(force=True)           # a temporary chat is only in memory: deleting it discards it
             return
         deleted = self.chats.pop(index)
         if not self._save_chats():
             self.chats.insert(index,deleted)
             return
         if self.current_chat and self.current_chat["id"] == chat_id:
-            if self.chats: self._select_chat(min(index,len(self.chats)-1))
-            else: self._new_chat()
+            if self.chats: self._select_chat(min(index,len(self.chats)-1),force=True)
+            else: self._new_chat(force=True)
         else: self._refresh_chats()
 
     # ---- the buttons under a reply: Edit, Branch and Delete (Copy is handled by the transcript itself) -----------------
@@ -1179,11 +1183,11 @@ class MainWindow(QMainWindow):
         return self._suffixed_title(title, "branch")
 
     def _duplicate_chat(self, chat_id):
-        """Copy a saved chat, whole, to the top of the history as "Title (copy)". The open chat stays open."""
-        if self.engine.busy: return
+        """Copy a saved chat, whole, to the top of the history as "Title (copy)". The open chat stays open.
+        A reply that is still being written is not copied: it is not finished, and the original goes on filling it in."""
         source = next((chat for chat in self.chats if chat["id"] == chat_id), None)
         if source is None: return
-        duplicate = copy.deepcopy(source)
+        duplicate = copy.deepcopy({**source, "messages": [m for m in source["messages"] if m.get("status") != "generating"]})
         duplicate["id"] = uuid.uuid4().hex
         duplicate["title"] = self._suffixed_title(source.get("title", "Conversation"), "copy")
         self.chats.insert(0, duplicate)
@@ -1193,13 +1197,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Duplicated as \u201c{duplicate['title']}\u201d")
 
     def _branch_chat(self, index):
-        """Copy the open chat, up to and including the reply at `index`, into a new chat and open it. Branching at one of
-        your messages includes the reply it got, because history is kept in question-and-answer pairs."""
+        """Copy the open chat, up to and including the message at `index`, into a new chat and open it."""
         source = self.current_chat
         branch = new_chat(source.get("model",""))
-        end = index + 1
-        if source["messages"][index].get("role") == "user" and index + 1 < len(source["messages"]): end = index + 2
-        branch["messages"] = copy.deepcopy(source["messages"][:end])
+        branch["messages"] = copy.deepcopy(source["messages"][:index + 1])
         if source.get("temporary"):                  # a private chat stays private: its branch is temporary too and never enters history
             branch.update(temporary=True, title="Temporary chat")
         else:
@@ -1211,18 +1212,13 @@ class MainWindow(QMainWindow):
         self._display_chat()
 
     def _delete_message(self, index):
-        """Delete the reply at `index` together with the message it answers, or your message together with its reply
-        (history is kept in question-and-answer pairs)."""
+        """Delete the message at `index` and nothing else: the reply it answered, or the message it was a reply to, stays."""
         chat = self.current_chat; messages = chat["messages"]
-        if messages[index].get("role") == "user":
-            start, end = index, index + 1 if index + 1 < len(messages) and messages[index+1].get("role") == "assistant" else index
-        else:
-            start, end = (index - 1 if index > 0 and messages[index-1].get("role") == "user" else index), index
-        if end + 1 - start >= len(messages) and not chat.get("temporary"):
+        if len(messages) == 1 and not chat.get("temporary"):
             self._delete_chat(chat["id"]); return    # nothing else would be left, so the whole chat goes
-        removed = messages[start:end+1]; del messages[start:end+1]
+        removed = messages.pop(index)
         if any(c is chat for c in self.chats) and not self._save_chats():
-            messages[start:start] = removed; return
+            messages.insert(index, removed); return
         self._update_context()
         self.transcript.render(messages); self._show_chat_content(); self._update_chat_actions()
 
@@ -1241,9 +1237,9 @@ class MainWindow(QMainWindow):
             return
         self._refresh_chats(); self._show_page(0)
 
-    def _select_chat(self,index):
+    def _select_chat(self,index,*,force=False):
         if index < 0 or index >= len(self.chats): return
-        if self.engine.busy:
+        if (self.engine.busy or self._busy) and not force:
             self._refresh_chats(); return
         self.current_chat = self.chats[index]       # opening a chat never swaps the loaded model; it keeps chatting with it
         self._display_chat()
@@ -1267,9 +1263,10 @@ class MainWindow(QMainWindow):
         self.send_button.setEnabled(generating or enabled); self.compare_run.setEnabled(enabled)
         self.compare_stop.setEnabled(busy and self.operation=="compare")
         self.transcript.set_actions_locked(busy)
-        for widget in (self.new_chat_button,self.temporary_chat_button,self.chat_search): widget.setEnabled(not busy)
+        for widget in (self.new_chat_button,self.temporary_chat_button): widget.setEnabled(not busy)       # the search box stays live: finding a chat to rename, copy or delete does not open it
         self.chat_list.set_selection_locked(busy)         # not disabled: each chat's ⋯ menu must keep working while a reply is written
-        self.composer.setReadOnly((busy and self.operation != "load") or self.training_active)   # typing ahead is fine while a model loads
+        self.composer.setReadOnly(self.training_active)       # typing ahead is fine while a reply is written or a model loads; sending waits (see _send_chat)
+        self.composer.setPlaceholderText("Stop the response to send a message\u2026" if generating else "Enter a Message\u2026")
         for widget in (self.model_button,self.compare_a,self.compare_b,self.compare_prompt,self.temperature,self.top_p,self.top_k,self.max_tokens,self.seed):
             widget.setEnabled(enabled)
         self.train_start.setEnabled(not busy and not self.training_active)
@@ -1297,11 +1294,15 @@ class MainWindow(QMainWindow):
         else: self._send_chat()
 
     def _send_chat(self):
-        if self.engine.busy or self.training_active: return
+        if self.training_active: return
+        if self.engine.busy or self._busy:           # what was typed stays in the box until the reply is stopped or done
+            if self.composer.toPlainText().strip():
+                self.statusBar().showMessage({"chat": "Stop the current response to send a new message", "load": "Wait for the model to finish loading"}.get(self.operation, "Wait for the current task to finish"))
+            return
         text = self.composer.toPlainText().strip(); model = self.active_model
         if not text: return
         if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button at the top"); return
-        context = completed_context(self.current_chat["messages"])
+        prompt = prompt_messages(self.current_chat["messages"], text)
         self.current_chat["model"]=model
         settings = self._generation_settings(model)
         self.current_chat["messages"].extend([{"role":"user","content":text}, {"role":"assistant","content":"","status":"generating","token_limit":settings["max_new_tokens"],"model_name":self._model_name(model)}])
@@ -1312,7 +1313,7 @@ class MainWindow(QMainWindow):
         self._show_page(0)
         self._show_chat_content()
         self.transcript.follow_end(); self.transcript.render(self.current_chat["messages"]); self._set_busy(True)   # sending jumps to the reply
-        self.engine.generate(model,context+[{"role":"user","content":text}],settings)
+        self.engine.generate(model,prompt,settings)
 
     def _start_compare(self):
         if self.engine.busy or self.training_active: return
