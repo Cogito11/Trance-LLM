@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QPushButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout)
 
 from .modal import ModalOverlay
@@ -123,10 +123,19 @@ class ModelPicker(ModalOverlay):
         box.addLayout(foot)
 
     # ---- content
-    def set_models(self, entries: list[dict], loaded: str = "", *, can_eject: bool = False):
-        """`entries` are dicts with `path`, `title`, `details` and optionally `needs_runtime`; the loaded model is listed first."""
+    def set_models(self, entries: list[dict], loaded: str = "", *, can_eject: bool = False, loading: bool = False):
+        """`entries` are dicts with `path`, `title`, `details` and optionally `needs_runtime`; the loaded model is listed first.
+
+        While a model is `loading` the list waits and the footer button offers to cancel the load instead of ejecting."""
         self._entries, self._loaded = list(entries), loaded
-        self.eject_button.setEnabled(bool(loaded) and can_eject)
+        self.eject_button.setText("Cancel loading" if loading else "Eject")
+        self.eject_button.setToolTip("Stop loading this model" if loading else "Unload the loaded model and free its memory")
+        self.eject_button.setEnabled(loading or (bool(loaded) and can_eject))
+        self.list.setEnabled(not loading); self.search.setEnabled(not loading)
+        if loading:                                  # the rows are custom-painted, so they would not look unavailable by themselves
+            dim = QGraphicsOpacityEffect(self.list); dim.setOpacity(0.4); self.list.setGraphicsEffect(dim)
+        else: self.list.setGraphicsEffect(None)
+        self.title.setText("Loading a model\u2026" if loading else "Select a model")
         self._populate()
 
     def _populate(self):

@@ -16,9 +16,13 @@ from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
 from .theme import STYLE, COLORS as C  # STYLE re-exported for existing imports
 
 
+REPLYING_ROLE = Qt.ItemDataRole.UserRole + 1     # on a chat row: a reply is being written into this chat right now
+
+
 class ChatItemDelegate(QStyledItemDelegate):
-    """Draws a ⋯ affordance on the hovered or active chat so rename/delete is discoverable."""
+    """Draws a ⋯ affordance on the hovered or active chat so rename/delete is discoverable, and a dot on the chat a reply is being written into."""
     DOTS = 28
+    MARK = 18                                      # room kept for the dot
 
     def _marked(self, option):
         return bool(option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected)) \
@@ -34,11 +38,19 @@ class ChatItemDelegate(QStyledItemDelegate):
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
-        if self._marked(option):  # leave room so long titles never run under the dots
-            option.text = option.fontMetrics.elidedText(option.text, Qt.TextElideMode.ElideRight, option.rect.width() - 16 - self.DOTS)
+        replying = bool(index.data(REPLYING_ROLE))
+        if self._marked(option) or replying:  # leave room so long titles never run under the dots or the marker
+            room = option.rect.width() - 16 - (self.DOTS if self._marked(option) else 0) - (self.MARK if replying else 0)
+            option.text = option.fontMetrics.elidedText(option.text, Qt.TextElideMode.ElideRight, room)
 
     def paint(self, painter, option, index):
         super().paint(painter, option, index)
+        if index.data(REPLYING_ROLE):                 # an accent dot: the reply is being written here, whichever chat is open
+            right = option.rect.right() - (self.DOTS if self._marked(option) else 6)
+            painter.save(); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(C["accent"]))
+            painter.drawEllipse(QPointF(right - 8, option.rect.center().y() + 0.5), 3.5, 3.5)
+            painter.restore()
         if self._marked(option):
             hovered = getattr(option.widget, "dots_row", -1) == index.row()
             area = QRect(option.rect.right() - self.DOTS, option.rect.top(), self.DOTS, option.rect.height())
@@ -139,13 +151,18 @@ class DropdownButton(QPushButton):
     that a long model name is cut with an ellipsis instead of widening the header.
     """
     CHEVRON = 30                                   # room kept on the right for the chevron
+    COMPACT_MIN, COMPACT_MAX = 92, 240             # a compact button (the one beside Send) stays between these widths and elides a long name
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, compact: bool = False):
         super().__init__(parent)
         self.setObjectName("dropdown")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self._label, self._placeholder = "", False
+        self._label, self._placeholder, self._compact = "", False, compact
+        if compact:
+            self.CHEVRON = 24
+            font = self.font(); font.setPixelSize(12); self.setFont(font)       # the same size as the Send button's text
+            self.setMaximumWidth(self.COMPACT_MAX)
 
     def set_label(self, text: str, *, placeholder: bool = False):
         self._label, self._placeholder = text, placeholder
@@ -157,10 +174,11 @@ class DropdownButton(QPushButton):
 
     def sizeHint(self) -> QSize:
         hint = super().sizeHint()
-        return QSize(self.fontMetrics().horizontalAdvance(self._label) + 18 + self.CHEVRON, max(hint.height(), 38))
+        floor = 30 if self._compact else 38
+        return QSize(self.fontMetrics().horizontalAdvance(self._label) + (24 if self._compact else 18) + self.CHEVRON, max(hint.height(), floor))
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(140, max(super().minimumSizeHint().height(), 38))
+        return QSize(self.COMPACT_MIN if self._compact else 140, max(super().minimumSizeHint().height(), 30 if self._compact else 38))
 
     def paintEvent(self, event):
         super().paintEvent(event)                  # no button text is set: the style sheet draws just the box
@@ -170,10 +188,10 @@ class DropdownButton(QPushButton):
         elif self._placeholder: color = C["text_subtle"]
         else: color = C["text"]
         painter.setPen(QColor(color))
-        area = self.rect().adjusted(14, 0, -self.CHEVRON, 0)
+        area = self.rect().adjusted(12 if self._compact else 14, 0, -self.CHEVRON, 0)
         painter.drawText(area, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                          self.fontMetrics().elidedText(self._label, Qt.TextElideMode.ElideRight, area.width()))
-        cx, cy = self.width() - 17, self.height() / 2                       # chevron
+        cx, cy = self.width() - (14 if self._compact else 17), self.height() / 2       # chevron
         painter.setPen(QPen(QColor(C["text_disabled"] if not self.isEnabled() else C["text_muted"]), 1.6,
                             Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         painter.drawPolyline([QPointF(cx - 4, cy - 2), QPointF(cx, cy + 2), QPointF(cx + 4, cy - 2)])

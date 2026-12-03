@@ -189,7 +189,7 @@ class ChatNavigationTests(unittest.TestCase):
 
     def test_embedded_send_stop_and_header_export_keep_their_behavior(self):
         self.assertTrue(self.window.composer_panel.isAncestorOf(self.window.send_button))
-        self.assertFalse(self.window.composer_panel.isAncestorOf(self.window.model_controls))
+        self.assertTrue(self.window.composer_panel.isAncestorOf(self.window.model_button))
         self.assertEqual(self.window.send_button.mode(),"send")
         self.assertFalse(self.window.transcript.toPlainText().strip())
         self.load_mock()
@@ -696,7 +696,7 @@ class ChatNavigationTests(unittest.TestCase):
     def test_cutoff_notes_say_whether_the_limit_or_the_context_window_ended_the_reply(self):
         w=self.window
         for limit,expected in ((160,"response limit reached"),(0,"context window full")):
-            w.operation="chat"
+            w.operation="chat";w.reply_chat=w.current_chat
             w.current_chat["messages"]=[{"role":"user","content":"hi"},{"role":"assistant","content":"partial","status":"generating","token_limit":limit}]
             w._finished({"reason":"length","generated_tokens":5,"elapsed_seconds":1.0})
             self.assertTrue(w.current_chat["messages"][-1]["note"].endswith(expected),w.current_chat["messages"][-1]["note"])
@@ -827,7 +827,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.load_mock("");w._display_chat();self.assertIn("tokens",w.context_label.text());self.assertIn("Load a model",w.context_label.toolTip())
 
     def test_events_from_the_engine_update_the_counter(self):
-        w=self.window;self.load_mock();w.operation="chat"
+        w=self.window;self.load_mock();w.operation="chat";w.reply_chat=w.current_chat
         w.current_chat["messages"]=[{"role":"user","content":"hi"},{"role":"assistant","content":"","status":"generating"}]
         w._generation_started({"prompt_tokens":512,"dropped_messages":0,"context_length":2048})
         self.assertEqual(w.context_label.text(),"Context 25% Used");self.assertEqual(w.context_label.toolTip(),"512 / 2,048 tokens")
@@ -863,7 +863,7 @@ class ChatNavigationTests(unittest.TestCase):
         before=len(w.chats);w._duplicate_chat(w.current_chat["id"]);self.assertEqual(len(w.chats),before,"a temporary chat is never copied into history")
 
     def test_reasoning_streams_into_a_fold_that_collapses_when_the_answer_starts(self):
-        w=self.window;w.operation="chat"
+        w=self.window;w.operation="chat";w.reply_chat=w.current_chat
         w.current_chat["messages"]=[{"role":"user","content":"hi"},{"role":"assistant","content":"","status":"generating","model_name":"Qwen Test"}]
         w._thinking_delta("Let me ");w._thinking_delta("think.");w._render_active()
         text=w.transcript.toPlainText()
@@ -914,7 +914,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertIn("site",w.transcript.toPlainText())                             # the view never navigated away
 
     def test_streaming_redraws_are_coalesced_but_the_final_state_is_exact(self):
-        w=self.window;w.operation="chat"
+        w=self.window;w.operation="chat";w.reply_chat=w.current_chat
         w.current_chat["messages"]=[{"role":"user","content":"hi"},{"role":"assistant","content":"","status":"generating"}]
         draws=[]
         original=w.transcript.render
@@ -938,9 +938,9 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertNotIn("<br />\n<br />",html)
 
     def test_the_note_after_a_reply_reads_speed_then_tokens_then_time(self):
-        w=self.window;w.operation="chat"
+        w=self.window;w.operation="chat";w.reply_chat=w.current_chat
         def finish(event):
-            w.operation="chat"                                                         # each finish ends the operation
+            w.operation="chat";w.reply_chat=w.current_chat                                                         # each finish ends the operation
             w.current_chat["messages"]=[{"role":"user","content":"hi"},{"role":"assistant","content":"x","status":"generating","token_limit":160}]
             w._finished(event);return w.current_chat["messages"][-1]["note"]
         self.assertEqual(finish({"reason":"stop","generated_tokens":612,"elapsed_seconds":9.8,"tokens_per_second":64.37}),"64.4 tok/s · 612 tokens · 9.8s")
@@ -999,7 +999,7 @@ class ChatNavigationTests(unittest.TestCase):
     def test_the_note_under_a_reply_reads_speed_then_tokens_then_time(self):
         w=self.window
         def finish(event,limit=160):
-            w.operation="chat"
+            w.operation="chat";w.reply_chat=w.current_chat
             w.current_chat["messages"]=[{"role":"user","content":"hi"},{"role":"assistant","content":"x","status":"generating","token_limit":limit}]
             w._finished({"reason":"stop",**event});return w.current_chat["messages"][-1]["note"]
         self.assertEqual(finish({"generated_tokens":612,"elapsed_seconds":14.3,"tokens_per_second":42.66}),"42.7 tok/s · 612 tokens · 14.3s")
@@ -1136,7 +1136,7 @@ class ChatNavigationTests(unittest.TestCase):
             def exec(menu,position=None,*args):
                 states.append({action.text():action.isEnabled() for action in menu.actions()});return None
         with patch.object(type(w.engine),"busy",new_callable=PropertyMock,return_value=True):
-            w.operation="chat";w._set_busy(True)           # a reply is being written into the open chat ("two")
+            w.operation="chat";w.reply_chat=w.current_chat;w._set_busy(True)           # a reply is being written into the open chat ("two")
             self.assertTrue(lst.isEnabled())
             QTest.mouseMove(vp,QPoint(rect.right()-12,rect.center().y()))
             self.assertEqual(lst.dots_row,1);self.assertEqual(vp.cursor().shape(),Qt.CursorShape.PointingHandCursor)
@@ -1148,11 +1148,18 @@ class ChatNavigationTests(unittest.TestCase):
             with patch("gui.app.QMenu",Menu): w.chat_list.customContextMenuRequested.emit(QPoint(rect.right()-12,rect.center().y()))
             self.assertEqual(len(states),2)                                          # right-click opens it too
             QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.left()+20,rect.center().y()))
-            self.assertEqual(w.current_chat["id"],current)                           # the row itself does not switch chats mid-reply
-            QTest.keyClick(lst,Qt.Key.Key_Down);self.assertEqual(w.current_chat["id"],current)
+            self.assertEqual(w.current_chat["id"],older)                             # the row opens another chat even mid-reply: the reply carries on in its own chat
+            self.assertEqual(w.reply_chat["id"],current)
+        w.operation=None;w.reply_chat=None;w._set_busy(False)
+        top=lst.visualItemRect(lst.item(0))
+        with patch.object(type(w.engine),"busy",new_callable=PropertyMock,return_value=True):
+            w.operation="load";w._set_busy(True)                                     # a model loading still keeps the open chat as it is
+            QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(top.left()+20,top.center().y()))
+            self.assertEqual(w.current_chat["id"],older)
+            QTest.keyClick(lst,Qt.Key.Key_Up);self.assertEqual(w.current_chat["id"],older)
         w.operation=None;w._set_busy(False)
-        QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.left()+20,rect.center().y()))
-        self.assertEqual(w.current_chat["id"],older)                                 # and opens the chat again once the reply is done
+        QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(top.left()+20,top.center().y()))
+        self.assertEqual(w.current_chat["id"],current)                               # and opens the chat again once it has loaded
 
     def test_locked_rows_stop_hover_highlighting_but_the_open_chat_keeps_its_selected_look(self):
         w=self.window;sheet=self.app.styleSheet()
@@ -1183,17 +1190,17 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(w.status_title.text(),"Ready")
 
     def test_eject_unloads_the_model_and_is_only_available_when_it_can_work(self):
-        w=self.window
-        self.assertFalse(w.eject_button.isEnabled())                        # nothing loaded yet
+        w=self.window;eject=w.model_picker.eject_button
+        self.assertFalse(eject.isEnabled())                                 # nothing loaded yet
         w.engine.trance.loaded.emit({"model":"/m/trance1.2_30m.bin","parameters":1})
-        self.assertTrue(w.eject_button.isEnabled())
-        w._set_busy(True);self.assertFalse(w.eject_button.isEnabled())     # not while a reply is being written
-        w._set_busy(False);self.assertTrue(w.eject_button.isEnabled())
-        w.training_active=True;w._update_eject();self.assertFalse(w.eject_button.isEnabled())
+        self.assertTrue(eject.isEnabled())
+        w._set_busy(True);self.assertFalse(eject.isEnabled())              # not while a reply is being written
+        w._set_busy(False);self.assertTrue(eject.isEnabled())
+        w.training_active=True;w._update_eject();self.assertFalse(eject.isEnabled())
         w.training_active=False;w._update_eject()
-        QTest.mouseClick(w.eject_button,Qt.MouseButton.LeftButton)
+        w._open_model_picker();QTest.mouseClick(eject,Qt.MouseButton.LeftButton)
         self.assertEqual(w.engine.loaded_model,"")
-        self.assertFalse(w.eject_button.isEnabled())
+        self.assertFalse(eject.isEnabled())
         self.assertEqual(w.status_title.text(),"No model loaded");self.assertFalse(w.model_status.isVisibleTo(w))
         self.assertIn("Ejected Trance 1.2",w.statusBar().currentMessage())
 
@@ -1202,9 +1209,9 @@ class ChatNavigationTests(unittest.TestCase):
         with patch("gui.app.discover_gguf",return_value=[info]): w.refresh_models()
         w.engine.llama.loaded.emit({"model":info["path"],"parameters":0})
         self.assertEqual(w.model_status.text(),"Gemma Test")
-        self.assertTrue(w.eject_button.isEnabled())
+        self.assertTrue(w.model_picker.eject_button.isEnabled())
         w.engine.llama.unloaded.emit()                                       # the server crashed
-        self.assertEqual(w.status_title.text(),"No model loaded");self.assertFalse(w.eject_button.isEnabled())
+        self.assertEqual(w.status_title.text(),"No model loaded");self.assertFalse(w.model_picker.eject_button.isEnabled())
 
     def test_recent_runs_list_opens_runs_and_protects_an_active_run(self):
         w=self.window

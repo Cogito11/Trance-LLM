@@ -458,41 +458,23 @@ class NarrowWindowTests(WindowCase):
         scroller = w.pages.currentWidget().parentWidget().parentWidget()
         self.assertGreater(scroller.horizontalScrollBar().maximum(), 0)
 
-    def test_the_header_keeps_one_row_with_the_model_controls_centered_when_there_is_room(self):
+    def test_the_header_is_one_row_with_the_heading_on_the_left_and_the_chat_actions_on_the_right(self):
         w = self.window(); self.chat(w)
-        self.assertFalse(w._header_stacked)
-        controls = w.model_controls.mapTo(w, w.model_controls.rect().center()).x()
-        page = w.pages.mapTo(w, w.pages.rect().center()).x()
-        self.assertLessEqual(abs(controls - page), 2)
-        middle = lambda widget: widget.mapTo(w, widget.rect().center()).y()
-        self.assertLessEqual(abs(middle(w.model_controls) - middle(w.chat_title)), 2)          # one row, vertically centered
+        x = lambda widget: widget.mapTo(w, widget.rect().center()).x()
+        y = lambda widget: widget.mapTo(w, widget.rect().center()).y()
+        self.assertLess(x(w.chat_title), x(w.chat_menu_button)); self.assertLess(x(w.chat_menu_button), x(w.settings_toggle))
+        self.assertLessEqual(abs(y(w.chat_title) - y(w.settings_toggle)), 2)                   # one row, vertically centered
+        self.assertGreater(y(w.model_button), y(w.chat_title) + 300, "the model button is down by the message box, not up here")
 
-    def test_a_narrow_header_puts_the_model_controls_on_a_row_of_their_own_and_every_button_stays_reachable(self):
+    def test_every_header_button_stays_reachable_at_the_narrowest_width(self):
         w = self.window(preferences={"hide_sidebar": True, "hide_generation": True}); self.chat(w, temporary=True)
         w.engine.loaded_model = "/unused-cpu-model.bin"; w._active_model_changed(); self.settle()
         self.drag_narrower(w, 200)
-        self.assertTrue(w._header_stacked)
-        below = lambda widget: widget.mapTo(w, widget.rect().topLeft()).y()
-        self.assertGreater(below(w.model_controls), below(w.chat_title) + w.chat_title.height() - 1)
-        for widget in (w.sidebar_toggle, w.chat_title, w.save_chat_button, w.chat_menu_button, w.settings_toggle, w.model_controls, w.eject_button):
+        for widget in (w.sidebar_toggle, w.chat_title, w.save_chat_button, w.chat_menu_button, w.settings_toggle):
             self.assertTrue(widget.isVisibleTo(w)); corner = widget.mapTo(w, widget.rect().bottomRight())
             self.assertLessEqual(corner.x(), w.width()); self.assertGreaterEqual(widget.mapTo(w, widget.rect().topLeft()).x(), 0)
         self.assertGreaterEqual(w.chat_title.width(), w.chat_title.minimumSizeHint().width())   # the heading may be shortened with an ellipsis, never pushed off the row
-        header = w.chat_header
-        self.assertLessEqual(header.minimumSize().width(), w.pages.width() - 60)
-
-    def test_the_header_goes_back_to_one_row_when_the_window_grows(self):
-        w = self.window(); self.chat(w)
-        self.drag_narrower(w, 300); self.assertTrue(w._header_stacked)
-        self.drag_wider(w, 1300); self.assertFalse(w._header_stacked)
-
-    def test_the_header_does_not_flicker_between_arrangements_while_dragging(self):
-        w = self.window(preferences={"hide_sidebar": True, "hide_generation": True}); self.chat(w); flips = []        # no panel appearing or going: it would move the page's width by itself
-        previous = w._header_stacked
-        for width in list(range(1300, 500, -4)) + list(range(500, 1300, 4)):
-            w.resize(width, w.height()); QTest.qWait(2); self.app.processEvents()
-            if w._header_stacked != previous: flips.append(width); previous = w._header_stacked
-        self.assertEqual(len(flips), 2, flips)                                                  # once narrower, once wider
+        self.assertLessEqual(w.chat_header.minimumSize().width(), w.pages.width() - 60)
 
     def test_only_the_page_being_shown_sets_the_minimum_width(self):
         w = self.window(); self.chat(w)

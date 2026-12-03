@@ -13,7 +13,7 @@ import uuid
 import tempfile
 
 from PySide6.QtCore import Qt, QTimer, QLockFile, QPoint
-from PySide6.QtGui import QFont, QDesktopServices, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QFont, QDesktopServices, QIcon, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame,
     QLabel, QPushButton, QComboBox, QListWidgetItem, QStackedWidget, QDoubleSpinBox,
@@ -34,7 +34,7 @@ from . import APP_NAME
 from .storage import ROOT, STATE, atomic_json, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, PageStack, PaneToggle,
-                      ReflowGrid, ReflowRow, SendStopButton, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
+                      ReflowRow, REPLYING_ROLE, SendStopButton, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
 from .config_builder import ConfigBuilder, parameter_count
@@ -56,10 +56,8 @@ def label(text, name=None):
     return widget
 
 
-MODEL_CONTROLS_WIDTH, EJECT_WIDTH = 280, 64          # the centered model group never changes size
 PAGE_MARGIN = 30                                     # left and right margin of every page
 SIDEBAR_WIDTH, GENERATION_WIDTH = 230, 264           # the two side panels
-HEADER_HYSTERESIS = 24                               # how much extra room the chat header needs before it goes back to one row
 # Side panels the person can hide: side -> the saved preference that says it is hidden. The sidebar can be hidden on any
 # screen; the generation panel only exists on Chat and Compare, and its button is on Chat.
 PANES = {"left": "hide_sidebar", "right": "hide_generation"}
@@ -131,6 +129,8 @@ class MainWindow(QMainWindow):
                     message.update(status="cancelled", note="Interrupted when the application closed")
         self.current_chat = None
         self.operation = None
+        self.reply_chat = None                       # the chat a reply is being written into: not always the one that is open
+        self._drafts, self._draft_chat_id = {}, None   # what was typed in each chat's message box, kept while another chat is open
         self.comparison = None
         self.compare_index = 0
         self.compare_cancelled = False
@@ -263,7 +263,7 @@ class MainWindow(QMainWindow):
         status_text.addWidget(self.status_title); status_text.addWidget(self.model_status); status_text.addWidget(self.gpu_status); card_layout.addLayout(status_text,1)
         left.addWidget(card)
         layout.addWidget(sidebar)
-        self.pages = PageStack(); layout.addWidget(self.pages, 1); self.pages.resized.connect(self._layout_header)
+        self.pages = PageStack(); layout.addWidget(self.pages, 1)
         self._build_chat(); self._build_compare(); self._build_training()
         self.config_builder=ConfigBuilder(root=ROOT);self.pages.addWidget(self.config_builder)
         self.config_builder.saved.connect(lambda path:self._use_saved_config(path,show=False))
@@ -326,40 +326,27 @@ class MainWindow(QMainWindow):
     def _build_chat(self):
         page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(30,28,30,24); box.setSpacing(16)
         self.pages.addWidget(page)
-        # Three columns: the heading on the left, the model controls centered in the bar, the chat actions on the right.
-        # The outer columns share the spare room equally, which is what keeps the middle one centered.
-        header = self.chat_header = ReflowGrid(self._header_floor); header.setHorizontalSpacing(10); header.setVerticalSpacing(12); header.setContentsMargins(0,0,0,0)
-        header.setColumnStretch(0,1); header.setColumnStretch(2,1)
+        # The heading on the left, the chat actions on the right. (The model button lives beside Send, under the message box.)
+        header = self.chat_header = QHBoxLayout(); header.setSpacing(10); header.setContentsMargins(0,0,0,0)
         # The button that hides or shows the sidebar sits to the left of the heading.
         self.sidebar_toggle = PaneToggle("left"); self.sidebar_toggle.clicked.connect(lambda: self._toggle_pane("left"))
         self.chat_title = ShrinkableLabel("New Chat"); self.chat_title.setObjectName("title")     # gives up width before the buttons beside it do
         self.title_cell = QHBoxLayout(); self.title_cell.setSpacing(10); self.title_cell.setContentsMargins(0,0,0,0)
         self.title_cell.addWidget(self.sidebar_toggle); self.title_cell.addWidget(self.chat_title)
-        header.addLayout(self.title_cell,0,0,Qt.AlignmentFlag.AlignLeft)
-        # One drop-down button opens the model picker; Eject sits beside it once a model is loaded. The group is always
-        # the same width: with nothing loaded the button takes the room Eject will use.
-        self.model_controls = QWidget(); self.model_controls.setObjectName("sidebarPanel"); self.model_controls.setFixedWidth(MODEL_CONTROLS_WIDTH)
-        models = QHBoxLayout(self.model_controls); models.setContentsMargins(0,0,0,0); models.setSpacing(6)
-        self.model_button = DropdownButton(); self.model_button.clicked.connect(self._open_model_picker)
-        self.eject_button = button("Eject",self._eject_model)
-        self.eject_button.setToolTip("Unload the model and free its memory"); self.eject_button.setAccessibleName("Eject model")
-        self.eject_button.setVisible(False); self.eject_button.setFixedWidth(EJECT_WIDTH)
-        models.addWidget(self.model_button,1); models.addWidget(self.eject_button)
-        header.addWidget(self.model_controls,0,1,Qt.AlignmentFlag.AlignCenter)
+        header.addLayout(self.title_cell,1)                     # takes the spare room, so the actions stay at the right edge
         # Chat actions, top right: Save Chat (temporary chats only) and the ⋯ menu (Rename, Export, Delete).
         self.save_chat_button = button("Save Chat",self._save_temporary_chat)
         self.save_chat_button.setToolTip("Keep this temporary chat: it becomes a normal chat in the sidebar"); self.save_chat_button.setVisible(False)
         self.chat_menu_button = button("\u22ef",self._open_chat_menu); self.chat_menu_button.setObjectName("menuButton")
         self.chat_menu_button.setFixedWidth(42); self.chat_menu_button.setToolTip("Chat options"); self.chat_menu_button.setAccessibleName("Chat options")
         self.chat_menu_button.setCursor(Qt.CursorShape.PointingHandCursor); self.chat_menu_button.setVisible(False)
-        for widget in (self.eject_button,self.save_chat_button,self.chat_menu_button): widget.setFixedHeight(38)
+        for widget in (self.save_chat_button,self.chat_menu_button): widget.setFixedHeight(38)
         # The generation panel's button is the last thing on the right, after the ⋯ menu.
         self.settings_toggle = PaneToggle("right"); self.settings_toggle.clicked.connect(lambda: self._toggle_pane("right"))
         self.generation_toggles = [self.settings_toggle]                   # Compare adds its own (see _add_sidebar_toggles)
         self.chat_actions = QHBoxLayout(); self.chat_actions.setSpacing(10); self.chat_actions.setContentsMargins(0,0,0,0)
         self.chat_actions.addWidget(self.save_chat_button); self.chat_actions.addWidget(self.chat_menu_button); self.chat_actions.addWidget(self.settings_toggle)
-        header.addLayout(self.chat_actions,0,2,Qt.AlignmentFlag.AlignRight); box.addLayout(header)
-        self._header_stacked = False
+        header.addLayout(self.chat_actions); box.addLayout(header)
         self.model_picker = ModelPicker(self); self.model_picker.setGeometry(self.rect())
         self.model_picker.picked.connect(self._load_model)
         self.model_picker.eject_requested.connect(self._eject_model)
@@ -391,7 +378,7 @@ class MainWindow(QMainWindow):
         self.chat_content.addWidget(temporary_empty)
         welcome = QWidget(); outer = QVBoxLayout(welcome); outer.setContentsMargins(20,20,20,20); outer.setSpacing(10)
         self.welcome_title = label("Welcome","welcomeTitle"); self.welcome_title.setAlignment(Qt.AlignmentFlag.AlignCenter); self.welcome_title.setWordWrap(True)
-        self.welcome_hint = label("Choose a model above to get started.","welcomeHint"); self.welcome_hint.setAlignment(Qt.AlignmentFlag.AlignCenter); self.welcome_hint.setWordWrap(True)
+        self.welcome_hint = label("Choose a model below to get started.","welcomeHint"); self.welcome_hint.setAlignment(Qt.AlignmentFlag.AlignCenter); self.welcome_hint.setWordWrap(True)
         outer.addStretch(5); outer.addWidget(self.welcome_title); outer.addWidget(self.welcome_hint); outer.addStretch(6)
         self._greeting, self._welcome_active, self._shown_suggestions = "", False, 0
         self._suggestions, self._suggestion_offset = list(SUGGESTIONS), 0
@@ -403,14 +390,17 @@ class MainWindow(QMainWindow):
         self.response_controls = QWidget(); self.response_controls.setObjectName("responseControls")
         actions = QHBoxLayout(self.response_controls); actions.setContentsMargins(0,0,0,0); actions.setSpacing(6)
         self.send_button = SendStopButton(); self.send_button.clicked.connect(self._send_or_stop); actions.addWidget(self.send_button)   # "Send" until a reply is being written, then "Stop"
-        for widget in (self.eject_button,self.send_button): widget.setProperty("compact",True)
+        self.send_button.setProperty("compact",True)
+        # The model picker's button sits just left of Send, the way the Think button sits at the other end of the row: both are choices about the next reply.
+        self.model_button = DropdownButton(compact=True); self.model_button.clicked.connect(self._open_model_picker)
+        self.model_button.setFixedHeight(self.send_button.sizeHint().height())
         footer = QHBoxLayout(); footer.setSpacing(10)
         self.think_button = ThinkButton(); self.think_button.setChecked(self.preferences.get("thinking",False) is True)
         self.think_button.toggled.connect(lambda _on: self._save_preferences()); self._think_cache = {}
         self.think_button.level_changed.connect(lambda _level: self._save_preferences())      # Medium -> High does not toggle the button
         # Always on screen: the share of the model's context window the chat uses, with the exact count on hover.
-        self.context_label = label("Context 0% Used","composerHint"); self._engine_context = {}
-        footer.addWidget(self.think_button); footer.addWidget(self.context_label); footer.addStretch(1); footer.addWidget(self.response_controls); panel.addLayout(footer)
+        self.context_label = ShrinkableLabel("Context 0% Used"); self.context_label.setObjectName("composerHint"); self._engine_context = {}   # gives up width before the buttons do in a narrow window
+        footer.addWidget(self.think_button); footer.addWidget(self.context_label); footer.addStretch(1); footer.addWidget(self.model_button); footer.addWidget(self.response_controls); panel.addLayout(footer)
         self.suggestion_row = QWidget(); self.suggestion_row.setObjectName("sidebarPanel"); self.suggestion_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row = QHBoxLayout(self.suggestion_row); row.setContentsMargins(0,0,0,0); row.setSpacing(8)
         box.addWidget(self.suggestion_row); box.addWidget(self.composer_panel)
@@ -552,7 +542,6 @@ class MainWindow(QMainWindow):
             if side == "left": toggle.set_open(not hidden)
             keys = {"left": "Ctrl+B", "right": "Ctrl+Shift+B"}[side]
             toggle.setToolTip(f"{'Show' if hidden else 'Hide'} {name} ({keys})"); toggle.setAccessibleName(f"{'Show' if hidden else 'Hide'} {name}")
-        self._layout_header()
 
     def _toggle_pane(self, side):
         if side == "right" and self.pages.currentIndex() not in GENERATION_PAGES: return
@@ -561,35 +550,12 @@ class MainWindow(QMainWindow):
         self.preferences[PANES[side]] = not self.preferences.get(PANES[side])
         self._save_preferences(); self._apply_panes()
 
-    def _header_floor(self):
-        """The narrowest the header can be: the heading and the buttons on one row, the model controls on theirs."""
-        row = self.title_cell.minimumSize().width() + 2 * self.chat_header.horizontalSpacing() + self.chat_actions.sizeHint().width()
-        return max(row, MODEL_CONTROLS_WIDTH)
-
-    def _layout_header(self):
-        """The chat header is one row while it fits: heading on the left, model controls centered, actions on the right.
-        When the page is too narrow for that, the model controls drop to a row of their own below the heading and actions."""
-        header = getattr(self, "chat_header", None)
-        if header is None: return
-        outer = max(self.title_cell.sizeHint().width(), self.chat_actions.sizeHint().width())
-        needed = 2 * outer + MODEL_CONTROLS_WIDTH + 2 * header.horizontalSpacing()        # what centering the controls needs
-        room = self.pages.width() - 2 * PAGE_MARGIN
-        stacked = self._header_stacked
-        if not stacked and room <= needed: stacked = True
-        elif stacked and room > needed + HEADER_HYSTERESIS: stacked = False
-        if stacked == self._header_stacked: return
-        self._header_stacked = stacked
-        header.removeWidget(self.model_controls)
-        if stacked: header.addWidget(self.model_controls,1,0,1,3,Qt.AlignmentFlag.AlignHCenter)
-        else: header.addWidget(self.model_controls,0,1,Qt.AlignmentFlag.AlignCenter)
-
     def _update_chat_actions(self):
         """The ⋯ menu and Save Chat only make sense once a chat has messages; Save Chat only for temporary chats."""
         chat = self.current_chat
         has_messages = bool(chat and chat.get("messages"))
         self.chat_menu_button.setVisible(has_messages)
         self.save_chat_button.setVisible(has_messages and bool(chat.get("temporary")))
-        self._layout_header()
 
     def sampling(self):
         return {"temperature":self.temperature.value(),"top_p":self.top_p.value(),"top_k":self.top_k.value(),
@@ -661,23 +627,19 @@ class MainWindow(QMainWindow):
         return entries
 
     def _refresh_model_ui(self):
-        """Bring the header button, Eject and the picker's list in line with what is loaded or loading."""
+        """Bring the model button and the picker's list in line with what is loaded or loading."""
         loaded, loading = self.active_model, self._loading_model
         if loading: self.model_button.set_label(f"Loading {self._model_name(loading)}\u2026")
         elif loaded: self.model_button.set_label(self._model_name(loaded))
-        else: self.model_button.set_label("No Model Loaded, Pick one to use", placeholder=True)
-        self.eject_button.setVisible(bool(loaded or loading))
-        self.eject_button.setText("Cancel" if loading else "Eject")
-        self.eject_button.setToolTip("Stop loading this model" if loading else "Unload the model and free its memory")
-        self.model_picker.set_models(self._model_entries(), loaded, can_eject=self._can_eject())
-        self.eject_button.setEnabled(bool(loading) or self._can_eject())
+        else: self.model_button.set_label("Select a model", placeholder=True)
+        self.model_picker.set_models(self._model_entries(), loaded, can_eject=self._can_eject(), loading=bool(loading))
         self._update_welcome()
 
     def _can_eject(self):
         return bool(self.engine.loaded_model) and not (self._busy or self.engine.busy) and not self.training_active
 
     def _open_model_picker(self):
-        if self._busy or self.training_active: return
+        if (self._busy and not self._loading_model) or self.training_active: return      # while a model loads the picker opens to offer Cancel
         self._refresh_model_ui()
         self.model_picker.open()
 
@@ -755,7 +717,7 @@ class MainWindow(QMainWindow):
         return friendly(path) if backend_kind(path) == "trance" else Path(path).stem
 
     def _eject_model(self):
-        if self._loading_model:                      # while a model is loading the button reads Cancel
+        if self._loading_model:                      # while a model is loading the picker's button reads Cancel loading
             self.engine.cancel(); return
         if not self._can_eject(): return
         name = self._model_name(self.engine.loaded_model)
@@ -763,8 +725,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Ejected {name}; its memory is free")
 
     def _update_eject(self):
-        self.eject_button.setEnabled(bool(self._loading_model) or self._can_eject())
-        self.model_picker.eject_button.setEnabled(self._can_eject())
+        self.model_picker.eject_button.setEnabled(bool(self._loading_model) or self._can_eject())
 
     def _model_unloaded(self):
         self._update_eject(); self._update_status(); self._active_model_changed()
@@ -856,7 +817,7 @@ class MainWindow(QMainWindow):
         self.chat_list.blockSignals(True); self.chat_list.clear()
         for chat in self.chats:
             item = QListWidgetItem(chat.get("title","Conversation")); item.setToolTip(chat.get("title","Conversation"))
-            item.setData(Qt.ItemDataRole.UserRole,chat["id"]); self.chat_list.addItem(item)
+            item.setData(Qt.ItemDataRole.UserRole,chat["id"]); item.setData(REPLYING_ROLE, chat["id"] == self._replying_chat_id()); self.chat_list.addItem(item)
         index = next((i for i,c in enumerate(self.chats) if c["id"]==active),-1)
         self.chat_list.setCurrentRow(index); self.chat_list.blockSignals(False)
         self.chat_list.verticalScrollBar().setValue(scroll)
@@ -946,16 +907,63 @@ class MainWindow(QMainWindow):
         if bool(seg.property("running")) != running or seg.text() != ("Train \u25cf" if running else "Train"):
             seg.setText("Train \u25cf" if running else "Train"); seg.setProperty("running", running); self._repolish(seg)
 
+    def _navigation_locked(self):
+        """Whether opening another chat has to wait. A reply being written into a saved chat does not stop you looking at
+        other chats: it carries on where it is. (A temporary chat is only in memory, so leaving it would lose the reply.)
+        Loading a model or running a comparison still keep the open chat as it is."""
+        if not (self.engine.busy or self._busy): return False
+        return not (self.operation == "chat" and self.reply_chat is not None and not self.reply_chat.get("temporary"))
+
+    def _viewing_reply(self):
+        """Whether the open chat is the one a reply is being written into."""
+        return self.reply_chat is not None and self.current_chat is self.reply_chat
+
+    def _actions_locked(self):
+        """Edit, Branch and Delete on messages wait only while the reply they could disturb is being written: other chats are free."""
+        if not (self.engine.busy or self._busy): return False
+        return not (self.operation == "chat" and self.reply_chat is not None and not self._viewing_reply())
+
     def _new_chat(self, *, temporary=False, force=False):
-        if (self.engine.busy or self._busy) and not force:
+        if self._navigation_locked() and not force:
             self.statusBar().showMessage("Stop the current response before starting a new conversation"); return
         chat = new_chat(self.active_model)
         if temporary: chat.update(temporary=True,title="Temporary chat")
         self.current_chat=chat
         self._display_chat()
 
+    def _swap_draft(self):
+        """Put away what was typed in the chat that was open and bring back what was typed in the one that is open now."""
+        previous, text = self._draft_chat_id, self.composer.toPlainText()
+        if previous is not None:
+            if text.strip(): self._drafts[previous] = text
+            else: self._drafts.pop(previous, None)
+        self._draft_chat_id = self.current_chat["id"] if self.current_chat else None
+        self.composer.setPlainText(self._drafts.pop(self._draft_chat_id, "") if self._draft_chat_id else "")
+        self.composer.moveCursor(QTextCursor.MoveOperation.End)
+
+    def _update_composer_hint(self):
+        generating = self._busy and self.operation == "chat" and self.reply_chat is not None
+        if not generating: text = "Enter a Message\u2026"
+        elif self._viewing_reply(): text = "Stop the response to send a message\u2026"
+        else: text = f"Stop the response in \u201c{self._reply_title()}\u201d to send a message\u2026"
+        self.composer.setPlaceholderText(text)
+
+    def _reply_title(self):
+        title = (self.reply_chat or {}).get("title") or "Conversation"
+        return title if len(title) <= 28 else title[:27] + "\u2026"
+
+    def _refresh_reply_marks(self):
+        """Everything that depends on which chat is open while a reply is being written into one of them."""
+        self.transcript.set_actions_locked(self._actions_locked())
+        self._update_composer_hint()
+        replying = self._replying_chat_id()
+        for row in range(self.chat_list.count()):
+            item = self.chat_list.item(row); item.setData(REPLYING_ROLE, replying is not None and item.data(Qt.ItemDataRole.UserRole) == replying)
+        self.chat_list.viewport().update()
+
     def _display_chat(self):
-        self._refresh_chats(); self.composer.clear()
+        self._refresh_chats(); self._swap_draft()
+        self._refresh_reply_marks()
         self.transcript.follow_end()                  # opening a chat shows its latest messages
         self.transcript.render(self.current_chat.get("messages",[]))
         self._show_chat_content()
@@ -1020,7 +1028,7 @@ class MainWindow(QMainWindow):
         if hint is None: return
         model = self.active_model
         if self._loading_model: text = "Loading the model\u2026"
-        elif not model: text = "Choose a model above to get started."
+        elif not model: text = "Choose a model below to get started."
         elif backend_kind(model) == "gguf" and self.runtimes.resolve() is None:
             text = "This model needs the llama.cpp runtime. Install it in More \u2192 Runtimes."
         else: text = ""
@@ -1105,7 +1113,7 @@ class MainWindow(QMainWindow):
 
     def _replying_chat_id(self):
         """The id of the chat a reply is being written into right now, or None. That chat cannot be deleted until the reply is done."""
-        if self._busy and self.operation == "chat" and self.current_chat: return self.current_chat["id"]
+        if self._busy and self.operation == "chat" and self.reply_chat is not None: return self.reply_chat["id"]
         return None
 
     def _chat_by_id(self, chat_id):
@@ -1140,6 +1148,8 @@ class MainWindow(QMainWindow):
         if not self._save_chats():
             self.chats.insert(index,deleted)
             return
+        self._drafts.pop(chat_id, None)
+        if self._draft_chat_id == chat_id: self._draft_chat_id = None
         if self.current_chat and self.current_chat["id"] == chat_id:
             if self.chats: self._select_chat(min(index,len(self.chats)-1),force=True)
             else: self._new_chat(force=True)
@@ -1149,7 +1159,7 @@ class MainWindow(QMainWindow):
 
     def _message_action(self, action, index):
         chat = self.current_chat
-        if not chat or self.engine.busy or self._busy: return           # these wait until the reply being written has finished
+        if not chat or self._actions_locked(): return                   # in the chat a reply is being written into, these wait until it has finished
         messages = chat["messages"]
         if not 0 <= index < len(messages) or messages[index].get("role") not in ("user", "assistant"): return
         if action == "edit": self.edit_prompt.ask(chat["id"], index, messages[index].get("content",""), yours=messages[index]["role"] == "user")
@@ -1239,7 +1249,7 @@ class MainWindow(QMainWindow):
 
     def _select_chat(self,index,*,force=False):
         if index < 0 or index >= len(self.chats): return
-        if (self.engine.busy or self._busy) and not force:
+        if self._navigation_locked() and not force:
             self._refresh_chats(); return
         self.current_chat = self.chats[index]       # opening a chat never swaps the loaded model; it keeps chatting with it
         self._display_chat()
@@ -1262,12 +1272,14 @@ class MainWindow(QMainWindow):
         self.send_button.set_mode("stop" if generating else "send")      # one button: Stop while a reply is written, Send otherwise
         self.send_button.setEnabled(generating or enabled); self.compare_run.setEnabled(enabled)
         self.compare_stop.setEnabled(busy and self.operation=="compare")
-        self.transcript.set_actions_locked(busy)
-        for widget in (self.new_chat_button,self.temporary_chat_button): widget.setEnabled(not busy)       # the search box stays live: finding a chat to rename, copy or delete does not open it
-        self.chat_list.set_selection_locked(busy)         # not disabled: each chat's ⋯ menu must keep working while a reply is written
+        if not busy and self.operation != "chat": self.reply_chat = None
+        locked = self._navigation_locked()
+        for widget in (self.new_chat_button,self.temporary_chat_button): widget.setEnabled(not locked)     # other chats can be opened while a reply is written; the search box and each ⋯ menu stay live too
+        self.chat_list.set_selection_locked(locked)       # not disabled: each chat's ⋯ menu must keep working while a reply is written
         self.composer.setReadOnly(self.training_active)       # typing ahead is fine while a reply is written or a model loads; sending waits (see _send_chat)
-        self.composer.setPlaceholderText("Stop the response to send a message\u2026" if generating else "Enter a Message\u2026")
-        for widget in (self.model_button,self.compare_a,self.compare_b,self.compare_prompt,self.temperature,self.top_p,self.top_k,self.max_tokens,self.seed):
+        self._refresh_reply_marks()
+        self.model_button.setEnabled(enabled or bool(self._loading_model))       # a loading model can still be cancelled from the picker it opens
+        for widget in (self.compare_a,self.compare_b,self.compare_prompt,self.temperature,self.top_p,self.top_k,self.max_tokens,self.seed):
             widget.setEnabled(enabled)
         self.train_start.setEnabled(not busy and not self.training_active)
         self._update_eject(); self._update_status(); self._refresh_model_ui()
@@ -1297,11 +1309,13 @@ class MainWindow(QMainWindow):
         if self.training_active: return
         if self.engine.busy or self._busy:           # what was typed stays in the box until the reply is stopped or done
             if self.composer.toPlainText().strip():
-                self.statusBar().showMessage({"chat": "Stop the current response to send a new message", "load": "Wait for the model to finish loading"}.get(self.operation, "Wait for the current task to finish"))
+                if self.operation == "chat" and self.reply_chat is not None and not self._viewing_reply(): note = f"Stop the response in \u201c{self._reply_title()}\u201d to send a message here"
+                else: note = {"chat": "Stop the current response to send a new message", "load": "Wait for the model to finish loading"}.get(self.operation, "Wait for the current task to finish")
+                self.statusBar().showMessage(note)
             return
         text = self.composer.toPlainText().strip(); model = self.active_model
         if not text: return
-        if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button at the top"); return
+        if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
         prompt = prompt_messages(self.current_chat["messages"], text)
         self.current_chat["model"]=model
         settings = self._generation_settings(model)
@@ -1309,7 +1323,8 @@ class MainWindow(QMainWindow):
         if self.current_chat["title"]=="New conversation": self.current_chat["title"]=" ".join(text.split())[:45]
         if not self.current_chat.get("temporary") and not any(c["id"]==self.current_chat["id"] for c in self.chats):
             self.chats.insert(0,self.current_chat)
-        self._refresh_chats(); self._save_chats(); self.composer.clear(); self.operation="chat"
+        self.composer.clear(); self._drafts.pop(self.current_chat["id"], None); self.operation="chat"; self.reply_chat=self.current_chat
+        self._refresh_chats(); self._save_chats()
         self._show_page(0)
         self._show_chat_content()
         self.transcript.follow_end(); self.transcript.render(self.current_chat["messages"]); self._set_busy(True)   # sending jumps to the reply
@@ -1341,13 +1356,14 @@ class MainWindow(QMainWindow):
         self.engine.generate(model,[{"role":"user","content":self.comparison["prompt"]}],settings)
 
     def _active_message(self):
-        if self.operation=="chat": return self.current_chat["messages"][-1]
+        if self.operation=="chat": return self.reply_chat["messages"][-1] if self.reply_chat is not None else None
         if self.operation=="compare": return self.comparison["responses"][self.compare_index]
         return None
 
     def _render_active(self):
         self._render_timer.stop(); self._last_render = time.monotonic()
-        if self.operation=="chat": self.transcript.render(self.current_chat["messages"])
+        if self.operation=="chat":
+            if self._viewing_reply(): self.transcript.render(self.current_chat["messages"])     # another chat is open: it is drawn when this one is opened again
         elif self.operation=="compare": self.compare_views[self.compare_index].render([self._active_message()])
 
     def _request_render(self):
@@ -1394,6 +1410,7 @@ class MainWindow(QMainWindow):
             if self.operation=="chat": self._update_context()
         message["note"]=(f"{speed:,.1f} tok/s · " if speed else "")+f"{tokens:,} tokens · {elapsed:.1f}s" + (" · stopped" if reason=="cancelled" else (" · response limit reached" if message.get("token_limit") else " · context window full") if reason=="length" else "")
         self._render_active()
+        away = self.reply_chat if self.operation=="chat" and not self._viewing_reply() else None      # the reply was for a chat that is not the open one
         if self.operation=="chat": self._save_chats()
         elif self.compare_index==0 and not self.compare_cancelled and reason!="cancelled":
             self.compare_index=1; self.comparison["responses"][1]["status"]="generating"
@@ -1401,6 +1418,7 @@ class MainWindow(QMainWindow):
         elif self.operation=="compare":
             self._save_comparison()
         self.operation=None; self._set_busy(False); self.statusBar().showMessage("Response stopped" if reason=="cancelled" else "Ready")
+        if away is not None: self.statusBar().showMessage(f"{'Stopped replying' if reason=='cancelled' else 'Finished replying'} in \u201c{away.get('title') or 'Conversation'}\u201d")
 
     def _failed(self,error):
         message=self._active_message()

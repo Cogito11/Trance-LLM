@@ -6,6 +6,7 @@ import copy
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QUrl
 from PySide6.QtTest import QTest
@@ -84,11 +85,10 @@ class ChatActionsWhileReplyingTests(ReplyingCase):
         self.assertEqual(w.chats[0]["messages"][-1]["content"], "what next?", "the copy is not touched when the reply finishes")
         self.assertEqual(read_json(self.state / "chats.json")[1]["messages"][-1]["content"], "half an answer")
 
-    def test_the_chat_search_keeps_working_and_rows_still_do_not_open_other_chats(self):
+    def test_the_chat_search_keeps_working_mid_reply(self):
         w = self.replying([saved_chat("Open", 1), saved_chat("Needle", 1)])
         self.assertTrue(w.chat_search.isEnabled()); w.chat_search.setText("needle"); self.settle()
         self.assertEqual([w.chat_list.item(i).isHidden() for i in range(2)], [True, False])
-        w._select_chat(1); self.assertIs(w.current_chat, w.chats[0], "the open chat does not change mid-reply")
 
     def test_deleting_the_open_chat_while_a_model_loads_still_opens_another_chat(self):
         w = self.window([saved_chat("Open", 1), saved_chat("Other", 1)])
@@ -98,6 +98,87 @@ class ChatActionsWhileReplyingTests(ReplyingCase):
             w._delete_chat(w.current_chat["id"])
             self.assertEqual(w.current_chat["title"], "Other"); self.assertEqual(self.saved_titles(), ["Other"])
         w.operation = None; w._set_busy(False)
+
+
+class ViewingOtherChatsTests(ReplyingCase):
+    def test_another_chat_can_be_opened_while_the_reply_carries_on_in_its_own_chat(self):
+        w = self.replying([saved_chat("Writing", 1), saved_chat("Reading", 2)])
+        writing, reading = w.chats; w._delta("first words ")
+        self.assertFalse(w.chat_list.selection_locked()); self.assertTrue(w.new_chat_button.isEnabled())
+        w._select_chat(1)
+        self.assertIs(w.current_chat, reading); self.assertIs(w.reply_chat, writing); self.assertTrue(w._busy)
+        self.assertIn("question 2", w.transcript.toPlainText()); self.assertNotIn("first words", w.transcript.toPlainText())
+        w._delta("more words"); self.assertEqual(writing["messages"][-1]["content"], "first words more words", "the text lands in the chat it is for")
+        self.assertEqual(len(reading["messages"]), 4, "and nothing leaks into the chat that is open")
+        w._select_chat(0); self.settle()
+        self.assertIs(w.current_chat, writing); self.assertIn("first words more words", w.transcript.toPlainText())
+
+    def test_a_reply_that_finishes_while_another_chat_is_open_is_saved_in_its_own_chat(self):
+        w = self.replying([saved_chat("Writing", 1), saved_chat("Reading", 1)])
+        writing, reading = w.chats; w._select_chat(1); w._delta("the whole answer")
+        before = copy.deepcopy(reading["messages"])
+        w._finished({"reason": "stop", "generated_tokens": 3, "elapsed_seconds": 1.0})
+        self.assertFalse(w._busy); self.assertIsNone(w.reply_chat); self.assertIs(w.current_chat, reading)
+        self.assertEqual((writing["messages"][-1]["content"], writing["messages"][-1]["status"]), ("the whole answer", "complete"))
+        self.assertEqual(reading["messages"], before); self.assertIn("Finished replying in", w.statusBar().currentMessage()); self.assertIn("Writing", w.statusBar().currentMessage())
+        self.assertEqual(read_json(self.state / "chats.json")[0]["messages"][-1]["content"], "the whole answer")
+        self.assertEqual(w.composer.placeholderText(), "Enter a Message\u2026")
+
+    def test_nothing_can_be_sent_from_another_chat_until_the_reply_is_stopped(self):
+        w = self.replying([saved_chat("Writing", 1), saved_chat("Reading", 1)])
+        w._select_chat(1); QTest.keyClicks(w.composer, "a question for this chat")
+        self.assertFalse(w.composer.isReadOnly()); self.assertIn("Stop the response in \u201cWriting\u201d", w.composer.placeholderText())
+        QTest.keyClick(w.composer, Qt.Key.Key_Return)
+        self.mock_generate.assert_called_once(); self.assertEqual(len(w.chats[1]["messages"]), 2); self.assertEqual(w.composer.toPlainText(), "a question for this chat")
+        self.assertIn("Stop the response in \u201cWriting\u201d to send a message here", w.statusBar().currentMessage())
+        self.assertEqual(w.send_button.mode(), "stop")
+        with patch.object(w.engine, "cancel") as cancel:
+            w.send_button.click()                                # the button reads Stop: it stops the reply that is being written, in the other chat
+        cancel.assert_called_once()
+
+    def test_the_draft_in_each_chat_is_kept_while_another_chat_is_open(self):
+        w = self.replying([saved_chat("Writing", 1), saved_chat("Reading", 1)])
+        QTest.keyClicks(w.composer, "draft for writing"); w._select_chat(1)
+        self.assertEqual(w.composer.toPlainText(), "", "the other chat starts with its own empty box")
+        QTest.keyClicks(w.composer, "draft for reading"); w._select_chat(0)
+        self.assertEqual(w.composer.toPlainText(), "draft for writing"); w._select_chat(1)
+        self.assertEqual(w.composer.toPlainText(), "draft for reading")
+
+    def test_messages_in_another_chat_can_be_branched_and_deleted_but_the_reply_chat_stays_locked(self):
+        w = self.replying([saved_chat("Writing", 1), saved_chat("Reading", 2)])
+        writing, reading = w.chats
+        self.assertTrue(w.transcript._locked, "in the chat being written into, the buttons wait")
+        w._message_action("delete", 0); self.assertEqual(len(writing["messages"]), 4)
+        w._select_chat(1); self.assertFalse(w.transcript._locked)
+        w._message_action("delete", 1); self.assertEqual(len(reading["messages"]), 3)
+        w._message_action("branch", 0); self.assertTrue(w.current_chat["title"].endswith("(branch)")); self.assertTrue(w._busy)
+        self.assertIs(w.reply_chat, writing); self.assertEqual(len(writing["messages"]), 4)
+
+    def test_the_chat_being_written_into_is_marked_in_the_sidebar_until_it_is_done(self):
+        from gui.widgets import REPLYING_ROLE
+        w = self.replying([saved_chat("Writing", 1), saved_chat("Reading", 1)])
+        marks = lambda: [w.chat_list.item(i).data(REPLYING_ROLE) for i in range(w.chat_list.count())]
+        self.assertEqual(marks(), [True, False]); w._select_chat(1); self.assertEqual(marks(), [True, False], "the mark stays on the chat the reply is for")
+        w._finished({"reason": "stop", "generated_tokens": 1, "elapsed_seconds": 0.1}); self.assertEqual(marks(), [False, False])
+
+    def test_a_reply_in_a_temporary_chat_keeps_the_view_where_it_is_because_leaving_would_lose_it(self):
+        w = self.window([saved_chat("Saved", 1)])
+        w.engine.loaded_model = "/unused-cpu-model.bin"; w._active_model_changed()
+        w._new_chat(temporary=True); w.composer.setPlainText("private question"); w._send_chat()
+        self.assertTrue(w.chat_list.selection_locked()); self.assertFalse(w.new_chat_button.isEnabled())
+        temporary = w.current_chat; w._select_chat(0); self.assertIs(w.current_chat, temporary)
+
+    def test_a_new_chat_can_be_opened_mid_reply_but_nothing_can_be_sent_in_it(self):
+        w = self.replying([saved_chat("Writing", 1)])
+        writing = w.current_chat; w.new_chat_button.click()
+        self.assertIsNot(w.current_chat, writing); self.assertEqual(w.current_chat["messages"], [])
+        w.composer.setPlainText("hello"); w._send_chat(); self.mock_generate.assert_called_once(); self.assertEqual(w.current_chat["messages"], [])
+        self.assertIs(w.reply_chat, writing)
+
+    def test_deleting_the_chat_a_reply_is_going_into_stays_refused_from_another_chat(self):
+        w = self.replying([saved_chat("Writing", 1), saved_chat("Reading", 1)])
+        writing_id = w.chats[0]["id"]; w._select_chat(1); w._delete_chat(writing_id)
+        self.assertEqual(self.saved_titles(), ["Writing", "Reading"]); self.assertIn("Stop the current response", w.statusBar().currentMessage())
 
 
 class TypingWhileReplyingTests(ReplyingCase):

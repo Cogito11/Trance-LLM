@@ -263,48 +263,44 @@ class WindowCase(AppCase):
 
 
 class PickerAndLoadingTests(WindowCase):
-    def test_the_header_button_says_no_model_loaded_until_one_is_loaded(self):
+    def test_the_model_button_says_select_a_model_until_one_is_loaded(self):
         w = self.window()
-        self.assertEqual(w.model_button.label(), "No Model Loaded, Pick one to use")
-        self.assertFalse(w.eject_button.isVisibleTo(w))
-        x = lambda widget: widget.mapTo(w, widget.rect().topLeft()).x()
+        self.assertEqual(w.model_button.label(), "Select a model")
+        self.assertFalse(w.model_picker.eject_button.isEnabled())
         y = lambda widget: widget.mapTo(w, widget.rect().center()).y()
-        self.assertGreater(x(w.model_button), x(w.chat_title))                                   # in the same top row as the large heading
-        self.assertLess(abs(y(w.model_button) - y(w.chat_title)), 20)
+        self.assertGreater(y(w.model_button), y(w.chat_title) + 300)                             # down by the message box, not up in the heading row
+        self.assertLess(abs(y(w.model_button) - y(w.think_button)), 20)                          # in the same row as the Think button
 
-    def test_the_model_controls_are_centered_in_the_top_bar_and_never_change_size(self):
+    def test_the_model_button_sits_just_left_of_send_and_matches_its_height(self):
         w = self.window(); w.resize(1400, 800); self.app.processEvents()
-        bar = w.pages.currentWidget()
-        def measure():
-            self.app.processEvents()
-            left = w.model_controls.mapTo(bar, w.model_controls.rect().topLeft()).x()
-            return w.model_controls.width(), left + w.model_controls.width() / 2 - bar.width() / 2
-        states = [measure()]                                                                      # nothing loaded: the button fills the group
-        for path in (self.trance[1]["path"], self.gguf[0]["path"]):
-            w.engine.loaded_model = path; w._active_model_changed(); states.append(measure())     # loaded: button + Eject
-        long = dict(self.gguf[0], title="An Extraordinarily Long Model Name " * 4)
-        w.models[:] = [long]; w.engine.loaded_model = long["path"]; w._active_model_changed(); states.append(measure())
-        self.show_chat(w, self.chat_with(w, temporary=True, title="Temporary chat")); states.append(measure())
-        self.assertEqual({width for width, _ in states}, {280})                                   # one consistent size throughout
-        for _, offset in states: self.assertLessEqual(abs(offset), 8)                             # and in the middle of the bar
-        self.assertLess(w.model_button.width() + w.eject_button.width() + 6, 281)
+        header = w.pages.currentWidget().layout().itemAt(0).layout()
+        self.assertTrue(w.composer_panel.isAncestorOf(w.model_button)); self.assertFalse(w.model_button.parent() is w.chat_title.parent())
+        left = lambda widget: widget.mapTo(w, widget.rect().topLeft()).x()
+        for path in (None, self.trance[1]["path"], self.gguf[0]["path"]):
+            w.engine.loaded_model = path; w._active_model_changed(); self.app.processEvents()
+            self.assertEqual(left(w.send_button) - (left(w.model_button) + w.model_button.width()), 10, "right beside Send")
+            self.assertEqual(w.model_button.height(), w.send_button.height())
+            centre = lambda widget: widget.mapTo(w, widget.rect().center()).y()
+            self.assertLessEqual(abs(centre(w.model_button) - centre(w.send_button)), 1)
+            self.assertEqual(w.model_button.isVisibleTo(w), True)
 
-    def test_a_loaded_model_shows_its_name_beside_a_separate_eject_button(self):
+    def test_a_loaded_model_shows_its_name_on_the_button_and_the_header_has_no_eject(self):
         w = self.window()
         w.engine.loaded_model = self.trance[1]["path"]; w._active_model_changed()
         self.assertEqual(w.model_button.label(), "Trance 1.2")
-        self.assertTrue(w.eject_button.isVisibleTo(w)); self.assertEqual(w.eject_button.text(), "Eject")
-        self.assertIsNot(w.eject_button, w.model_button)
+        self.assertFalse(hasattr(w, "eject_button"), "ejecting lives in the picker now")
         w.engine.loaded_model = self.gguf[0]["path"]; w._active_model_changed()
         self.assertEqual(w.model_button.label(), "Qwen Tiny")
 
-    def test_a_long_model_name_is_elided_instead_of_widening_the_header(self):
+    def test_a_long_model_name_is_elided_instead_of_widening_the_footer(self):
         w = self.window(); w.resize(1160, 700)
         long = dict(self.gguf[0], title="An Extraordinarily Long Model Name " * 4)
         w.models[:] = [long]; w.engine.loaded_model = long["path"]; w._active_model_changed()
         self.app.processEvents()
-        self.assertLessEqual(w.model_controls.width(), 460)
+        self.assertLessEqual(w.model_button.width(), w.model_button.COMPACT_MAX)
         self.assertLess(w.model_button.width(), w.model_button.sizeHint().width())
+        left = lambda widget: widget.mapTo(w, widget.rect().topLeft()).x()
+        self.assertLessEqual(left(w.model_button) + w.model_button.width(), left(w.send_button))     # it never runs into Send
 
     def test_the_picker_lists_the_loaded_model_first_and_search_narrows_it(self):
         w = self.window()
@@ -330,8 +326,8 @@ class PickerAndLoadingTests(WindowCase):
             load.assert_called_once_with(self.trance[0]["path"])
         self.assertFalse(w.model_picker.isVisible())
         self.assertEqual(w.model_button.label(), "Loading Trance 1.1\u2026")
-        self.assertEqual((w.eject_button.text(), w.eject_button.isEnabled()), ("Cancel", True))   # a slow load can be abandoned
-        self.assertFalse(w.model_button.isEnabled()); self.assertFalse(w.send_button.isEnabled())
+        self.assertEqual((w.model_picker.eject_button.text(), w.model_picker.eject_button.isEnabled()), ("Cancel loading", True))   # a slow load can be abandoned
+        self.assertTrue(w.model_button.isEnabled(), "so the model button still opens the picker"); self.assertFalse(w.send_button.isEnabled())
         self.assertEqual(w.status_title.text(), "Loading model\u2026")
         self.assertEqual(w.welcome_hint.text(), "Loading the model\u2026")
         self.assertFalse(w.composer.isReadOnly())                                             # typing ahead is fine
@@ -367,13 +363,13 @@ class PickerAndLoadingTests(WindowCase):
         self.assertFalse(w.model_button.isEnabled())
         w._set_busy(False); w.training_active = True; w._open_model_picker(); self.assertFalse(w.model_picker.isVisible())
 
-    def test_eject_in_the_picker_matches_the_header_button(self):
+    def test_eject_in_the_picker_unloads_the_model(self):
         w = self.window(); w.engine.loaded_model = self.trance[0]["path"]; w._active_model_changed()
         w._open_model_picker(); self.assertTrue(w.model_picker.eject_button.isEnabled())
         with patch.object(w.engine, "release", wraps=w.engine.release) as release:
             QTest.mouseClick(w.model_picker.eject_button, Qt.MouseButton.LeftButton)
             release.assert_called_once()
-        self.assertEqual(w.model_button.label(), "No Model Loaded, Pick one to use")
+        self.assertEqual(w.model_button.label(), "Select a model")
         self.assertTrue(w.model_picker.isVisible())                                           # stays open to pick another
         self.assertFalse(w.model_picker.eject_button.isEnabled()); self.assertEqual(w.model_picker.visible_paths()[0], self.trance[0]["path"])
 
@@ -402,35 +398,47 @@ class PickerAndLoadingTests(WindowCase):
         with patch.object(w.engine, "load"):
             w._load_model(self.trance[0]["path"])
         w._failed("Cannot load model")
-        self.assertEqual(w.model_button.label(), "No Model Loaded, Pick one to use")
-        self.assertTrue(w.model_button.isEnabled()); self.assertFalse(w.eject_button.isVisibleTo(w))
+        self.assertEqual(w.model_button.label(), "Select a model")
+        self.assertTrue(w.model_button.isEnabled()); self.assertFalse(w.model_picker.eject_button.isEnabled())
         self.assertEqual(w.statusBar().currentMessage(), "Cannot load model"); self.assertIsNone(w.operation)
 
     def test_cancelling_a_load_goes_back_to_nothing_loaded(self):
         w = self.window()
         with patch.object(w.engine, "load"), patch.object(w.engine, "cancel") as cancel:
             w._load_model(self.trance[0]["path"])
-            QTest.mouseClick(w.eject_button, Qt.MouseButton.LeftButton)
+            QTest.mouseClick(w.model_button, Qt.MouseButton.LeftButton)                      # the model button still opens the picker mid-load
+            self.assertTrue(w.model_picker.isVisible())
+            self.assertEqual((w.model_picker.eject_button.text(), w.model_picker.eject_button.isEnabled()), ("Cancel loading", True))
+            self.assertFalse(w.model_picker.list.isEnabled(), "another model cannot be picked until this one has loaded or been cancelled")
+            QTest.mouseClick(w.model_picker.eject_button, Qt.MouseButton.LeftButton)
             cancel.assert_called_once()
         w._finished({"reason": "cancelled", "generated_tokens": 0, "elapsed_seconds": 0})       # what the engine reports
-        self.assertEqual((w.model_button.label(), w._busy, w.operation), ("No Model Loaded, Pick one to use", False, None))
+        self.assertEqual((w.model_button.label(), w._busy, w.operation), ("Select a model", False, None))
+        self.assertEqual((w.model_picker.eject_button.text(), w.model_picker.list.isEnabled()), ("Eject", True))
         self.assertIn("cancelled", w.statusBar().currentMessage())
 
     def test_training_unloads_the_model_and_the_button_follows(self):
         w = self.window(); w.engine.trance.loaded.emit({"model": self.trance[0]["path"], "parameters": 1})
         self.assertEqual(w.model_button.label(), "Trance 1.1")
         w.engine.release()
-        self.assertEqual(w.model_button.label(), "No Model Loaded, Pick one to use")
+        self.assertEqual(w.model_button.label(), "Select a model")
 
-    def test_the_header_fits_in_the_tightest_state_at_the_minimum_window_width(self):
+    def test_the_header_and_footer_fit_in_the_tightest_state_at_the_minimum_window_width(self):
         w = self.window(); w.resize(w.minimumWidth(), w.minimumHeight())
-        w.engine.loaded_model = self.trance[1]["path"]; w._active_model_changed()
+        long = dict(self.gguf[0], title="An Extraordinarily Long Model Name " * 4)
+        w.models[:] = [long]; w.engine.loaded_model = long["path"]; w._active_model_changed()
         self.show_chat(w, self.chat_with(w, temporary=True, title="Temporary chat"))
         self.app.processEvents()
         header = w.pages.currentWidget().layout().itemAt(0).layout()
-        self.assertTrue(w.save_chat_button.isVisibleTo(w) and w.chat_menu_button.isVisibleTo(w) and w.eject_button.isVisibleTo(w))
+        self.assertTrue(w.save_chat_button.isVisibleTo(w) and w.chat_menu_button.isVisibleTo(w))
         self.assertLessEqual(header.minimumSize().width(), w.pages.currentWidget().width() - 60)
         self.assertGreaterEqual(w.chat_title.width(), w.chat_title.minimumSizeHint().width())   # the heading is shortened with an ellipsis before anything is pushed off the row
+        from PySide6.QtWidgets import QScrollBar
+        sideways = [b.maximum() for b in w.findChildren(QScrollBar) if b.isVisible() and b.orientation() == Qt.Orientation.Horizontal and b.parent().parent().objectName() == "pageScroll"]
+        self.assertEqual(sideways, [], "the page itself does not overflow sideways: the footer fits")
+        left = lambda widget: widget.mapTo(w, widget.rect().topLeft()).x()
+        for a, b in ((w.think_button, w.context_label), (w.context_label, w.model_button), (w.model_button, w.send_button)):
+            self.assertLessEqual(left(a) + a.width(), left(b), "the footer's controls do not overlap")
 
 
 class WithFakeProcessesTests(WindowCase):
@@ -438,7 +446,7 @@ class WithFakeProcessesTests(WindowCase):
 
     def test_picking_models_through_the_window_swaps_them_one_at_a_time(self):
         w = self.window()
-        self.assertEqual(w.model_button.label(), "No Model Loaded, Pick one to use")
+        self.assertEqual(w.model_button.label(), "Select a model")
         for path, label in ((self.gguf[0]["path"], "Qwen Tiny"), (self.trance[1]["path"], "Trance 1.2"),
                             (self.gguf[1]["path"], "Llama Tiny"), (self.trance[0]["path"], "Trance 1.1")):
             w._open_model_picker()
@@ -446,10 +454,10 @@ class WithFakeProcessesTests(WindowCase):
             self.assertTrue(w._busy and w.model_button.label().startswith("Loading"))
             self.idle(w)
             self.assertEqual((w.model_button.label(), w.active_model), (label, path))
-            self.assertTrue(w.eject_button.isVisibleTo(w) and w.eject_button.isEnabled())
+            self.assertTrue(w.model_picker.eject_button.isEnabled())
             self.assertEqual(count_processes("[f]ake_engine.py engine") + count_processes("[f]ake_llama_server.py"), 1)
-        QTest.mouseClick(w.eject_button, Qt.MouseButton.LeftButton)
-        self.assertEqual(w.model_button.label(), "No Model Loaded, Pick one to use")
+        w._open_model_picker(); QTest.mouseClick(w.model_picker.eject_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(w.model_button.label(), "Select a model")
         self.assertEqual(count_processes("[f]ake_engine.py engine") + count_processes("[f]ake_llama_server.py"), 0)
 
     def test_chatting_uses_the_loaded_model_and_closing_the_window_frees_it(self):
@@ -492,7 +500,7 @@ class DefaultModelTests(WindowCase):
         with patch("gui.engine.EngineClient.load") as load, patch("gui.backends.llama_server.LlamaServerBackend.load") as llama:
             w = self.window({"default_model": ""}); QTest.qWait(50)
             load.assert_not_called(); llama.assert_not_called()
-        self.assertEqual(w.model_button.label(), "No Model Loaded, Pick one to use")
+        self.assertEqual(w.model_button.label(), "Select a model")
 
     def test_a_default_that_has_gone_is_reported_and_kept(self):
         gone = str(Path(self.temp.name) / "models" / "deleted.bin")
@@ -592,7 +600,7 @@ class ChatActionTests(WindowCase):
     def test_while_a_reply_is_written_the_open_chat_can_be_renamed_and_copied_but_not_deleted(self):
         w = self.w; chat = self.chat_with(w); w.chats.append(chat); w._refresh_chats(); self.show_chat(w, chat)
         with patch.object(type(w.engine), "busy", property(lambda self: True)):
-            w.operation = "chat"; w._set_busy(True)               # the header menu always belongs to the open chat, which the reply is being written into
+            w.operation = "chat"; w.reply_chat = chat; w._set_busy(True)               # the header menu always belongs to the open chat, which the reply is being written into
             shown = self.choose_from_menu(lambda: w._open_chat_menu(), "")
             w.operation = None; w._set_busy(False)
         self.assertEqual(shown, [("Rename", True), ("Duplicate", True), ("Export", True), ("Delete", False)])
@@ -659,7 +667,7 @@ class RuntimePromptTests(WindowCase):
         self.assertIn("Vulkan (NVIDIA, AMD, Intel)", prompt.detail.text()); self.assertIn("github.com", prompt.detail.text())
         self.assertEqual(prompt.install_button.text(), "Download (36 MB)")
         self.assertTrue(prompt.runtimes_button.isVisibleTo(prompt) and prompt.cancel_button.isVisibleTo(prompt))
-        self.assertEqual((w.model_button.label(), w._busy, w.operation), ("No Model Loaded, Pick one to use", False, None))
+        self.assertEqual((w.model_button.label(), w._busy, w.operation), ("Select a model", False, None))
         self.assertIn("llama.cpp runtime", w.statusBar().currentMessage())                # the status line stays as a second cue
 
     def test_trance_models_never_open_the_popup(self):

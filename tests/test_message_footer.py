@@ -78,6 +78,7 @@ class FooterCase(unittest.TestCase):
 
     def busy(self, w, on=True):
         w.operation = "chat" if on else None
+        w.reply_chat = w.current_chat if on else None
         w._set_busy(on)
 
     def saved_titles(self):
