@@ -1,121 +1,144 @@
-# Trance LLM 
+# Trance LLM
 
-Trance LLM is an educational, compute-heavy, GPU-accelerated decoder-only Transformer written in CUDA and C. It has a full GPU implementation of the standard LLM operations: embeddings, multi-head causal self-attention, LayerNorm, GELU activations, cross-entropy loss, and Adam optimization. It uses cuBLAS for the heavy matrix multiplication (GEMM) work.
+Trance LLM is a local desktop app for training small language models and chatting with them, built around an educational, GPU-accelerated decoder-only Transformer written in CUDA and C. It also chats with standard **GGUF** models through llama.cpp, so one app covers both the models you train yourself and the ones the rest of the ecosystem uses.
 
-Everything else, the tokenizer, configuration parsing, file I/O, sampling, and the interactive CLI/REPL, runs on the host CPU.
+- **The engine** (`trance.cu`) is a from-scratch GPT: byte-level BPE tokenizer, learned position embeddings, pre-norm LayerNorm blocks, multi-head causal attention, GELU, cross-entropy and Adam, all on the GPU. Matrix multiplication uses cuBLAS; the tokenizer, configuration, sampling and command line run on the CPU. It needs only `nvcc`, the CUDA Toolkit and cuBLAS.
+- **The desktop app** (`gui/`, PySide6) provides streaming chat with saved history, side-by-side model comparison, a training dashboard with checkpointed stop and resume, a config builder, a model browser and Hugging Face search, runtime management, and a bundled library of offline articles that explain how it all works.
 
-The [Trance 1.2 training record](TRANCE_1_2.md) documents the completed stages incorporated into the model, including data sources, training settings and measured results.
-
----
-
-## Key Features
-
-- **CUDA & cuBLAS Accelerated Architecture**: The core tensor operations (linear projections, attention GEMMs, feed-forward layers) use cuBLAS SGEMM and strided-batched GEMM calls instead of naive CUDA kernels.
-- **Batched Training & Forward Pass**: A single forward/backward pass processes a full training batch on-device, which keeps host-GPU synchronization overhead low.
-- **Custom BPE Tokenizer**: Built-in byte-pair encoding (BPE) training and serialization (`.tok` files).
-- **Interactive REPL & CLI Modes**: An interactive shell (`trance>`), multi-turn interactive chat mode, text generation, evaluation, model inspection, and unit testing.
-- **Few Dependencies**: A lightweight C/CUDA implementation that only needs `nvcc`, the standard C library, the CUDA Toolkit, and cuBLAS.
+Everything runs on your computer. The app makes no network requests on its own; see [Privacy](#privacy).
 
 ---
 
-## Build Instructions
+## Contents
 
-### Prerequisites
-- An NVIDIA GPU with CUDA support.
-- The NVIDIA CUDA Toolkit installed (the `nvcc` compiler and the `cuBLAS` library).
+- [Download and run](#download-and-run)
+- [Run from source](#run-from-source)
+- [The desktop app](#the-desktop-app)
+- [Training a model](#training-a-model)
+- [Command line](#command-line)
+- [Architecture](#architecture)
+- [Building and releasing](#building-and-releasing)
+- [Testing](#testing)
+- [Project layout](#project-layout)
+- [Learning more](#learning-more)
 
-### Building
+---
 
-To compile Trance LLM, run:
+## Download and run
+
+Releases are published on GitHub. Each is one small zip per platform containing only what is needed to run, laid out as the folder the app expects:
+
+- `trance-linux-x86_64.zip`: the AppImage (the desktop app), the `trance` engine for command-line use, and empty `configs/`, `data/` and `models/` folders, plus `LICENSE`.
+- `trance-windows-x86_64.zip`: `trance.exe`, the cuBLAS DLLs, the same three folders and `LICENSE`. The CUDA Toolkit is not required.
+
+The **rolling** pre-release is rebuilt on every push to `main` and may be unstable. Tagged releases (`v*`) carry the version in their zip names and are the stable choice.
+
+An NVIDIA GPU with a current driver is required for training and for Trance models. GGUF models can run on the CPU or other GPUs through llama.cpp.
+
+### The Linux AppImage
+
+The AppImage bundles Python, Qt, the engine and the cuBLAS libraries, so it needs no Python environment and no CUDA compiler. Extract the zip anywhere, make the file executable and double-click it, or launch it from a terminal:
+
+```bash
+chmod +x TranceLLM-<version>-x86_64.AppImage
+./TranceLLM-<version>-x86_64.AppImage --project "$PWD"
+```
+
+- **Project folder.** The AppImage keeps models, configs, training data and chat history outside itself, in a writable *project folder* that contains `configs/` and `models/`. It looks for one in this order: `--project`, the `TRANCE_PROJECT_DIR` environment variable, the AppImage's own folder, the project remembered from an earlier launch, the current directory, then a folder chooser. Keep each model's `.bin` and `.bin.tok` files together.
+- **FUSE.** If the system cannot mount AppImages, install FUSE 2 (`sudo apt install libfuse2t64` on Ubuntu 24.04) or add `--appimage-extract-and-run`.
+- **Graphics libraries.** The AppImage uses the machine's own OpenGL stack, so it needs `libGL.so.1` and `libEGL.so.1` (`sudo apt install libgl1 libegl1` on a minimal install). Without them the app says so in plain words instead of printing a traceback.
+- **Checking a build.** A locally built AppImage comes with a `.sha256` file: run `sha256sum -c` on it from the `dist/` folder.
+
+The Linux build is produced on Ubuntu 24.04 (glibc 2.39). Older distributions have not been verified, and it is x86_64 only.
+
+Training survives closing the window: each training job is owned by a detached supervisor, and reopening the app with the same project reconnects to it.
+
+---
+
+## Run from source
+
+Build the engine, set up the GUI environment and start the app:
 
 ```bash
 nvcc -O3 -o trance trance.cu -lcublas
-```
-
----
-
-## Verification & Testing
-
-Before training or generating text, check that all the CUDA kernels and matrix operations pass numerical correctness and gradient tests on your GPU:
-
-```bash
-./trance test
-```
-
-This runs a set of numerical tests: gradient checks (finite-difference comparison), causal masking checks, loss calculation checks, batch-consistency checks, and serialization checks.
-
----
-
-## Usage
-
-### Desktop GUI
-
-Trance LLM provides streaming chat, persistent local conversations, sequential model comparison, and a training dashboard with checkpointed stopping and resume. It can also chat with GGUF models through the llama.cpp runtime (an optional download from github.com). The Find models page can also search and download GGUF models from huggingface.co. Nothing else in the app uses the network, and neither of these does anything until you click. Setup and usage are described in [gui/README.md](gui/README.md).
-
-```bash
-./tools/setup_gui.sh
+./tools/setup_gui.sh      # creates .venv-gui and installs gui/requirements.txt; never uses sudo
 ./trance-gui
 ```
 
-Rebuild `trance` from the current source first if your binary predates the desktop engine protocol. Opening the GUI does not start training.
+If CUDA rejects a newer system GCC, point `nvcc` at an older one, for example `nvcc -ccbin g++-12 -std=c++14 -O3 -o trance trance.cu -lcublas`.
 
-The portable Linux AppImage bundles Python, Qt, the native engine and cuBLAS. It uses your existing project folder for models, configs and data. See [packaging/README.md](packaging/README.md) for launch and build instructions.
+`./trance-gui` works from any current directory and resolves project paths itself, including ones containing spaces. Rebuild `trance` whenever it predates the engine protocol the app expects. Opening the app never starts training, and a single-instance lock keeps two windows from overwriting the same chat history.
 
-Rebuild and verify the AppImage with `./tools/build_release.sh`. Add `--compile-engine` to compile the CUDA engine into a separate build directory first. The sidebar has a Chat / Train / More switcher, with the matching list below it. Temporary chats remain in memory; saved chats are listed in full and are searchable. Use the ⋯ button or right-click a saved conversation for Rename, Export and Delete (the ⋯ at the top of a chat shows the same menu; temporary chats also have a Save Chat button). Pick a model from the button at the top of the chat to load it, and choose a default model in Settings to load one at launch.
+On Windows, create a virtual environment, install `gui/requirements.txt`, build `trance.exe` and run `python -m gui` from the project root. Windows is not verified from source. Cancelling a reply there restarts the engine process, where on Linux the loaded model is kept.
 
-### 1. Interactive Console (REPL)
-Run without any arguments to open the interactive REPL shell:
-```bash
-./trance
-```
-
-Inside the console (`trance>`), you can run commands like:
-- `help`: show available console commands.
-- `status`: show details about the currently loaded model.
-- `load <path>`: load a model file.
-- `chat`: enter interactive multi-turn chat mode (`/exit` returns to the main menu).
-- `prompt "MESSAGE"`: send a single conversational prompt.
-- `generate "PROMPT"`: generate raw text completions.
-- `train <config.json>`: train a model using a JSON config.
-- `inspect <model.bin>`: view architecture parameters and the training step count.
-
-### 2. Command Line Interface (CLI)
-
-#### Training
-Train a model using a JSON configuration file:
-```bash
-./trance train --config configs/trance1.2_30m.json
-```
-
-#### Generation
-Generate text completions from a prompt:
-```bash
-./trance generate --model models/trance1.1_21m.bin --prompt "Explain a proton." --max-new-tokens 80 --temperature 0.8
-```
-
-#### Interactive Chat
-Launch directly into interactive chat mode with a model:
-```bash
-./trance chat --model models/trance1.1_21m.bin --temperature 0.7 --top-k 40 --top-p 0.9
-```
-
-#### Model Evaluation
-Calculate validation loss on a dataset:
-```bash
-./trance evaluate --model models/trance1.1_21m.bin --data data/trance12/validation.txt
-```
-
-#### Inspect Model Metadata
-Display the parameter count, architecture configuration, and training steps:
-```bash
-./trance inspect --model models/trance1.1_21m.bin
-```
+Run `./trance test` before trusting a build; see [Testing](#testing).
 
 ---
 
-## Configuration File Format
+## The desktop app
 
-Training parameters are set with a standard JSON file (for example `configs/trance1.2_30m.json`):
+The sidebar has a **Chat / Train / More** switcher, and the list below it follows the section. Each section reopens the last page you used in it.
+
+| Section | Pages |
+|---|---|
+| **Chat** | New chat, Temporary chat, a search box and the saved conversations |
+| **Train** | Train, Configs, Compare and Recent runs |
+| **More** | Settings, Runtimes, My models, Find models and Documentation |
+
+A status card at the bottom shows whether the engine is idle, ready, generating or training, with the GPU's name beneath it. Both side panels collapse; **Ctrl+B** toggles the sidebar and **Ctrl+Shift+B** the generation panel. The window can be narrowed enough to snap to half of a 1920 px screen, and if the generation panel would not fit it closes by itself.
+
+**Chat.** Pick a model with the button under the message box, left of Send; picking loads it, and only one model is in memory at a time (Eject is in the picker). Replies stream and are rendered as markdown, with code blocks, callouts and readable math, and a reply in one chat keeps streaming while you read another. You can copy, edit, branch and delete single messages, stop a reply, keep temporary chats that never touch history, and branch or duplicate saved ones. A **Think** toggle controls reasoning for GGUF models whose template supports it, with Low, Medium and High levels where the model has them; the reasoning shows in a collapsible box above the reply. The generation panel is one fixed layout for every model: sampling (temperature, top P, top K, seed), output (max tokens, thinking) and the context window, with sliders and input boxes. Settings that do not apply to the loaded model are dimmed rather than hidden. Each GGUF model starts from the sampling values its file or authors recommend, remembers your changes, and applies a new context size with **Apply and reload**. The article *Chatting: features and shortcuts* covers all of it.
+
+**Compare** runs the same prompt and settings through model A, then model B, and saves the results locally.
+
+**Models.** *My models* lists every Trance and GGUF model found in `models/`, LM Studio's folders and the Hugging Face cache, with details; *Find models* searches Hugging Face for GGUF files with size and fit estimates and downloads them with resume and hash checking.
+
+**Runtimes.** GGUF models need `llama-server`. *Runtimes* lists the built-in Trance engine and every llama.cpp build this system can download, each with a version tag (the installed build, or the newest one available). Downloads are pinned to one llama.cpp release and checked against SHA-256 hashes built into the app before they are unpacked. A model picked before any runtime is installed offers the download on the spot.
+
+**Settings.** The *About* block at the top shows the version, how this copy was installed (AppImage, packaged app or source), the system and a link to the project. Below it, five themes (Teal, Indigo, Amber, Black, White), applied immediately and saved, and the default model to load at launch. Palettes live in `gui/theme.py`; add one to `PALETTES` and its card appears.
+
+**Documentation** bundles offline articles on tokens, attention, training, the engine and the app itself; see [Learning more](#learning-more).
+
+### Where data lives
+
+Inside the project folder: `models/`, `configs/` and `data/` for your own files, and `data/gui/` for chat history, settings (`settings.json`), comparison results, training runs and downloaded runtimes. History and settings are plain JSON and can be exported. A failed write preserves the previous version of a file.
+
+### Privacy
+
+The app makes no network requests on its own. The only network uses are two buttons you press yourself: downloading a llama.cpp runtime (github.com) and the Find models page (huggingface.co, only when you search, select a result or download). Setup from source also downloads Python packages. Afterwards the llama.cpp server listens on `127.0.0.1` only, on a random port, behind a random per-launch API key, and stops when you switch engines, start training or close the app.
+
+---
+
+## Training a model
+
+Training starts only when **Start training** is clicked; preparing or viewing a config does not start anything.
+
+1. **Configs → create a config.** The Model, Training and Data & output tabs expose every supported setting with tooltips, and the JSON preview shows exactly what will be saved. Start from a preset or load an existing config as a template. Saving writes a new file under `configs/` and never replaces an existing one; it checks the architecture, the data files and the output path first.
+2. **Train.** Choose the config. A summary card shows parameters, FP32 weight size, layers × width, context, steps and learning rate; **Edit JSON** reveals the raw file. Each run gets an immutable config snapshot under `data/gui/runs/<run>/` with `events.jsonl`, `status.json` and supervisor logs. A finished model can never be overwritten from the GUI.
+3. **Watch.** The dashboard shows loss, steps, elapsed and remaining time (the estimate begins after 25 steps) and checkpoint paths. Validation follows the config's eval interval. Starting a run frees the inference GPU memory, and chat and compare are disabled until it ends.
+4. **Stop and resume.** **Stop & save checkpoint** stops at a safe step boundary and writes `OUTPUT.interrupted.bin` with the optimizer state. **Resume checkpoint** prepares a config with the remaining step budget; resuming needs an optimizer checkpoint with a matching architecture. The sampling RNG state is not stored in the model format, so a resumed run does not reproduce the exact sampling of an uninterrupted one.
+
+The dashboard tracks runs started through the app, not arbitrary command-line jobs.
+
+### Training data
+
+Training text is plain UTF-8 with three literal markers:
+
+```
+<user>
+What's the capital of France?
+
+<assistant>
+The capital of France is Paris.
+
+<eot>
+```
+
+The loss is computed only on the assistant's turn. Keep validation conversations separate from training ones.
+
+### Configuration file
+
+A config is a JSON file; the builder writes it for you, but you can also edit one by hand. Paths are relative to the project folder.
 
 ```json
 {
@@ -126,34 +149,150 @@ Training parameters are set with a standard JSON file (for example `configs/tran
   "attention_heads": 8,
   "feed_forward_dim": 1792,
   "batch_size": 4,
-  "training_steps": 140000,
+  "training_steps": 50000,
   "eval_interval": 1000,
-  "checkpoint_interval": 10000,
+  "checkpoint_interval": 5000,
   "learning_rate": 0.0002,
   "gradient_clip": 1.0,
   "seed": 4004,
-  "train_data": "data/trance12/train.txt",
-  "validation_data": "data/trance12/validation.txt",
-  "output_model": "models/trance1.2_30m.bin"
+  "train_data": "data/train.txt",
+  "validation_data": "data/validation.txt",
+  "output_model": "models/my-model.bin"
 }
+```
+
+| Key | Meaning |
+|---|---|
+| `vocab_size` | Target BPE vocabulary size, 259 to 1024 |
+| `context_length` | Tokens per training window, at most 1024 |
+| `embedding_dim` | Model width; must be divisible by `attention_heads` |
+| `layers`, `attention_heads`, `feed_forward_dim` | Number of blocks, heads per block, hidden width of the feed-forward layer |
+| `batch_size`, `training_steps` | Sequences per step and total optimizer steps |
+| `eval_interval`, `checkpoint_interval` | Steps between validation checks and checkpoint saves (0 disables checkpoints) |
+| `learning_rate`, `gradient_clip` | Adam and clipping hyperparameters |
+| `seed` | RNG seed |
+| `train_data`, `validation_data` | Comma-separated file paths |
+| `output_model` | Where to save the final model; must not already exist |
+| `resume_model` | Optional: continue from an optimizer checkpoint |
+
+The engine validates the whole file up front, so a malformed config fails immediately with a clear message. The parameter count in the builder is an estimate of model storage, not of GPU memory.
+
+---
+
+## Command line
+
+The engine runs on its own, without the app.
+
+```bash
+./trance                                   # interactive console (trance>): help, status, load, chat, prompt, generate, train, inspect
+./trance train --config configs/my-run.json
+./trance generate --model models/my-model.bin --prompt "Explain a proton." --max-new-tokens 80 --temperature 0.8
+./trance chat --model models/my-model.bin --temperature 0.7 --top-k 40 --top-p 0.9
+./trance evaluate --model models/my-model.bin --data data/validation.txt   # validation loss
+./trance inspect --model models/my-model.bin                               # architecture and training step
+./trance test                                                              # numerical self-tests
+```
+
+`./trance engine` is the persistent JSON-lines mode the app uses, and `./trance train --config CONFIG --json-events --stop-file PATH` emits machine-readable progress events; both are described in the article *Files on disk and the engine protocol*.
+
+---
+
+## Architecture
+
+| Parameter | Description |
+|---|---|
+| **Model type** | Decoder-only Transformer |
+| **Precision** | FP32 weights, with TF32 tensor-core matrix math where the GPU supports it |
+| **Tokenizer** | Custom byte-level BPE, vocabulary up to 1024, with atomic `<user>`, `<assistant>` and `<eot>` tokens |
+| **Positions** | Learned positional embeddings |
+| **Normalization** | LayerNorm, pre-norm |
+| **Activation** | GELU |
+| **Optimizer** | Adam with gradient clipping |
+
+Linear layers and attention products run through cuBLAS (SGEMM and strided-batched SGEMM); embeddings, LayerNorm, GELU, softmax, cross-entropy and Adam are small CUDA kernels. There is no KV-cache and no context packing. The article *How the CUDA engine is built* walks through the source, and the other articles explain the ideas behind it.
+
+---
+
+## Building and releasing
+
+### Release builds on GitHub
+
+Three workflows in `.github/workflows/` do the work:
+
+- `build.yml` is a reusable workflow (`workflow_call`). For Linux (Ubuntu 24.04) and Windows (Windows 2022) it installs CUDA 12.6, compiles the engine with `-arch=all-major`, builds and verifies the Linux AppImage, lays out the zip described above and uploads it as a workflow artifact. Its one input, `package_prefix`, names the zip and the folder inside it.
+- `rolling-release.yml` runs on every push to `main` (or by hand) and republishes the builds as the `rolling` pre-release.
+- `tagged-release.yml` runs when a `v*` tag is pushed and publishes a normal GitHub Release with generated notes, naming the zips `trance-<tag>-<platform>.zip`.
+
+Runs from other branches build but never publish. To release, bump `APP_VERSION` in `gui/__init__.py` (the one source of the app's name and version) and `TRANCE_VERSION` in `trance.cu`, then push a tag; the build prints both next to the tag so a mismatch is easy to spot.
+
+### Building the AppImage locally
+
+```bash
+./tools/build_release.sh                    # package the existing ./trance
+./tools/build_release.sh --compile-engine   # compile the engine into build/native/ first, then package it
+```
+
+The script sets up an isolated packaging environment, checks the downloaded tools, builds the app, verifies it with CPU-only checks and removes its intermediate files. It never replaces the live `./trance` binary or touches an active training job. `TRANCE_NVCC` and `TRANCE_HOST_COMPILER` override the compiler programs. It needs CUDA 12 cuBLAS libraries and their copyright notices under the standard Ubuntu paths.
+
+Packaging details worth knowing:
+
+- **Pinned tools.** `tools/download_appimage_tools.py` fetches `appimagetool` 1.9.1 and `type2-runtime` 20251108 and checks their SHA-256 hashes; if upstream replaces an asset it fails rather than accepting a different binary. After changing a pin in `tools/build_appimage.py`, run the downloader once to refresh your cache. Packaging Python dependencies are pinned in `packaging/requirements.txt`.
+- **cuBLAS.** The build looks for `libcublas.so.12` and `libcublasLt.so.12` in `TRANCE_CUBLAS_DIR`, then `$CUDA_PATH/lib64`, `/usr/local/cuda/lib64`, the toolkit's `targets` folder and `/lib/x86_64-linux-gnu`. Their license text is collected from `/usr/share/doc/libcublas*/copyright` and the toolkit's `EULA.txt`; the build stops if none is found, because it must ship with the libraries. `TRANCE_DOC_ROOT` overrides `/usr/share/doc` for tests.
+- **Bundled libraries.** The X11 and xkb libraries Qt's window plugin needs are copied from the build machine, and `tools/build_appimage.py` stops with the exact `apt install` command if one is missing. OpenGL (`libgl1`, `libegl1`) is deliberately not bundled.
+- **Verification.** `tools/verify_appimage.py` starts the real executable, captures its layout, checks that Configs and Documentation open and that the bundled articles are present, and uses a mock engine to confirm that a worker survives its parent and completes a checkpointed stop. It checks the image's checksum and writes `dist/AppImage-verification.json`. It never runs CUDA. On hosted runners AppImages run with `APPIMAGE_EXTRACT_AND_RUN=1`, since they have no FUSE.
+- **Outputs.** A build writes the AppImage, a checksum and a JSON manifest naming the engine, runtime libraries, Python version and packaging dependencies. The AppImage is published by renaming a temporary file, so an existing mounted copy is never overwritten. Byte-identical output across machines is not guaranteed. Packaging output and downloaded tools are ignored by Git.
+- **llama.cpp pin.** `python tools/pin_llama_runtime.py` re-verifies the pinned hashes; `--tag bNNNN --write` moves the app to a newer build.
+
+---
+
+## Testing
+
+```bash
+./trance test                                                       # engine: gradients, batching, masking, serialization
+g++ -std=c++14 -O2 tests/test_json.cpp -o /tmp/trance-json-tests && /tmp/trance-json-tests
+QT_QPA_PLATFORM=offscreen .venv-gui/bin/python -m unittest discover -s tests -v
+```
+
+`./trance test` compares finite-difference gradients with backpropagation and checks that batching does not change the math, which is what catches a subtly wrong CUDA kernel. The Python suite covers storage and config validation, the GGUF and Hugging Face clients against fake servers, the Qt interface, packaging and, where a GPU and a model are present, native engine integration. Training checks use temporary miniature models and never touch a real one. Tests that need a built `trance` binary or a model in `models/` are skipped or fail without them.
+
+While a training run is occupying the GPU, the CPU-only files are safe to run: `test_gui_navigation.py`, `test_gui_storage.py` and `test_packaging_runtime.py`. To capture the window for a layout check without starting inference or training:
+
+```bash
+QT_QPA_PLATFORM=offscreen ./trance-gui --screenshot /tmp/trance-llm.png
 ```
 
 ---
 
-## Architecture Details
+## Project layout
 
-| Parameter | Description |
+| Path | What it is |
 |---|---|
-| **Model Type** | Decoder-only Transformer |
-| **Precision** | FP32 (single precision) |
-| **Tokenizer** | Custom byte-pair encoding (BPE) |
-| **Position Embeddings** | Learned positional embeddings |
-| **Normalisation** | LayerNorm (pre-LN style) |
-| **Activation** | GELU |
-| **Optimizer** | Adam with gradient clipping |
+| `trance.cu` | The whole engine: tokenizer, model, training, generation, CLI |
+| `native/` | Small headers the engine uses (`json.h`, `engine.h`) |
+| `gui/` | The PySide6 app; `gui/articles/` holds the offline documentation |
+| `gui/backends/` | Chat backends: the Trance engine and managed `llama-server`, behind one interface |
+| `packaging/` | AppImage entry point, desktop file and packaging requirements |
+| `tools/` | Build, packaging and setup scripts, and the llama.cpp pin tool |
+| `tests/` | Python and C++ tests with fake engine, server and Hugging Face hub |
+| `docs/` | Design notes for work not done yet |
+| `.github/workflows/` | Release builds |
 
 ---
 
-## New here?
+## Learning more
 
-If you don't have a background in machine learning and want to understand what this code is actually doing, start with [`LLMS_EXPLAINED.md`](LLMS_EXPLAINED.md). It walks through how LLMs and Transformers work using plain language and no assumed math background. `TRANCE.md` is the technical companion, written for someone reading the source code.
+**In the app,** open More → Documentation for offline, searchable articles, grouped as:
+
+- *Getting started*: what a language model is, tokens and BPE, how training learns.
+- *Using the app*: chat features and shortcuts, GGUF models and runtimes, My models and Find models.
+- *Inside Trance*: embeddings, attention, feed-forward blocks and LayerNorm, the output head, CUDA and memory, how the engine is built, and the file formats and engine protocol.
+- *Training and use*: loss and overfitting, how a reply is generated, creating configs, conversation data, checkpoints and the background processes.
+
+They assume no machine-learning background and need no network. Each is a short Markdown file in `gui/articles/`, listed in `gui/articles/index.json`.
+
+**Design notes** for work that has not been built yet:
+
+- [docs/PLAN_external_models.md](docs/PLAN_external_models.md): connections to OpenAI-compatible servers, Apple silicon through MLX, and export from Trance.
+- [docs/PLAN_in_place_updates.md](docs/PLAN_in_place_updates.md): updating the AppImage from inside the app.
+
+Trance is released under the license in [LICENSE](LICENSE).

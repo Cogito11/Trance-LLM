@@ -73,6 +73,7 @@ class LlamaServerBackend(QObject):
         super().__init__(parent)
         self._resolver = resolver            # () -> RuntimeInfo | None
         self.context_cap, self.load_timeout = context_cap, load_timeout
+        self.contexts: dict[str, int] = {}   # the window each model should be started with (resolved path -> tokens); others get the cap
         self.process: QProcess | None = None
         self._port = 0
         self._token = ""
@@ -110,8 +111,9 @@ class LlamaServerBackend(QObject):
         else:
             self._start_server(info, model)
 
-    def load(self, model: str):
-        """Start the server on a model without generating anything; `loaded` fires when it is ready."""
+    def load(self, model: str, *, force: bool = False):
+        """Start the server on a model without generating anything; `loaded` fires when it is ready.
+        `force` starts it again even when the model is already in memory, which is how a new context size takes effect."""
         if self.busy:
             raise RuntimeError("The engine is already working")
         model = str(Path(model).resolve())
@@ -120,9 +122,9 @@ class LlamaServerBackend(QObject):
         info = self._resolver()
         if info is None:
             QTimer.singleShot(0, lambda: self._fail(NO_RUNTIME)); return
-        if self.running and self._model == model and self._phase == "idle":
+        if self.running and self._model == model and self._phase == "idle" and not force:
             self._pending = None
-            self.loaded.emit({"model": model, "parameters": 0})      # already in memory
+            self.loaded.emit({"model": model, "parameters": 0, "context_length": self._context})      # already in memory
         else:
             self._start_server(info, model)
 
@@ -152,7 +154,8 @@ class LlamaServerBackend(QObject):
     def _context_for(self, model: str) -> int:
         try: native = read_gguf_info(Path(model))["context_length"]
         except ValueError: native = 0
-        return min(self.context_cap, native) if native else self.context_cap
+        wanted = self.contexts.get(model) or self.context_cap
+        return min(wanted, native) if native else wanted
 
     def _start_server(self, info, model: str):
         self._stop_process()
@@ -183,7 +186,7 @@ class LlamaServerBackend(QObject):
         load_only = bool(self._pending.get("load_only"))
         self._model, self._phase = model, "idle"
         if load_only: self._pending = None      # cleared first: listeners of `loaded` check `busy` to decide whether to allow eject
-        self.loaded.emit({"model": model, "parameters": 0})
+        self.loaded.emit({"model": model, "parameters": 0, "context_length": self._context})
         self.ready.emit(self._runtime_label.strip())
         if not load_only: self._request()
 

@@ -137,6 +137,61 @@ def read_chat_template(path: Path) -> str:
     return ""
 
 
+# ---- sampling defaults --------------------------------------------------------------------------------------------
+# GGUF files may carry the values their authors recommend, as general.sampling.* keys. llama-server applies them when a
+# request leaves a value out; the app always sends its own, so it reads them here to show and send the model's values.
+_SAMPLING_KEYS = {"general.sampling.temp": "temperature", "general.sampling.top_p": "top_p", "general.sampling.top_k": "top_k"}
+GENERIC_SAMPLING = {"temperature": 0.8, "top_p": 0.95, "top_k": 40}       # llama.cpp's own defaults, used when a file says nothing
+# Models whose authors publish settings that many files do not embed. Matched on the architecture or the model name.
+_FAMILY_SAMPLING = (("gpt-oss", {"temperature": 1.0, "top_p": 1.0, "top_k": 0}),)
+
+
+def read_sampling_metadata(path: Path) -> dict:
+    """The sampling values stored in a GGUF file (temperature, top_p, top_k), a subset of them or {}. Raises ValueError for unreadable files."""
+    found = {}
+    try:
+        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            if m[:4] != MAGIC:
+                raise ValueError("Not a GGUF file")
+            version, _tensors, count = struct.unpack_from("<IQQ", m, 4)
+            if version not in (2, 3) or count > 100_000:
+                raise ValueError(f"Unsupported GGUF version {version}")
+            pos = 24
+            for _ in range(count):
+                length = struct.unpack_from("<Q", m, pos)[0]
+                key = bytes(m[pos + 8:pos + 8 + length]).decode("utf-8", "replace"); pos += 8 + length
+                kind = struct.unpack_from("<I", m, pos)[0]; pos += 4
+                if key in _SAMPLING_KEYS and kind in _SCALARS and kind != 7:
+                    value = struct.unpack_from(_SCALARS[kind], m, pos)[0]
+                    found[_SAMPLING_KEYS[key]] = int(value) if key.endswith("top_k") else float(value)
+                pos = _skip(m, pos, kind)
+    except (OSError, struct.error) as error:
+        raise ValueError(f"Cannot read GGUF file: {error}") from error
+    return found
+
+
+def model_sampling_defaults(path: Path, info: dict | None = None) -> dict:
+    """Temperature, top P and top K for a model: what its file says, else what its family's authors recommend, else llama.cpp's defaults.
+    The result's `source` says where they came from: "file", "family" or "generic"."""
+    try: stored = read_sampling_metadata(Path(path))
+    except ValueError: stored = {}
+    identity = f"{(info or {}).get('architecture', '')} {(info or {}).get('title', '')} {Path(path).name}".lower().replace("_", "-")
+    family = next((values for needle, values in _FAMILY_SAMPLING if needle in identity or needle.replace("-", "") in identity), {})
+    values = {**GENERIC_SAMPLING, **family, **stored}
+    source = "file" if stored else "family" if family else "generic"
+    return {**values, "source": source}
+
+
+# ---- context windows ----------------------------------------------------------------------------------------------
+DEFAULT_CONTEXT, THINKING_CONTEXT = 8192, 16384
+
+
+def default_context(native: int, thinking: bool = False) -> int:
+    """The window to start with: 8,192 tokens, 16,384 for models that think (their reasoning uses a lot), never more than the file allows."""
+    wanted = THINKING_CONTEXT if thinking else DEFAULT_CONTEXT
+    return min(wanted, native) if native > 0 else wanted
+
+
 _THINKING_MARKERS = ("enable_thinking", "<think>", "reasoning_content", "reasoning_effort")
 
 

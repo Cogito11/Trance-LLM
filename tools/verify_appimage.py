@@ -51,7 +51,7 @@ def main():
     metadata=json_output(diagnostics)
     assert metadata['frozen'] and metadata['engine_exists']
     assert metadata['project']==str(ROOT)
-    assert metadata['documentation_articles']>=14
+    assert metadata['documentation_articles']>=19
     screenshot=ROOT/"dist/TranceLLM-preview.png"
     run_checked([str(IMAGE),"--project",str(ROOT),"--screenshot",str(screenshot)],env=env,capture_output=True,text=True,timeout=90,check=True)
     assert screenshot.is_file() and screenshot.read_bytes().startswith(b'\x89PNG')

@@ -140,7 +140,7 @@ class ConfigBuilder(QWidget):
     def _preset_changed(self,index):
         config={"vocab_size":512,"context_length":256,"embedding_dim":128,"layers":4,"attention_heads":4,"feed_forward_dim":512,
             "batch_size":2,"training_steps":20000,"eval_interval":500,"checkpoint_interval":2000,"learning_rate":.0002,"gradient_clip":1.,"seed":4004,
-            "train_data":"data/trance12/train.txt","validation_data":"data/trance12/validation.txt","output_model":"models/"+(self.name.text().strip() or "trance-experiment")+".bin"}
+            "train_data":"data/train.txt","validation_data":"data/validation.txt","output_model":"models/"+(self.name.text().strip() or "trance-experiment")+".bin"}
         if index==1:
             config.update(vocab_size=259,context_length=64,embedding_dim=48,layers=2,attention_heads=4,feed_forward_dim=192,training_steps=1000,eval_interval=100,checkpoint_interval=500,learning_rate=.001)
         elif index==2:

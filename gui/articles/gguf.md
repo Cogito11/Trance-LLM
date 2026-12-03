@@ -1,0 +1,30 @@
+# GGUF models and runtimes
+
+Besides Trance `.bin` checkpoints, Trance can chat with **GGUF** models, the format used by llama.cpp, LM Studio and Ollama. Trance models run on the built-in CUDA engine, which is also what trains them. GGUF models run through **llama.cpp**'s `llama-server`, started on demand.
+
+## Finding GGUF files
+
+GGUF files are listed automatically from the project's `models/` folder, LM Studio's model folders and the Hugging Face cache. Use **Browse…** in the model picker to add one from anywhere; it is remembered. Split models are listed once, and multimodal projector files are ignored. See [My models and Find models](article://models).
+
+## The runtimes page
+
+**More → Runtimes** lists the **Trance engine** (built in, read-only, "Runs models trained with Trance") and every llama.cpp build this system can download ("Runs GGUF models").
+
+- Each row has a small **version tag**: the installed build for a runtime on disk, or the newest build the app can download for one that is not.
+- A build that is not installed shows its size and a **Download** button; the recommended one carries a *Recommended* tag. An installed build shows its path, an **In use** badge, **Open folder**, and **Use** or **Remove**.
+- Runtimes you did not download here (a path chosen with **Choose existing…**, a bundled one, or `llama-server` on your PATH) are listed under *Already on this computer*. **Stop using** never deletes them.
+- Downloads go to `data/gui/runtimes/llama.cpp/<build>-<flavor>/`, and several can sit side by side. The app looks for a chosen path first, then a downloaded runtime, then a bundled one, then `llama-server` on your PATH.
+- A download older than the build this version of Trance is set up for shows **Update available**. Update installs the new build beside the old one, checks it, and only then removes the old one; if anything fails the old runtime stays in use.
+
+Choosing a GGUF model while no runtime is installed opens a popup that offers to download the recommended one (with its size) and then loads your model automatically.
+
+## Privacy and safety
+
+Downloads come from the official `ggml-org/llama.cpp` GitHub releases at a pinned build and are checked against SHA-256 hashes built into the app before anything is unpacked. That download, and the Find models page, are the only network use, and only when you click. The server then listens on `127.0.0.1` only, on a random port, behind a random per-launch API key, and stops when you switch engines, start training or close the app.
+
+## Behavior notes
+
+- One model is loaded at a time and stays loaded until you Eject it (in the model picker), pick another, start training or close the app.
+- The context window starts at 8,192 tokens (16,384 for models that think), never more than the model's own limit. Change it in the sidebar's MODEL section; it applies when you press **Apply and reload**.
+- Temperature, top P, top K, maximum tokens and the seed are sent as request parameters, starting from the values each model's file or authors recommend (see [Chatting](article://chat)). The server applies the model's own chat template.
+- To move the app to a newer llama.cpp build, run `python tools/pin_llama_runtime.py --tag bNNNN --write`. Without `--write` it re-verifies the current pin.

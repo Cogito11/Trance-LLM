@@ -23,7 +23,7 @@ class ConfigBuilderTests(unittest.TestCase):
 
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix="trance-config-test-");self.root=Path(self.temp.name)
-        data=self.root/"data/trance12";data.mkdir(parents=True)
+        data=self.root/"data";data.mkdir(parents=True)
         for name in ("train.txt","validation.txt"):(data/name).write_text("<user>\nHi\n<assistant>\nHello\n<eot>\n")
         self.paths=patch("gui.storage.ROOT",self.root);self.paths.start()
         self.builder=ConfigBuilder(root=self.root)
@@ -47,7 +47,7 @@ class ConfigBuilderTests(unittest.TestCase):
         self.builder.fields["embedding_dim"].setValue(128)
         self.builder.fields["train_data"].setText("missing.txt");self.builder.save()
         self.assertIn("Missing",self.builder.message.text());self.assertIsNone(self.builder.saved_path)
-        self.builder.fields["train_data"].setText("data/trance12/train.txt")
+        self.builder.fields["train_data"].setText("data/train.txt")
         output=self.root/"models/trance-experiment.bin";output.parent.mkdir();output.write_bytes(b"preserve")
         self.builder.save();self.assertIn("already exists",self.builder.message.text())
         self.assertEqual(output.read_bytes(),b"preserve")
@@ -87,7 +87,7 @@ class DocumentationTests(unittest.TestCase):
 
     def test_all_articles_and_related_links_exist(self):
         articles=load_articles();ids={a["id"] for a in articles}
-        self.assertGreaterEqual(len(articles),14)
+        self.assertGreaterEqual(len(articles),19)
         for article in articles:
             self.assertTrue(article["body"].startswith("# "))
             for target in re.findall(r"article://([a-z-]+)",article["body"]):self.assertIn(target,ids)

@@ -1,4 +1,4 @@
-import json
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -48,22 +48,42 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(storage.read_json(path)["text"],"你好 🌙\nquoted \"text\"")
             self.assertEqual(len(list(Path(tmp).iterdir())),1)
 
-    def test_real_model_metadata_and_preserved_output(self):
-        info=storage.model_info(storage.ROOT/"models/trance1.1_21m.bin")
-        self.assertEqual(info["parameters"],22475008)
-        self.assertEqual(info["step"],140000)
-        config=json.loads((storage.ROOT/"configs/trance1.2_30m.json").read_text())
-        self.assertEqual(storage.validate_config(config),config)
-        config["output_model"]="models/trance1.1_21m.bin"
-        with self.assertRaisesRegex(ValueError,"already exists"): storage.validate_config(config)
-        config["resume_model"]="models/trance1.1_21m.bin"
-        with self.assertRaisesRegex(ValueError,"optimizer"): storage.validate_config(config)
+    # Training settings and checkpoints are built here, so the tests need no config or model stored in the repository.
+    def workspace(self):
+        """A throwaway project folder holding a two-line data set and a tiny, valid optimizer checkpoint."""
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); root = Path(tmp.name)
+        (root / "data").mkdir(); (root / "models").mkdir()
+        (root / "data/train.txt").write_text("hello\nworld\n"); (root / "data/validation.txt").write_text("hello\n")
+        vocab, ctx, width, layers, heads, ff = 259, 8, 16, 1, 2, 32
+        params = 2*vocab*width + ctx*width + 2*width + vocab + layers*(4*width*width + 2*width*ff + 9*width + ff)
+        model = root / "models/tiny.bin"
+        model.write_bytes(struct.pack("<8sII6iQI4x", b"TAIGPT1\0", 2, 1, vocab, ctx, width, layers, heads, ff, 140, 1) + bytes(params*4*3))
+        Path(str(model) + ".tok").write_bytes(b"tok")
+        config = {"vocab_size": vocab, "context_length": ctx, "embedding_dim": width, "layers": layers, "attention_heads": heads,
+                  "feed_forward_dim": ff, "batch_size": 2, "training_steps": 10, "eval_interval": 5, "checkpoint_interval": 5,
+                  "learning_rate": 0.00025, "gradient_clip": 1.0, "seed": 4004,
+                  "train_data": "data/train.txt", "validation_data": "data/validation.txt", "output_model": "models/new.bin"}
+        return root, model, params, config
+
+    def test_model_metadata_and_preserved_output(self):
+        root, model, params, config = self.workspace()
+        with patch.object(storage, "ROOT", root):
+            info = storage.model_info(model)
+            self.assertEqual((info["parameters"], info["step"], info["optimizer"]), (params, 140, True))
+            self.assertEqual(storage.validate_config(config), config)
+            with self.assertRaisesRegex(ValueError, "already exists"): storage.validate_config({**config, "output_model": "models/tiny.bin"})
+            self.assertEqual(storage.validate_config({**config, "resume_model": "models/tiny.bin"})["resume_model"], "models/tiny.bin")
+            with self.assertRaisesRegex(ValueError, "does not match"): storage.validate_config({**config, "resume_model": "models/tiny.bin", "layers": 2})
+            final = root / "models/final.bin"   # a finished inference model has no optimizer state to resume from
+            final.write_bytes(model.read_bytes()[:48] + struct.pack("<I", 0) + bytes(4) + bytes(params*4))
+            Path(str(final) + ".tok").write_bytes(b"tok")
+            with self.assertRaisesRegex(ValueError, "optimizer"): storage.validate_config({**config, "resume_model": "models/final.bin"})
 
     def test_invalid_training_settings_do_not_start_a_job(self):
-        config=json.loads((storage.ROOT/"configs/trance1.2_30m.json").read_text())
-        for key,value in (("attention_heads",9),("learning_rate",float("nan")),("training_steps",0),("dropout",.1)):
-            invalid={**config,key:value}
-            with self.assertRaises(ValueError): storage.validate_config(invalid)
+        root, _, _, config = self.workspace()
+        with patch.object(storage, "ROOT", root):
+            for key, value in (("attention_heads", 9), ("learning_rate", float("nan")), ("training_steps", 0), ("dropout", .1)):
+                with self.assertRaises(ValueError): storage.validate_config({**config, key: value})
 
     def test_log_tail_waits_for_complete_json_lines(self):
         with tempfile.TemporaryDirectory() as tmp:

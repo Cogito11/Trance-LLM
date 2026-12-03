@@ -414,6 +414,11 @@ class ChatNavigationTests(unittest.TestCase):
 
     def test_train_summary_card_reports_the_config_and_hides_json_by_default(self):
         w=self.window;w._open_section(1)
+        path=self.state/"summary.json"                                  # the repository ships no config, so make one to open
+        path.write_text(json.dumps({"vocab_size":512,"context_length":256,"embedding_dim":128,"layers":4,"attention_heads":4,"feed_forward_dim":512,
+            "batch_size":2,"training_steps":20000,"eval_interval":500,"checkpoint_interval":2000,"learning_rate":.0002,"gradient_clip":1.,"seed":4004,
+            "train_data":"data/train.txt","validation_data":"data/validation.txt","output_model":"models/summary.bin"}))
+        w.config_combo.addItem(path.name,str(path));w.config_combo.setCurrentIndex(w.config_combo.count()-1)
         self.assertFalse(w.config_editor.isVisible())
         self.assertNotEqual(w.summary_tiles["params"][0].text(),"–")
         config=json.loads(w.config_editor.toPlainText())

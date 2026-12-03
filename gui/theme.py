@@ -157,6 +157,20 @@ QScrollArea#generationScroll {{ background: transparent; border: none; }}
 QScrollArea#formScroll {{ background: transparent; border: none; }}
 QScrollArea#pageScroll {{ background: transparent; border: none; }}
 QWidget#generationContent {{ background: {surface}; }}
+QWidget#generationGroup, QWidget#settingRow {{ background: transparent; }}
+QLabel#parameter:disabled {{ color: {text_disabled}; }}
+QLabel#settingsScope {{ color: {text_muted}; font-size: 12px; }}
+QFrame#settingsHelp {{ background: transparent; border: none; border-top: 1px solid {border}; }}
+QSlider {{ background: transparent; }}
+QSlider::groove:horizontal {{ height: 4px; background: {border_strong}; border-radius: 2px; }}
+QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ background: {accent}; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+QSlider::handle:horizontal:hover {{ background: {accent_hi}; }}
+QSlider::sub-page:horizontal:disabled {{ background: {text_disabled}; }}
+QSlider::handle:horizontal:disabled {{ background: {text_disabled}; }}
+QPushButton#linkButton {{ background: transparent; border: none; color: {accent}; padding: 2px 4px; font-size: 12px; }}
+QPushButton#linkButton:hover {{ color: {accent_hi}; }}
+QPushButton#linkButton:disabled {{ color: {text_disabled}; }}
 QFrame#composerPanel {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
 QWidget#responseControls {{ background: transparent; }}
 QPlainTextEdit#messageInput {{ background: transparent; border: none; padding: 4px; }}

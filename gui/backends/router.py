@@ -72,11 +72,15 @@ class BackendRouter(QObject):
         self._active = chosen
         return chosen
 
-    def load(self, model: str):
-        """Load a model now, replacing whatever is loaded; `loaded` fires when it is ready, `failed` if it cannot be."""
+    def load(self, model: str, *, force: bool = False):
+        """Load a model now, replacing whatever is loaded; `loaded` fires when it is ready, `failed` if it cannot be.
+        `force` loads it again even if it is already in memory (a llama.cpp model started with a different context size)."""
         if self.busy:
             raise RuntimeError("The engine is already working")
-        self._claim(model).load(model)
+        chosen = self._claim(model)
+        if force and chosen is self.llama: self._clear_loaded(self.llama)      # the old server is about to be replaced; do not keep calling it loaded
+        if chosen is self.llama: chosen.load(model, force=force)
+        else: chosen.load(model)
 
     def generate(self, model: str, messages: list[dict], settings: dict):
         if self.busy:

@@ -10,7 +10,7 @@ Vocabulary, context length, width, layers, attention heads and feed-forward widt
 
 Choose batch size, optimizer steps, learning rate, gradient clipping, validation interval, checkpoint interval and seed. A checkpoint interval of zero disables periodic saves; stopping from the GUI still saves an interrupted checkpoint.
 
-The Trance 1.2 architecture preset uses a 50,000-step starting budget. This is a convenient experiment setting, not a guarantee of the best stopping point. Watch validation and compare checkpoint outputs.
+The "Trance 1.2 architecture" preset (30 million parameters) uses a 50,000-step starting budget. This is a convenient experiment setting, not a guarantee of the best stopping point. Watch validation and compare checkpoint outputs.
 
 ## Data and output tab
 

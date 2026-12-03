@@ -5,6 +5,7 @@ import argparse
 from datetime import datetime
 import copy
 import json
+import math
 import random
 import re
 from pathlib import Path
@@ -22,8 +23,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
 
 from .backends.llama_server import NO_RUNTIME
 from .backends.router import BackendRouter, backend_kind
-from .gguf import (default_model_folders, discover_gguf, read_chat_template, read_gguf_info, supports_thinking, thinking_can_turn_off,
-                   thinking_levels)
+from .gguf import (GENERIC_SAMPLING, default_context, default_model_folders, discover_gguf, model_sampling_defaults, read_chat_template, read_gguf_info,
+                   supports_thinking, thinking_can_turn_off, thinking_levels)
 from .library import record as library_record
 from .runtime import FROZEN
 from .edit_prompt import EditPrompt
@@ -34,7 +35,7 @@ from . import APP_NAME
 from .storage import ROOT, STATE, atomic_json, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, PageStack, PaneToggle,
-                      ReflowRow, REPLYING_ROLE, SendStopButton, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
+                      LinkedSlider, ReflowGrid, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
 from .config_builder import ConfigBuilder, parameter_count
@@ -289,8 +290,9 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea(); scroll.setObjectName("generationScroll"); scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); outer.addWidget(scroll)
         content = QWidget(); content.setObjectName("generationContent"); scroll.setWidget(content)
-        settings = QVBoxLayout(content); settings.setContentsMargins(20,28,20,20); settings.setSpacing(20)
+        settings = QVBoxLayout(content); settings.setContentsMargins(20,22,20,12); settings.setSpacing(9)
         settings.addWidget(label("GENERATION", "eyebrow"))
+        self.settings_scope = label("No model loaded","settingsScope"); self.settings_scope.setWordWrap(True); settings.addWidget(self.settings_scope)
         self.temperature = QDoubleSpinBox(); self.temperature.setRange(.05,2); self.temperature.setSingleStep(.05); self.temperature.setValue(self.preferences.get("temperature",.8))
         self.top_p = QDoubleSpinBox(); self.top_p.setRange(.01,1); self.top_p.setSingleStep(.05); self.top_p.setValue(self.preferences.get("top_p",.95))
         self.top_k = QSpinBox(); self.top_k.setRange(0,1024); self.top_k.setValue(self.preferences.get("top_k",40))
@@ -299,24 +301,232 @@ class MainWindow(QMainWindow):
         self._max_values = {"trance": self.preferences.get("max_new_tokens",160), "gguf": self.preferences.get("max_new_tokens_gguf",0)}
         self._max_kind = "trance"; self.max_tokens.setValue(self._max_values["trance"])
         self.max_tokens.valueChanged.connect(lambda value: self._max_values.__setitem__(self._max_kind, value))
-        self.seed = QSpinBox(); self.seed.setRange(0,2**31-1); self.seed.setValue(self.preferences.get("seed",4004))
-        parameters = (
-            ("Temperature",self.temperature,"Controls randomness. Lower values give more predictable replies; higher values add variety."),
-            ("Top P",self.top_p,"Keeps likely next tokens up to this total probability. Lower values narrow the choices."),
-            ("Top K",self.top_k,"Limits each choice to the K most likely tokens. Set 0 to allow the whole vocabulary."),
-            ("Max tokens",self.max_tokens,"Caps the reply length. No limit lets the model finish its answer: GGUF models stop when they are done or the context window is full, and Trance models may use up to half their context window."),
-            ("Seed",self.seed,"Use the same seed with an identical model, prompt and settings to repeat a response."),
-        )
-        self.parameter_descriptions = {}
-        for title, widget, description in parameters:
-            group = QVBoxLayout(); group.setSpacing(8)
-            row = QHBoxLayout(); row.addWidget(label(title,"parameter")); row.addStretch()
-            widget.setFixedWidth(116); row.addWidget(widget); group.addLayout(row)
-            note = label(description,"parameterDescription"); note.setWordWrap(True)
-            widget.setToolTip(description); group.addWidget(note); settings.addLayout(group)
-            self.parameter_descriptions[title] = note
+        # Trance models keep a fixed seed so a reply can be repeated; GGUF models start with a random one ("Random" is -1 for llama.cpp).
+        self._seed_values = {"trance": self.preferences.get("seed",4004), "gguf": self.preferences.get("seed_gguf",-1)}
+        self.seed = QSpinBox(); self.seed.setRange(0,2**31-1); self.seed.setValue(self._seed_values["trance"])
+        self._sampling_kind = "trance"
+        self._trance_values = {"temperature": self.temperature.value(), "top_p": self.top_p.value(), "top_k": self.top_k.value()}
+        saved_sampling = self.preferences.get("model_sampling")        # per GGUF model: its sampling values and its context window
+        self._model_sampling = {k: v for k, v in saved_sampling.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(saved_sampling, dict) else {}
+        self._sampling_save = QTimer(self); self._sampling_save.setSingleShot(True); self._sampling_save.timeout.connect(self._save_preferences)
+        for spin in (self.temperature, self.top_p, self.top_k): spin.valueChanged.connect(self._sampling_edited)
+        self.seed.valueChanged.connect(lambda _v: self._sampling_save.start(600))
+        self.context_spin = QSpinBox(); self.context_spin.setSingleStep(256); self.context_spin.setGroupSeparatorShown(True); self.context_spin.setKeyboardTracking(False)
+        self.think_combo = NoWheelComboBox(); self.think_combo.activated.connect(self._think_combo_picked)
+        self.top_k_slider = LinkedSlider.scaled(self.top_k, 0, 200, 1)
+        self.temperature_slider = LinkedSlider.scaled(self.temperature, .05, 2, 100); self.top_p_slider = LinkedSlider.scaled(self.top_p, .01, 1, 100)
+        self.context_slider = LinkedSlider(self.context_spin, to_pos=lambda v: 0, to_value=lambda p: 0, maximum=1)
+        self.context_spin.valueChanged.connect(lambda _v: self._update_apply_state())
+        self.setting_rows = {}
+        def row(title, field, help_text, slider=None):
+            widget = SettingRow(title, field, help_text, slider); widget.help_changed.connect(self._show_setting_help)
+            self.setting_rows[title] = widget; settings.addWidget(widget); return widget
+        def heading(title, trailing=None):
+            line = QHBoxLayout(); line.setContentsMargins(0,6,0,0); line.addWidget(label(title,"eyebrow")); line.addStretch()
+            if trailing is not None: line.addWidget(trailing)
+            settings.addLayout(line)
+        self.reset_sampling = button("Reset", self._reset_sampling); self.reset_sampling.setObjectName("linkButton")
+        self.reset_sampling.setCursor(Qt.CursorShape.PointingHandCursor)
+        heading("SAMPLING", self.reset_sampling)
+        row("Temperature", self.temperature, "Controls randomness. Lower values give more predictable replies; higher values add variety.", self.temperature_slider)
+        row("Top P", self.top_p, "Keeps likely next tokens up to this total probability. Lower values narrow the choices.", self.top_p_slider)
+        row("Top K", self.top_k, "Limits each choice to the K most likely tokens. Set 0 to allow the whole vocabulary.", self.top_k_slider)
+        self.sampling_note = label("","parameterDescription"); self.sampling_note.setWordWrap(True); settings.addWidget(self.sampling_note)    # where the three values above came from
+        row("Seed", self.seed, "Use the same seed with an identical model, prompt and settings to repeat a response. GGUF models start with Random, a new seed every time.")
+        heading("OUTPUT")
+        row("Max tokens", self.max_tokens, "Caps the reply length. No limit lets the model finish its answer, up to what its context window holds.")
+        row("Thinking", self.think_combo, "Lets a model that supports it reason before it answers. The reasoning is shown in a fold above the reply.")
+        heading("MODEL")
+        row("Context", self.context_spin, "How much the model can keep in mind at once, conversation and reply together. Larger windows use more memory. Takes effect when the model reloads.", self.context_slider)
+        self.context_note = label("","parameterDescription"); self.context_note.setWordWrap(True); settings.addWidget(self.context_note)
+        self.apply_context = button("Apply and reload", self._apply_context, primary=True); settings.addWidget(self.apply_context)
         settings.addStretch()
+        # The description of whatever setting is hovered or focused lives here, so the rows themselves stay compact and nothing scrolls.
+        self.settings_help = label(self.DEFAULT_HELP,"parameterDescription"); self.settings_help.setWordWrap(True); self.settings_help.setAlignment(Qt.AlignmentFlag.AlignTop)
+        help_box = QFrame(); help_box.setObjectName("settingsHelp"); help_layout = QVBoxLayout(help_box); help_layout.setContentsMargins(20,12,20,14)
+        help_layout.addWidget(self.settings_help); help_box.setFixedHeight(106); outer.addWidget(help_box)
         layout.addWidget(self.settings)
+
+    # ---- the generation panel -----------------------------------------------------------------------------------------
+    # One fixed layout for every model: sampling, output, then the model's context window. A setting that does not apply to
+    # the loaded model stays in place, dimmed, with a tooltip that says why. Trance models share one set of values. Each
+    # GGUF model starts from what its file (or its authors) recommend and remembers what you change, along with its
+    # context window, which only takes effect when the model is reloaded.
+
+    DEFAULT_HELP = "Hover or select a setting to see what it does."
+    CONTEXT_MIN = 2048
+
+    def _show_setting_help(self, text):
+        self.settings_help.setText(text or self.DEFAULT_HELP)
+
+    def _gguf_info(self, path):
+        key = str(Path(path).resolve())
+        return key, next((m for m in self.models if m["path"] == key), None)
+
+    def _chosen_context(self, key, native):
+        saved = self._model_sampling.get(key, {}).get("context")
+        if isinstance(saved, int) and saved > 0 and (not native or saved <= native): return saved
+        return default_context(native, self._thinking_info(key)[0])
+
+    def _prepare_gguf(self, path):
+        """Tell the llama.cpp backend which context window to start this model with."""
+        key, info = self._gguf_info(path)
+        llama = getattr(self.engine, "llama", None)
+        if llama is not None: llama.contexts[key] = self._chosen_context(key, (info or {}).get("context_length") or 0)
+
+    def _sampling_widgets(self):
+        return {"temperature": self.temperature, "top_p": self.top_p, "top_k": self.top_k}
+
+    def _current_trance_values(self):
+        if self._sampling_kind == "trance": return {name: widget.value() for name, widget in self._sampling_widgets().items()}
+        return dict(self._trance_values)
+
+    def _sampling_edited(self, _value=None):
+        if self._sampling_kind == "gguf" and self.active_model:
+            key = str(Path(self.active_model).resolve())
+            self._model_sampling.setdefault(key, {}).update({name: widget.value() for name, widget in self._sampling_widgets().items()})
+        self._update_reset_state()
+        self._sampling_save.start(600)
+
+    def _show_model_settings(self):
+        """Fill the whole panel for the loaded model (or for none), and say which settings apply to it."""
+        path = self.active_model
+        kind = "gguf" if path and backend_kind(path) == "gguf" else "trance"
+        if self._sampling_kind == "trance": self._trance_values = self._current_trance_values()
+        self._seed_values[self._sampling_kind] = self.seed.value()
+        widgets = [*self._sampling_widgets().values(), self.seed]
+        for widget in widgets: widget.blockSignals(True)
+        key, info = self._gguf_info(path) if path else ("", None)
+        if kind == "gguf":
+            self._model_default = model_sampling_defaults(Path(key), info)
+            values = {**{n: self._model_default[n] for n in self._sampling_widgets()}, **{n: v for n, v in self._model_sampling.get(key, {}).items() if n in self._sampling_widgets()}}
+            self.seed.setMinimum(-1); self.seed.setSpecialValueText("Random")
+        else:
+            self._model_default = {**GENERIC_SAMPLING, "source": "trance"}
+            values = self._trance_values
+            self.seed.setMinimum(0); self.seed.setSpecialValueText("")
+        for name, widget in self._sampling_widgets().items(): widget.setValue(values[name])
+        self.seed.setValue(self._seed_values[kind])
+        for widget in widgets: widget.blockSignals(False)
+        for slider in (self.temperature_slider, self.top_p_slider, self.top_k_slider): slider.follow()
+        self._sampling_kind = kind
+        self._model_kind = kind if path else ""
+        title = self._model_name(path) if path else ""
+        self.settings_scope.setText(f"{title}  \u00b7  {'llama.cpp (GGUF)' if kind == 'gguf' else 'Trance engine'}" if path else "No model loaded")
+        self._fill_context(key, info, kind)
+        self._update_reset_state()
+        self._sync_thinking_combo()
+
+    def _update_reset_state(self):
+        source = self._model_default.get("source", "trance")
+        self.sampling_note.setText({"file": "Values from the model's file.", "family": "Values its authors recommend.",
+                                    "generic": "llama.cpp's usual defaults.", "trance": "Shared by every Trance model."}[source])
+        self.reset_sampling.setEnabled(any(abs(widget.value() - self._model_default[name]) > 1e-9 for name, widget in self._sampling_widgets().items()))
+        self.reset_sampling.setToolTip({"file": "Back to the values stored in the model's file", "family": "Back to the values the model's authors recommend",
+                                        "generic": "Back to llama.cpp's usual defaults. This model's file lists none, so its page may recommend others.",
+                                        "trance": "Back to the usual defaults (0.8, 0.95, 40)"}[source])
+
+    def _reset_sampling(self):
+        if self._sampling_kind == "gguf" and self.active_model:
+            key = str(Path(self.active_model).resolve())
+            saved = self._model_sampling.get(key, {})
+            for name in self._sampling_widgets(): saved.pop(name, None)
+            if not saved: self._model_sampling.pop(key, None)
+            self._show_model_settings()
+        else:
+            for name, widget in self._sampling_widgets().items(): widget.setValue(GENERIC_SAMPLING[name])
+        self._sampling_save.start(600)
+
+    # -- context window
+    def _fill_context(self, key, info, kind):
+        """Set the context spin box and slider for the loaded model: a range for GGUF, the fixed window for Trance, a dash for none."""
+        spin = self.context_spin
+        spin.blockSignals(True)
+        if kind == "gguf":
+            native = (info or {}).get("context_length") or 0
+            high = native or max(self._chosen_context(key, 0), 131072)
+            low = min(self.CONTEXT_MIN, high)
+            chosen = self.engine_context_for(key) or self._chosen_context(key, native)
+            spin.setSpecialValueText(""); spin.setRange(low, max(high, chosen)); spin.setValue(chosen)
+            self._native_context = native
+            span = math.log(high / low) if high > low else 0
+            def to_pos(value): return round(1000 * math.log(max(value, low) / low) / span) if span else 0
+            def to_value(pos):
+                raw = low * math.exp(span * pos / 1000)
+                return int(min(high, max(low, round(raw / 256) * 256 if raw >= 1024 else raw)))
+            self.context_slider.retarget(to_pos, to_value, 1000 if span else 1)
+        elif kind == "trance" and info:
+            window = info.get("context_length") or 0
+            spin.setSpecialValueText(""); spin.setRange(window, window); spin.setValue(window); self._native_context = window
+            self.context_slider.retarget(lambda v: 1, lambda p: window, 1)
+        else:
+            spin.setRange(0, 0); spin.setSpecialValueText("\u2013"); spin.setValue(0); self._native_context = 0
+            self.context_slider.retarget(lambda v: 0, lambda p: 0, 1)
+        spin.blockSignals(False)
+        self.context_slider.follow()
+        self._update_apply_state()
+
+    def engine_context_for(self, key):
+        """The window the loaded model is actually running with, or 0."""
+        return self._engine_context.get(key, 0) if key == self.engine.loaded_model else 0
+
+    def _update_apply_state(self):
+        if not hasattr(self, "apply_context"): return
+        path = self.active_model; pending = self.context_spin.value()
+        gguf = bool(path) and backend_kind(path) == "gguf"
+        running = self.engine_context_for(str(Path(path).resolve())) if gguf else 0
+        changed = bool(running and pending and pending != running)
+        idle = not self._busy and not self.training_active
+        self.apply_context.setEnabled(changed and idle)
+        if changed: note = f"Reload to use {pending:,} tokens (running {running:,})."
+        elif gguf: note = f"Up to {self._native_context:,} tokens for this model." if self._native_context else ""
+        elif path: note = "Fixed for Trance models."
+        else: note = ""
+        self.context_note.setText(note); self.context_note.setVisible(bool(note))
+        self._update_settings_enabled()
+
+    def _update_settings_enabled(self):
+        """Dim the rows that do not apply to the loaded model, and lock the whole panel while the engine is busy."""
+        if not hasattr(self, "setting_rows"): return
+        idle = not self._busy and not self.training_active
+        kind = getattr(self, "_model_kind", "")
+        button = getattr(self, "think_button", None)
+        thinking = bool(button is not None and button.isEnabled())
+        reasons = {"Context": "Trance models have a fixed context window." if kind == "trance" else "Load a model to set its context window.",
+                   "Thinking": (button.toolTip() if button is not None else "")}
+        applies = {"Context": kind == "gguf", "Thinking": thinking}
+        for title, widget in self.setting_rows.items():
+            fits = applies.get(title, True)
+            widget.set_available(fits and idle, "" if fits else reasons.get(title, ""))
+        self.reset_sampling.setEnabled(self.reset_sampling.isEnabled() and idle)
+
+    # -- thinking, mirrored from the Think button under the message box
+    def _sync_thinking_combo(self):
+        combo, button = self.think_combo, getattr(self, "think_button", None)
+        combo.blockSignals(True); combo.clear()
+        if button is None or not button.isEnabled():
+            combo.addItem("N/A", "")
+        elif button.has_levels():
+            for level in ((ThinkButton.OFF,) if button._can_off else ()) + button.levels(): combo.addItem(level.capitalize(), level)
+            combo.setCurrentIndex(max(0, combo.findData(button.level())))
+        else:
+            combo.addItem("Off", "off"); combo.addItem("On", "on"); combo.setCurrentIndex(1 if button.isChecked() else 0)
+        combo.blockSignals(False)
+        self._update_settings_enabled()
+
+    def _think_combo_picked(self, _index):
+        button, data = self.think_button, self.think_combo.currentData()
+        if not data: return
+        if button.has_levels(): button.set_level(data); self._save_preferences()
+        else: button.setChecked(data == "on")             # toggled saves the preference itself
+
+    def _apply_context(self):
+        path = self.active_model; size = self.context_spin.value()
+        if not path or backend_kind(path) != "gguf" or not size or self.engine.busy or self.training_active: return
+        key = str(Path(path).resolve())
+        self._model_sampling.setdefault(key, {})["context"] = int(size)
+        self._prepare_gguf(path); self._save_preferences()
+        self._load_model(path, reload=True)
 
     def _page(self, title):
         page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(30,28,30,24); box.setSpacing(16)
@@ -397,7 +607,8 @@ class MainWindow(QMainWindow):
         footer = QHBoxLayout(); footer.setSpacing(10)
         self.think_button = ThinkButton(); self.think_button.setChecked(self.preferences.get("thinking",False) is True)
         self.think_button.toggled.connect(lambda _on: self._save_preferences()); self._think_cache = {}
-        self.think_button.level_changed.connect(lambda _level: self._save_preferences())      # Medium -> High does not toggle the button
+        self.think_button.level_changed.connect(lambda _level: self._save_preferences()); self.think_button.level_changed.connect(lambda _level: self._sync_thinking_combo())
+        self.think_button.toggled.connect(lambda _on: self._sync_thinking_combo())      # Medium -> High does not toggle the button
         # Always on screen: the share of the model's context window the chat uses, with the exact count on hover.
         self.context_label = ShrinkableLabel("Context 0% Used"); self.context_label.setObjectName("composerHint"); self._engine_context = {}   # gives up width before the buttons do in a narrow window
         footer.addWidget(self.think_button); footer.addWidget(self.context_label); footer.addStretch(1); footer.addWidget(self.model_button); footer.addWidget(self.response_controls); panel.addLayout(footer)
@@ -429,8 +640,6 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(); self.config_combo = NoWheelComboBox(); fit_combo(self.config_combo)
         for path in sorted((ROOT/"configs").glob("*.json")):
             self.config_combo.addItem(path.name,str(path))
-        index = self.config_combo.findData(str(ROOT/"configs/trance1.2_30m.json"))
-        if index >= 0: self.config_combo.setCurrentIndex(index)
         row.addWidget(self.config_combo,1); row.addWidget(button("Browse config…",self._browse_config)); row.addWidget(button("Reload",self._load_config)); box.addLayout(row)
         self.config_combo.currentIndexChanged.connect(self._load_config)
         split = QSplitter(); editor_panel = QWidget(); left = QVBoxLayout(editor_panel); left.setContentsMargins(0,0,8,0)
@@ -646,20 +855,21 @@ class MainWindow(QMainWindow):
     def _picker_closed(self):
         if self.pages.currentIndex() == 0: self.composer.setFocus()
 
-    def _load_model(self, path, *, offer_runtime=True):
+    def _load_model(self, path, *, offer_runtime=True, reload=False):
         """Load a model now, unloading the one in memory. Returns False when nothing was started.
 
         A GGUF model with no llama.cpp runtime installed opens the install popup (unless `offer_runtime` is False, as
         for the launch default, which must not greet the person with a dialog)."""
         if not path or self.engine.busy or self.training_active: return False
-        if str(Path(path).resolve()) == self.engine.loaded_model: return True      # already loaded
+        if str(Path(path).resolve()) == self.engine.loaded_model and not reload: return True      # already loaded
         if backend_kind(path) == "gguf" and self.runtimes.resolve() is None:
             self.statusBar().showMessage(NO_RUNTIME)
             if offer_runtime: self._offer_runtime(path)
             return False
+        if backend_kind(path) == "gguf": self._prepare_gguf(path)
         self._loading_model, self.operation, self._engine_error = path, "load", False
         self._set_busy(True)
-        try: self.engine.load(path)
+        try: self.engine.load(path, force=True) if reload else self.engine.load(path)
         except RuntimeError as error:
             self._loading_model, self.operation = "", None
             self._set_busy(False); self.statusBar().showMessage(str(error)); return False
@@ -733,6 +943,7 @@ class MainWindow(QMainWindow):
     def _model_loaded(self, info):
         name = friendly(info["model"]) if backend_kind(info["model"]) == "trance" else Path(info["model"]).stem
         size = f" \u00b7 {info['parameters']/1e6:.2f}M parameters" if info.get("parameters") else ""
+        if backend_kind(info["model"]) == "gguf" and info.get("context_length"): self._engine_context[info["model"]] = info["context_length"]
         if self.operation == "load":                 # a model picked on purpose is now ready
             self.operation, self._loading_model = None, ""
             self._set_busy(False)
@@ -758,8 +969,9 @@ class MainWindow(QMainWindow):
             self.model_button.setToolTip(f"{info['parameters']/1e6:.2f}M parameters · {info['context_length']:,} token context · Step {info['step']:,}")
         elif path: self.model_button.setToolTip(path)
         else: self.model_button.setToolTip("Choose a model to load. Only one model is loaded at a time.")
+        if hasattr(self,"setting_rows"): self._show_model_settings()
         if hasattr(self,"max_tokens"):
-            context = info["context_length"] if info else 0
+            context = (self._engine_context.get(path) if kind == "gguf" else 0) or (info["context_length"] if info else 0)
             self._apply_max_tokens(kind, context-1 if context else (131071 if kind=="gguf" else 1023))
         if hasattr(self,"think_button"): self._update_think_button()
         if hasattr(self,"context_label"): self._update_context()
@@ -803,6 +1015,7 @@ class MainWindow(QMainWindow):
             self.think_button.set_levels(()); self.think_button.setChecked(self.preferences.get("thinking", False) is True)
         self.think_button.blockSignals(False)
         self.think_button.setEnabled(enabled); self.think_button.setToolTip(tip)
+        if hasattr(self,"think_combo"): self._sync_thinking_combo()
 
     def _apply_max_tokens(self, kind, maximum):
         """Show the remembered limit for this kind of model without overwriting the other kind's value."""
@@ -1074,7 +1287,9 @@ class MainWindow(QMainWindow):
 
     def _save_preferences(self):
         self._max_values[self._max_kind] = self.max_tokens.value()
-        preferences = {**self.preferences, **self.sampling(), "thinking": self.preferences.get("thinking", False) if self.think_button.has_levels() else self.think_button.isChecked(),
+        seeds = {**self._seed_values, self._sampling_kind: self.seed.value()}
+        preferences = {**self.preferences, **self._current_trance_values(), "seed": seeds["trance"], "seed_gguf": seeds["gguf"], "model_sampling": self._model_sampling,
+                       "thinking": self.preferences.get("thinking", False) if self.think_button.has_levels() else self.think_button.isChecked(),
                        "thinking_level": self.think_button.level() or self.preferences.get("thinking_level", ""),   # a level picker keeps its own setting
                        "max_new_tokens": self._max_values["trance"], "max_new_tokens_gguf": self._max_values["gguf"]}   # sampling() only has the current kind's value
         try:
@@ -1279,14 +1494,15 @@ class MainWindow(QMainWindow):
         self.composer.setReadOnly(self.training_active)       # typing ahead is fine while a reply is written or a model loads; sending waits (see _send_chat)
         self._refresh_reply_marks()
         self.model_button.setEnabled(enabled or bool(self._loading_model))       # a loading model can still be cancelled from the picker it opens
-        for widget in (self.compare_a,self.compare_b,self.compare_prompt,self.temperature,self.top_p,self.top_k,self.max_tokens,self.seed):
+        for widget in (self.compare_a,self.compare_b,self.compare_prompt):
             widget.setEnabled(enabled)
         self.train_start.setEnabled(not busy and not self.training_active)
-        self._update_eject(); self._update_status(); self._refresh_model_ui()
+        self._update_eject(); self._update_status(); self._refresh_model_ui(); self._update_apply_state()
 
     def _generation_settings(self, model, base=None):
         """Sampling settings for one request, adapted to the kind of model."""
         settings = dict(self.sampling() if base is None else base)
+        if backend_kind(model) == "gguf": self._prepare_gguf(model)          # a server started for this request uses the chosen window
         if backend_kind(model) == "trance" and not settings.get("max_new_tokens"):
             info = next((m for m in self.models if m["path"] == model), None)
             settings["max_new_tokens"] = max(1, (info["context_length"] if info else 1024) // 2)   # "No limit": half the window leaves room for the prompt

@@ -12,6 +12,30 @@
     "file": "tokens.md"
   },
   {
+    "id": "training",
+    "section": "Getting started",
+    "title": "How training learns",
+    "file": "training.md"
+  },
+  {
+    "id": "chat",
+    "section": "Using the app",
+    "title": "Chatting: features and shortcuts",
+    "file": "chat.md"
+  },
+  {
+    "id": "gguf",
+    "section": "Using the app",
+    "title": "GGUF models and runtimes",
+    "file": "gguf.md"
+  },
+  {
+    "id": "models",
+    "section": "Using the app",
+    "title": "My models and Find models",
+    "file": "models.md"
+  },
+  {
     "id": "embeddings",
     "section": "Inside Trance",
     "title": "Embeddings and positions",
@@ -36,10 +60,22 @@
     "file": "output.md"
   },
   {
-    "id": "training",
-    "section": "Getting started",
-    "title": "How training learns",
-    "file": "training.md"
+    "id": "hardware",
+    "section": "Inside Trance",
+    "title": "CUDA, memory and model size",
+    "file": "hardware.md"
+  },
+  {
+    "id": "engine",
+    "section": "Inside Trance",
+    "title": "How the CUDA engine is built",
+    "file": "engine.md"
+  },
+  {
+    "id": "files",
+    "section": "Inside Trance",
+    "title": "Files on disk and the engine protocol",
+    "file": "files.md"
   },
   {
     "id": "losses",
@@ -70,12 +106,6 @@
     "section": "Training and use",
     "title": "Checkpoints and resuming",
     "file": "checkpoints.md"
-  },
-  {
-    "id": "hardware",
-    "section": "Inside Trance",
-    "title": "CUDA, memory and model size",
-    "file": "hardware.md"
   },
   {
     "id": "processes",

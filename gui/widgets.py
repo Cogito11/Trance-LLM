@@ -9,7 +9,7 @@ from urllib.parse import unquote
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPoint, QPointF, QRect, QRectF, QSize
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QIcon, QPainter, QPainterPath, QPen,
                            QPixmap, QTextCursor, QTextDocument, QTextOption)
-from PySide6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+from PySide6.QtWidgets import (QSlider, QVBoxLayout, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QToolTip, QWidget)
 
 from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
@@ -1226,3 +1226,91 @@ def style_combo_popup(combo: QComboBox):
     popup = combo.view().window()
     popup.setObjectName("comboPopup")
     round_popup(popup)
+
+
+class LinkedSlider(QSlider):
+    """A horizontal slider kept in step with a spin box, so a setting can be dragged or typed.
+
+    The slider's positions are mapped to the spin box's values by `to_value` and back by `to_pos`, which lets one class
+    serve a plain scaled range (temperature) and a logarithmic one (a context window of 2,048 to 1,000,000 tokens).
+    Moving the slider sets the spin box (which announces the change); changing the spin box only moves the handle.
+    Like NoWheelComboBox it ignores the mouse wheel, so scrolling the settings panel never changes a value.
+    """
+
+    def __init__(self, spin, *, to_pos, to_value, maximum, parent=None):
+        super().__init__(Qt.Orientation.Horizontal, parent)
+        self.spin, self._to_pos, self._to_value = spin, to_pos, to_value
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus); self.setRange(0, maximum)
+        self.valueChanged.connect(self._moved); spin.valueChanged.connect(self.follow)
+        self.follow()
+
+    @classmethod
+    def scaled(cls, spin, low, high, scale, parent=None):
+        """Positions are the value times `scale`, between `low` and `high` (a spin box can hold more than the slider reaches)."""
+        low_pos, high_pos = round(low * scale), round(high * scale)
+        def to_pos(value): return min(max(round(value * scale), low_pos), high_pos) - low_pos
+        def to_value(pos):
+            value = (pos + low_pos) / scale
+            return round(value) if isinstance(spin.singleStep(), int) else round(value, 2)
+        return cls(spin, to_pos=to_pos, to_value=to_value, maximum=high_pos - low_pos, parent=parent)
+
+    def retarget(self, to_pos, to_value, maximum):
+        """Change the mapping (a different model allows a different range) and put the handle where the spin box says."""
+        self._to_pos, self._to_value = to_pos, to_value
+        self.blockSignals(True); self.setRange(0, max(1, maximum)); self.blockSignals(False)
+        self.follow()
+
+    def follow(self, _value=None):
+        self.blockSignals(True); self.setValue(self._to_pos(self.spin.value())); self.blockSignals(False)
+
+    def _moved(self, pos):
+        value = self._to_value(pos)
+        if value != self.spin.value(): self.spin.setValue(value)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class SettingRow(QWidget):
+    """One setting in the generation panel: a label and an input on one line and, optionally, a slider under them.
+
+    Every row is always shown. A setting that does not apply to the loaded model (or while the engine is busy) is
+    dimmed and its tooltip says why. Hovering or focusing a row announces its description through `help_changed`;
+    leaving it announces "" so the panel can fall back to its default help text.
+    """
+    help_changed = Signal(str)
+
+    def __init__(self, title, field, help_text, slider=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("settingRow")
+        self.title, self.field, self.slider, self.help_text, self._reason = title, field, slider, help_text, ""
+        self.label = QLabel(title); self.label.setObjectName("parameter")
+        box = QVBoxLayout(self); box.setContentsMargins(0, 0, 0, 0); box.setSpacing(4)
+        line = QHBoxLayout(); line.setContentsMargins(0, 0, 0, 0)
+        line.addWidget(self.label); line.addStretch(); field.setFixedWidth(self.FIELD_WIDTH); line.addWidget(field); box.addLayout(line)
+        if slider is not None: box.addWidget(slider)
+        for child in (self.label, field, slider):
+            if child is not None: child.installEventFilter(self)
+        self.set_available(True)
+
+    FIELD_WIDTH = 120
+
+    def set_available(self, enabled: bool, reason: str = ""):
+        """Enable or dim the row. `reason` (why it does not apply) is shown in the tooltip and the help text."""
+        self._reason = reason
+        for part in (self.label, self.field, self.slider):
+            if part is not None: part.setEnabled(enabled)
+        self.setToolTip(self.help_text + (f"\n\nNot available: {reason}" if reason else ""))
+
+    def full_help(self) -> str:
+        return self.help_text + (f" Not available: {self._reason}" if self._reason else "")
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.FocusIn: self.help_changed.emit(self.full_help())
+        return False
+
+    def enterEvent(self, event):
+        self.help_changed.emit(self.full_help()); super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.help_changed.emit(""); super().leaveEvent(event)

@@ -16,6 +16,6 @@ Training examples teach the model. Validation examples help monitor learning and
 
 Trance samples conversation starts. Its sampling is not weighted simply by file byte size. Repeated records increase their chances of selection, while long conversations can be cropped. A short sampled conversation can spill into later records within the window; the role masks and EOT boundaries remain important.
 
-The prepared Trance 1.2 corpus favors complete, bounded conversations and blends instruction tasks with reviewed human-written dialogue. These filters improve structure; they do not establish that every source answer is true.
+Data that favors complete, bounded conversations and blends instruction tasks with reviewed human-written dialogue gives the model cleaner structure to learn. Filtering improves structure; it does not establish that every source answer is true.
 
 More steps revisit a finite corpus more often. Broader, well-filtered data can be more useful than repeatedly fitting the same narrow examples. See [loss and overfitting](article://losses).
