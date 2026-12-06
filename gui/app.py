@@ -25,21 +25,24 @@ from .backends.llama_server import NO_RUNTIME
 from .backends.router import BackendRouter, backend_kind
 from .gguf import (GENERIC_SAMPLING, default_context, default_model_folders, discover_gguf, model_sampling_defaults, read_chat_template, read_gguf_info,
                    supports_thinking, thinking_can_turn_off, thinking_levels)
-from .library import record as library_record
+from .library import delete_files, deletion_plan, format_size, record as library_record
 from .runtime import FROZEN
 from .edit_prompt import EditPrompt
 from .rename_prompt import RenamePrompt
+from .delete_prompt import DeletePrompt
+from .export import chat_markdown
 from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager
-from . import APP_NAME
-from .storage import ROOT, STATE, atomic_json, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
+from . import APP_NAME, hardware
+from .storage import ROOT, STATE, atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, PageStack, PaneToggle,
                       LinkedSlider, ReflowGrid, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
 from .config_builder import ConfigBuilder, parameter_count
-from .models_pages import FindModelsPage, MyModelsPage
+from .find_models import FindModelsPage
+from .models_pages import MyModelsPage
 from .settings import RuntimesPage, SettingsPage
 from .documentation import Documentation
 from .theme import COLORS as C
@@ -108,6 +111,7 @@ def duration(seconds):
 class MainWindow(QMainWindow):
     def __init__(self, *, state_dir=None, binary=None):
         super().__init__()
+        hardware.start()                    # the GPU can be slow to answer; Find models should not have to wait for it
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(QIcon(str(Path(__file__).parent/"assets/trance.svg")))
         self.resize(1300, 860)
@@ -280,6 +284,7 @@ class MainWindow(QMainWindow):
         self.my_models_page.add_requested.connect(lambda: self._browse_model(load=False))
         self.my_models_page.refresh_requested.connect(self.refresh_models)
         self.my_models_page.find_requested.connect(lambda: self._show_page(8))
+        self.my_models_page.delete_requested.connect(self._ask_delete_model)
         self.find_models_page = FindModelsPage(self.download_folder); self.pages.addWidget(self.find_models_page)  # page 8
         self.find_models_page.downloaded.connect(self._models_downloaded)
         self.find_models_page.load_requested.connect(self._load_model)
@@ -566,6 +571,8 @@ class MainWindow(QMainWindow):
         self.runtime_prompt = RuntimePrompt(self); self.runtime_prompt.setGeometry(self.rect())
         self.rename_prompt = RenamePrompt(self); self.rename_prompt.setGeometry(self.rect())
         self.rename_prompt.submitted.connect(self._apply_rename)
+        self.delete_prompt = DeletePrompt(self); self.delete_prompt.setGeometry(self.rect())
+        self.delete_prompt.confirmed.connect(self._delete_model)
         self.edit_prompt = EditPrompt(self); self.edit_prompt.setGeometry(self.rect())
         self.edit_prompt.submitted.connect(self._apply_edit)
         self.edit_prompt.closed.connect(self._picker_closed)
@@ -775,8 +782,10 @@ class MainWindow(QMainWindow):
         existing.update({m["path"]:m for m in discover_models()})
         existing.update({m["path"]:m for m in discover_gguf()})
         for saved in self.preferences.get("gguf_paths", []):
-            try: info = read_gguf_info(Path(saved)); existing[info["path"]] = info
-            except (OSError, ValueError): pass
+            try: info = read_gguf_info(Path(saved))
+            except (OSError, ValueError): continue
+            found = existing.get(info["path"], {})
+            existing[info["path"]] = {**{k: found[k] for k in ("listed_path", "folder") if k in found}, **info}
         self.models = [m for m in existing.values() if Path(m["path"]).is_file()]
         for combo in (self.compare_a,self.compare_b):
             previous = combo.currentData(); combo.blockSignals(True); combo.clear(); combo.addItem("Choose a model…","")
@@ -920,6 +929,48 @@ class MainWindow(QMainWindow):
             self.models.append(info); self.refresh_models()
             if load: self._load_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
         except (OSError,ValueError) as error: self.statusBar().showMessage(str(error))
+
+    def _delete_blocked(self, info, plan):
+        """Why this model cannot be deleted right now, or "" when it can."""
+        path = info["path"]
+        if path == self.active_model: return "Eject this model before deleting it"
+        if self._loading_model and str(Path(self._loading_model).resolve()) == path: return "Wait for this model to finish loading, or cancel it, before deleting it"
+        if self.operation == "compare": return "Wait for the comparison to finish before deleting a model"
+        if self.training_active and info.get("kind") != "gguf": return "Stop training before deleting a Trance model"
+        if self.find_models_page.is_downloading_into(plan["files"]): return "Wait for the download from this model's repository to finish"
+        return ""
+
+    def _ask_delete_model(self, path):
+        info = next((m for m in self.models if m["path"] == path), None)
+        if info is None: return
+        try: plan = deletion_plan(info)
+        except OSError as error:
+            self.statusBar().showMessage(f"Could not read the model's files: {error}"); return
+        if not plan["files"]:                        # already gone: just bring the list up to date
+            self.models.remove(info); self.refresh_models(); return
+        blocked = self._delete_blocked(info, plan)
+        if blocked: self.statusBar().showMessage(blocked); return
+        source = library_record(info, project_models=ROOT / "models", download_folder=self.download_folder,
+                                saved=self.preferences.get("gguf_paths", []))["source"]
+        if source in ("LM Studio", "Hugging Face cache"):
+            owner = "LM Studio" if source == "LM Studio" else "the Hugging Face cache"
+            plan["notes"].insert(0, f"These files belong to {owner}, so other programs that use them will lose this model too.")
+        self.delete_prompt.ask(path, self._model_name(path), plan)
+
+    def _delete_model(self, path, plan):
+        info = next((m for m in self.models if m["path"] == path), None)
+        if info is None: return
+        blocked = self._delete_blocked(info, plan)   # things may have changed while the question was open
+        if blocked: self.statusBar().showMessage(blocked); return
+        name = self._model_name(path)
+        error = delete_files(plan["files"], tidy=[ROOT / "models", self.download_folder], keep=default_model_folders())
+        if not error:
+            self.models.remove(info)
+            self.preferences["gguf_paths"] = [p for p in self.preferences.get("gguf_paths", []) if p != path]
+            if self.preferences.get("default_model") == path: self.preferences["default_model"] = ""
+            self._save_preferences()
+        self.refresh_models(); self.find_models_page.files_changed()
+        self.statusBar().showMessage(error or f"Deleted {name} and freed {format_size(plan['size'])}")
 
     def _model_name(self, path):
         info = next((m for m in self.models if m["path"] == path), None)
@@ -1277,7 +1328,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "settings"): self._fit_generation_panel()          # the generation panel steps aside when the window is too narrow for it
-        for overlay in (getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None), getattr(self, "edit_prompt", None)):
+        for overlay in (getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None), getattr(self, "edit_prompt", None), getattr(self, "delete_prompt", None)):
             if overlay is not None: overlay.setGeometry(self.rect())
         if hasattr(self, "suggestion_row") and self._welcome_active: self._fill_suggestions()
 
@@ -1307,11 +1358,13 @@ class MainWindow(QMainWindow):
         if self.current_chat: self._show_chat_menu(self.current_chat["id"], anchor=self.chat_menu_button)
 
     def _show_chat_menu(self, chat_id, position=None, *, anchor=None):
-        """The one chat menu (Rename, Export, Delete), shared by the sidebar's right-click and ⋯ and the header's ⋯."""
+        """The one chat menu (Rename, Duplicate, Export, Delete), shared by the sidebar's right-click and ⋯ and the header's ⋯."""
         menu = QMenu(self); round_popup(menu)
         rename = menu.addAction("Rename")
         duplicate = menu.addAction("Duplicate")
-        export = menu.addAction("Export")
+        export_menu = menu.addMenu("Export"); round_popup(export_menu)        # the two formats open to the side
+        export_markdown = export_menu.addAction("Export as Markdown")
+        export_json = export_menu.addAction("Export as JSON")
         delete = menu.addAction("Delete")
         menu.setToolTipsVisible(True)
         if not any(chat["id"] == chat_id for chat in self.chats):        # a temporary chat is never saved, so it has nothing to copy into history
@@ -1320,10 +1373,12 @@ class MainWindow(QMainWindow):
             delete.setEnabled(False); delete.setToolTip("Stop the response before deleting this chat")
         if anchor is not None:                       # drop down under the button, right edges aligned
             position = anchor.mapToGlobal(QPoint(anchor.width() - menu.sizeHint().width(), anchor.height() + 4))
+        export_menu.setToolTipsVisible(True)
         action = menu.exec(position)
         if action == rename: self._rename_chat(chat_id)
         elif action == duplicate: self._duplicate_chat(chat_id)
-        elif action == export: self._export_chat(chat_id)
+        elif action == export_markdown: self._export_chat(chat_id, "markdown")
+        elif action == export_json: self._export_chat(chat_id)
         elif action == delete: self._delete_chat(chat_id)
 
     def _replying_chat_id(self):
@@ -1652,13 +1707,16 @@ class MainWindow(QMainWindow):
         try: atomic_json(self.state_dir/"comparisons"/(self.comparison["id"]+".json"),self.comparison)
         except OSError as error: self.statusBar().showMessage(f"Could not save comparison: {error}")
 
-    def _export_chat(self, chat_id=None):
+    def _export_chat(self, chat_id=None, kind="json"):
         chat = self._chat_by_id(chat_id) if chat_id else self.current_chat
         if not chat: return
         name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", chat.get("title","")).strip(" .-") or "conversation"
-        path,_=QFileDialog.getSaveFileName(self,"Export conversation",name+".json","JSON (*.json)")
+        suffix, types = (".md", "Markdown (*.md)") if kind == "markdown" else (".json", "JSON (*.json)")
+        path,_=QFileDialog.getSaveFileName(self,"Export conversation",name+suffix,types)
         if path:
-            try: atomic_json(Path(path),chat)
+            try:
+                if kind == "markdown": atomic_text(Path(path),chat_markdown(chat))
+                else: atomic_json(Path(path),chat)
             except OSError as error: self.statusBar().showMessage(str(error))
 
     def _export_compare(self):

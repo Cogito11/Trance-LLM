@@ -42,8 +42,116 @@ class GroupingTests(unittest.TestCase):
         self.assertEqual([(v.label, v.size, len(v.files)) for v in got], [("Q4_K_M", 400, 1), ("Q5_K_M", 600, 2), ("Q8_0", 800, 1)])   # smallest first
         self.assertEqual(got[1].key, "big/m-Q5_K_M-00001-of-00002.gguf")                                                                    # the first part is the one to load
 
+    def test_mtp_drafters_are_not_offered_as_models(self):
+        files = [F("m-Q4_K_M.gguf", 400), F("mtp-m.gguf", 20), F("MTP/mtp-m-Q4_0.gguf", 14), F("MTP/m-Q8_0-MTP.gguf", 30)]
+        self.assertEqual([v.key for v in hub.variants(files)], ["m-Q4_K_M.gguf"])
+
+    def test_importance_matrices_are_not_offered_as_models(self):
+        files = [F("m-Q4_K_M.gguf", 400), F("imatrix_unsloth.gguf", 9), F("imatrix.gguf", 9), F("m-imatrix.gguf", 9)]
+        self.assertEqual([v.key for v in hub.variants(files)], ["m-Q4_K_M.gguf"])
+
+    def test_a_full_model_with_mtp_in_its_name_is_still_offered(self):
+        files = [F("m-MTP-Q4_K_M.gguf", 400), F("m-Q8_0-MTP.gguf", 800)]
+        self.assertEqual(len(hub.variants(files)), 2)
+
     def test_a_file_without_a_recognisable_quantization_is_labelled_by_name(self):
         self.assertEqual(hub.variants([F("tiny-model.gguf", 5)])[0].label, "tiny-model")
+
+
+class QueryTests(unittest.TestCase):
+    def test_links_and_full_names_point_straight_at_a_model(self):
+        for text in ("Qwen/Qwen3-8B-GGUF", "https://huggingface.co/Qwen/Qwen3-8B-GGUF", "huggingface.co/Qwen/Qwen3-8B-GGUF/tree/main",
+                     "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf?download=true", "hf.co/Qwen/Qwen3-8B-GGUF"):
+            self.assertEqual(hub.parse_query(text).repo_id, "Qwen/Qwen3-8B-GGUF", text)
+        for text in ("qwen", "qwen 7b", "https://example.com/a/b"):
+            self.assertEqual(hub.parse_query(text).repo_id, "", text)
+
+    def test_several_words_become_one_search_term_and_checks(self):
+        got = hub.parse_query("7b qwen2.5 instruct gguf q5_k_m")
+        self.assertEqual((got.term, got.words, got.quant), ("qwen2.5", ("7b", "instruct"), "Q5_K_M"))
+        self.assertEqual(hub.parse_query("qwen 7b instruct").term, "qwen")           # not the longest word
+        self.assertEqual(hub.parse_query("uncensored gemma").term, "gemma")
+        self.assertEqual(hub.parse_query("llama 3.1").term, "llama")
+        self.assertEqual(hub.parse_query("Q4"), hub.Query(quant="Q4"))
+        self.assertEqual(hub.parse_query("   "), hub.Query())
+
+    def test_words_match_however_the_name_is_punctuated(self):
+        self.assertTrue(hub.matches("bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", ("llama3.1", "8b", "instruct")))
+        self.assertTrue(hub.matches("a/Qwen2.5-7B-GGUF", ("7b",)))
+        for name in ("a/Qwen-17B-GGUF", "a/SmolLM2-1.7B-GGUF"):
+            self.assertFalse(hub.matches(name, ("7b",)), name)               # a size is a whole number, not a substring
+
+    def test_parameter_counts_and_short_names_come_from_the_repository_name(self):
+        for name, want in [("a/Qwen3-8B-GGUF", 8_000_000_000), ("a/SmolLM2-1.7B", 1_700_000_000), ("a/Mixtral-8x7B-v0.1", 56_000_000_000),
+                           ("a/Qwen3-30B-A3B-GGUF", 30_000_000_000), ("a/tiny-135M", 135_000_000), ("a/Phi-4-mini", 0), ("a/model-4bit", 0)]:
+            self.assertEqual(hub.params_from_name(name), want, name)
+        self.assertEqual((hub.Repo("acme/Tiny-8B-GGUF").name, hub.Repo("acme/Tiny-8B-GGUF").author), ("Tiny-8B", "acme"))
+
+
+class SearchPageTests(unittest.TestCase):
+    def setUp(self):
+        def repo(downloads, params=0, **extra):
+            return {"downloads": downloads, "params": params, "files": {}, **extra}
+        self.hub = FakeHub({
+            "acme/Llama-3B-Instruct-GGUF": repo(50, 3_000_000_000, arch="llama", context=8192, license="mit"),
+            "acme/Llama-8B-Instruct-GGUF": repo(40, 8_000_000_000),
+            "other/Llama-8B-Base-GGUF": repo(30, 8_000_000_000),
+            "other/Llama-70B-Instruct-GGUF": repo(20, 70_000_000_000, gated="manual"),
+        }).start()
+        self.addCleanup(self.hub.stop)
+
+    def names(self, page):
+        return [r.id for r in page.repos]
+
+    def test_results_carry_what_the_page_shows(self):
+        first = hub.search_page("llama", base=self.hub.base).repos[0]
+        self.assertEqual((first.params, first.architecture, first.context, first.license, first.pipeline, first.gated),
+                         (3_000_000_000, "llama", 8192, "mit", "text-generation", False))
+        self.assertIn("gguf", self.hub.queries[-1]["expand[]"])
+
+    def test_every_word_has_to_match(self):
+        self.assertEqual(self.names(hub.search_page("llama 8b instruct", base=self.hub.base)), ["acme/Llama-8B-Instruct-GGUF"])
+        self.assertEqual(self.hub.queries[0]["search"], ["llama"])             # the family is sent; the rest are checked here
+
+    def test_a_few_hits_also_try_the_next_telling_word(self):
+        for i in range(320):                                    # push the wanted one past everything the first word reaches
+            self.hub.repos[f"crowd/Llama-{i}-GGUF"] = {"downloads": 1000 + i, "files": {}}
+        got = hub.search_page("llama base", base=self.hub.base)
+        self.assertEqual(self.names(got), ["other/Llama-8B-Base-GGUF"])
+        self.assertEqual([q["search"] for q in self.hub.queries][-1], ["base"])
+
+    def test_sizes_are_sent_as_short_numbers(self):
+        hub.search_page(base=self.hub.base, max_params=40_563_617_284)
+        self.assertEqual(self.hub.queries[-1]["num_parameters"], ["max:40.6B"])
+
+    def test_filters_are_sent_and_applied(self):
+        got = hub.search_page(base=self.hub.base, author="other", hide_gated=True)
+        self.assertEqual(self.names(got), ["other/Llama-8B-Base-GGUF"])
+        self.assertEqual((self.hub.queries[-1]["author"], self.hub.queries[-1]["gated"]), (["other"], ["false"]))
+        got = hub.search_page(base=self.hub.base, min_params=5_000_000_000, max_params=10_000_000_000)
+        self.assertEqual(self.names(got), ["acme/Llama-8B-Instruct-GGUF", "other/Llama-8B-Base-GGUF"])
+        self.assertEqual(self.hub.queries[-1]["num_parameters"], ["min:5B,max:10B"])
+
+    def test_following_pages(self):
+        first = hub.search_page(base=self.hub.base, limit=3)
+        self.assertEqual(len(first.repos), 3); self.assertTrue(first.next_url)
+        second = hub.search_page(base=self.hub.base, limit=3, after=first.next_url)
+        self.assertEqual(self.names(second), ["other/Llama-70B-Instruct-GGUF"]); self.assertEqual(second.next_url, "")
+
+    def test_a_next_page_on_another_server_is_not_followed(self):
+        with mock.patch.object(hub, "_json", return_value=([], '<https://elsewhere.example/api/models?cursor=1>; rel="next"')):
+            self.assertEqual(hub.search_page(base=self.hub.base).next_url, "")
+
+    def test_a_server_that_refuses_the_extra_fields_still_returns_results(self):
+        self.hub.reject_expand = True
+        self.assertEqual(len(hub.search_page("llama", base=self.hub.base).repos), 4)
+        self.assertNotIn("expand[]", self.hub.queries[-1])
+        self.assertEqual(hub.get_repo("acme/Llama-3B-Instruct-GGUF", base=self.hub.base).name, "Llama-3B-Instruct")
+
+    def test_one_model_by_name(self):
+        self.assertEqual(hub.get_repo("acme/Llama-8B-Instruct-GGUF", base=self.hub.base).params, 8_000_000_000)
+        with self.assertRaises(hub.HubError) as caught: hub.get_repo("acme/nope", base=self.hub.base)
+        self.assertEqual(caught.exception.code, 401)
 
 
 class FakeServerTests(unittest.TestCase):

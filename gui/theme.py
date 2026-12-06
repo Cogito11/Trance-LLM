@@ -132,6 +132,7 @@ def build_stylesheet() -> str:
     c = dict(C)
     c["arrow_down"] = _url(f"arrow_down{C['arrows']}.svg")
     c["arrow_up"] = _url(f"arrow_up{C['arrows']}.svg")
+    c["check"] = _url(f"check{C['arrows']}.svg")
     c["grad_progress"] = ("qlineargradient(x1:0,y1:0,x2:1,y2:0,"
                           f"stop:0 {C['accent']},stop:1 {C['accent_2']})")
     return _TEMPLATE.format(**c)
@@ -181,6 +182,7 @@ QPushButton:disabled {{ color: {text_disabled}; background: {control}; border-co
 QPushButton#primary {{ background: {accent}; color: {on_accent}; border: none; font-weight: 700; }}
 QPushButton#primary:hover {{ background: {accent_hi}; }}
 QPushButton#primary:disabled {{ background: {accent_disabled}; color: {accent_disabled_text}; }}
+QPushButton#dangerButton {{ color: {danger}; border: 1px solid {danger}; font-weight: 700; }}
 QPushButton#nav {{ text-align: left; background: transparent; border: none; border-left: 3px solid transparent; border-radius: 0 7px 7px 0; padding: 12px 12px 12px 10px; color: {text_subtle}; }}
 QPushButton#nav:hover {{ background: {hover}; color: {text}; }}
 QPushButton#nav:checked {{ background: {accent_wash}; color: {accent}; border-left: 3px solid {accent}; font-weight: 600; }}
@@ -269,6 +271,31 @@ QLabel#aboutLabel {{ color: {text_muted}; font-size: 13px; }}
 QLabel#aboutValue {{ color: {text}; font-size: 13px; }}
 QFrame#runtimeRow {{ background: {control}; border: 1px solid {border}; border-radius: 10px; }}
 QLabel#rowName {{ font-weight: 600; }}
+QLineEdit#findSearch {{ padding: 10px 12px; font-size: 14px; border-radius: 8px; }}
+QLabel#findHeading {{ font-size: 18px; font-weight: 700; }}
+QLabel#findNotice {{ background: {control}; color: {warning}; border: 1px solid {border_strong}; border-radius: 8px; padding: 8px 10px; font-size: 12px; }}
+QLabel#findMessage {{ color: {text_subtle}; }}
+QLabel#findMessage[kind="no"] {{ color: {danger}; }}
+QLabel#fit {{ font-size: 11px; color: {text_muted}; }}
+QLabel#fit[kind="gpu"] {{ color: {success}; }}
+QLabel#fit[kind="ram"] {{ color: {warning}; }}
+QLabel#fit[kind="no"] {{ color: {danger}; }}
+QFrame#findWelcome {{ background: {surface}; border: 1px solid {border}; border-radius: 12px; }}
+QPushButton#familyChip {{ border-radius: 15px; padding: 7px 16px; }}
+QListWidget#resultList::item, QListWidget#resultList::item:hover, QListWidget#resultList::item:selected {{ background: transparent; padding: 0px; }}
+QScrollArea#detailScroll {{ background: {surface}; border: 1px solid {border}; border-radius: 12px; padding: 3px 2px; }}
+QCheckBox#filterCheck {{ background: transparent; spacing: 7px; color: {text_subtle}; font-size: 12px; }}
+QCheckBox#filterCheck::indicator {{ width: 13px; height: 13px; background: {control}; border: 1px solid {border_hover}; border-radius: 4px; }}
+QCheckBox#filterCheck::indicator:checked {{ background: {accent}; border: 1px solid {accent}; image: url({check}); }}
+QCheckBox#filterCheck:focus {{ color: {text}; }}
+QCheckBox#filterCheck::indicator:focus {{ border-color: {accent}; }}
+QWidget#detailContent, QWidget#plain {{ background: transparent; }}
+QSplitter#findSplit::handle {{ background: transparent; }}
+QFrame#bestPick {{ background: {accent_wash}; border: 1px solid {accent}; border-radius: 10px; }}
+QFrame#fileRow {{ background: {control}; border: 1px solid {border}; border-radius: 9px; }}
+QFrame#fileRow QProgressBar {{ min-height: 6px; max-height: 6px; }}
+QFrame#downloadBar {{ background: {raised}; border: 1px solid {border_strong}; border-radius: 10px; }}
+QFrame#downloadBar QProgressBar {{ min-height: 6px; max-height: 6px; }}
 QLabel#badge {{ background: {accent_wash}; color: {accent}; border-radius: 9px; padding: 2px 9px; font-size: 11px; font-weight: 600; }}
 QLabel#versionTag {{ background: transparent; color: {text_muted}; border: 1px solid {border_strong}; border-radius: 9px; padding: 1px 8px; font-size: 11px; }}
 QPushButton#thinkToggle {{ background: transparent; border: 1px solid {border_strong}; border-radius: 13px; padding: 5px 13px; color: {text_muted}; font-size: 12px; font-weight: 600; }}

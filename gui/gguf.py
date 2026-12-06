@@ -58,8 +58,29 @@ def _value(f, kind: int):
     raise ValueError(f"Unsupported GGUF value type {kind}")
 
 
+def helper_kind(path: str | Path) -> str:
+    """What sort of companion file this is ("projector", "drafter" or "imatrix"), or "" for one that can be a model.
+
+    Multimodal projectors are named ``mmproj-*``. MTP drafters (used beside a model for speculative decoding) are
+    named ``mtp-*``, or ``*-MTP`` inside an ``MTP`` folder. Importance matrices (calibration data used to make quantized
+    files) are named ``imatrix*`` or ``*-imatrix``. A full model that merely has "MTP" or "imatrix" in its name,
+    such as ``name-Q4_K_M-imatrix``, is none of these.
+    """
+    path = Path(path)
+    name = path.name.lower()
+    if name.startswith("mmproj"): return "projector"
+    if name.startswith("mtp-") or (path.parent.name.lower() == "mtp" and "mtp" in name): return "drafter"
+    stem = name.removesuffix(".gguf")
+    if (re.match(r"imatrix(?:[-_.]|$)", stem) or re.search(r"[-_.]imatrix$", stem)) and not re.search(r"(?:^|[-_.])(?:i?q\d|bf16|f16|f32)", stem):
+        return "imatrix"
+    return ""
+
+
 def read_gguf_info(path: Path) -> dict:
     """Return a model-picker record for a GGUF file; raises ValueError for anything else."""
+    kind = helper_kind(path)                     # checked before resolving: a cache link points at a blob with no name
+    if kind == "drafter": raise ValueError("MTP drafter files only work beside a full model, so they are not chat models")
+    if kind == "imatrix": raise ValueError("Importance matrix files are calibration data, not chat models")
     path = Path(path).resolve()
     meta = {}
     try:

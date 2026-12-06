@@ -32,8 +32,61 @@ def shard_paths(path: Path) -> list[Path]:
     """All the files of a model: just the file itself, or every part of a split GGUF that is present beside it."""
     match = _SPLIT.match(path.name)
     if not match: return [path]
-    parts = [path.with_name(f"{match['stem']}-{i:05d}-of-{match['count']}.gguf") for i in range(1, int(match["count"]) + 1)]
+    parts = [path.with_name(f"{match['stem']}-{i:05d}-of-{match['count']}{path.suffix}") for i in range(1, int(match["count"]) + 1)]
     return [p for p in parts if p.is_file()] or [path]
+
+
+def deletion_plan(info: dict) -> dict:
+    """What deleting a model would remove: ``files`` (in the order to remove them), ``size`` in bytes and ``notes``.
+
+    A model is every part of a split GGUF, or a Trance checkpoint with its ``.tok`` file. In the Hugging Face cache a
+    model is a link to a stored blob, so both go. Any other link is removed by itself and its target is kept.
+    """
+    listed = Path(info.get("listed_path") or info["path"])
+    if info.get("kind") == "gguf": entries = [p for p in shard_paths(listed) if p.exists() or p.is_symlink()]
+    else: entries = [p for p in (listed, Path(str(listed) + ".tok")) if p.exists() or p.is_symlink()]
+    real, links, notes = [], [], []
+    for entry in entries:
+        if not entry.is_symlink():
+            real.append(entry); continue
+        target = entry.resolve()
+        repo = target.parent.parent                                            # <cache>/models--owner--name
+        if target.parent.name == "blobs" and entry.parent.resolve().is_relative_to(repo / "snapshots"):
+            real.append(target)
+            links += [p for p in sorted((repo / "snapshots").rglob("*")) if p.is_symlink() and p.resolve() == target]
+            links.append(entry)
+        else:
+            links.append(entry)
+            notes.append(f"{entry.name} is a link. Only the link is removed; the file it points to is kept.")
+    files = list(dict.fromkeys([*real, *links]))
+    if listed in files: files.append(files.pop(files.index(listed)))          # the file the model is listed by goes last (see delete_files)
+    size = sum(p.stat().st_size for p in files if p.is_file() and not p.is_symlink())
+    return {"files": files, "size": size, "notes": notes}
+
+
+def delete_files(files: list[Path], *, tidy: list[Path] = (), keep: list[Path] = ()) -> str:
+    """Remove a model's files. Returns "" on success, or what went wrong.
+
+    The last file is the one the model is listed by. It is only removed once all the others are, so a failure leaves
+    the model listed and the rest of its parts can be deleted by trying again.
+
+    Folders left empty are removed too, but only inside the ``tidy`` folders, and never those folders, the ``keep``
+    folders (the places the app looks for models) or anything above them.
+    """
+    problems = []
+    def remove(path: Path):
+        try: path.unlink(missing_ok=True)
+        except OSError as error: problems.append(f"Could not delete {path.name}: {error.strerror or error}.")
+    for path in files[:-1]: remove(path)
+    if files and not problems: remove(files[-1])
+    elif files: problems.append("The model was kept, so you can try again.")
+    roots, protected = [Path(r).resolve() for r in tidy], {Path(k).resolve() for k in keep}
+    for folder in {path.parent.resolve() for path in files}:
+        while folder not in protected and folder not in roots and any(folder.is_relative_to(root) for root in roots):
+            try: folder.rmdir()
+            except OSError: break
+            folder = folder.parent
+    return " ".join(problems)
 
 
 def source_of(info: dict, *, project_models: Path, download_folder: Path, saved: list[str]) -> str:
@@ -57,7 +110,7 @@ def record(info: dict, *, project_models: Path, download_folder: Path, saved: li
     listed = Path(info.get("listed_path") or info["path"])
     source = source_of(info, project_models=project_models, download_folder=download_folder, saved=saved)
     if info.get("kind") == "gguf":
-        parts = shard_paths(path)
+        parts = shard_paths(listed)                 # a cache link keeps the part's name; the blob behind it does not
         size = sum(p.stat().st_size for p in parts if p.is_file()) or info["size_bytes"]
         quant = info.get("quantization") or ""
         facts = [("Format", f"GGUF (version {info['gguf_version']})" if info.get("gguf_version") else "GGUF"), ("Quantization", quant or "Not stated"),

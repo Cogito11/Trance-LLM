@@ -28,6 +28,19 @@ def atomic_json(path: Path, value) -> None:
         temp.unlink(missing_ok=True)
 
 
+def atomic_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def read_json(path: Path, default=None):
     if not path.exists():
         return default
@@ -60,7 +73,8 @@ def discover_models() -> list[dict]:
     models = []
     for path in sorted((ROOT / "models").glob("*.bin")):
         try:
-            models.append(model_info(path))
+            info = model_info(path); info["listed_path"] = str(path)           # model_info follows links; deleting must know the link
+            models.append(info)
         except (OSError, ValueError):
             continue
     return models

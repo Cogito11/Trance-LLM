@@ -91,7 +91,7 @@ A status card at the bottom shows whether the engine is idle, ready, generating 
 
 **Compare** runs the same prompt and settings through model A, then model B, and saves the results locally.
 
-**Models.** *My models* lists every Trance and GGUF model found in `models/`, LM Studio's folders and the Hugging Face cache, with details; *Find models* searches Hugging Face for GGUF files with size and fit estimates and downloads them with resume and hash checking.
+**Models.** *My models* lists every Trance and GGUF model found in `models/`, LM Studio's folders and the Hugging Face cache, with details; *Find models* searches Hugging Face for GGUF models by words or pasted link, filters by publisher and size, suggests the file that suits this computer, and downloads with resume and hash checking.
 
 **Runtimes.** GGUF models need `llama-server`. *Runtimes* lists the built-in Trance engine and every llama.cpp build this system can download, each with a version tag (the installed build, or the newest one available). Downloads are pinned to one llama.cpp release and checked against SHA-256 hashes built into the app before they are unpacked. A model picked before any runtime is installed offers the download on the spot.
 
@@ -105,7 +105,7 @@ Inside the project folder: `models/`, `configs/` and `data/` for your own files,
 
 ### Privacy
 
-The app makes no network requests on its own. The only network uses are two buttons you press yourself: downloading a llama.cpp runtime (github.com) and the Find models page (huggingface.co, only when you search, select a result or download). Setup from source also downloads Python packages. Afterwards the llama.cpp server listens on `127.0.0.1` only, on a random port, behind a random per-launch API key, and stops when you switch engines, start training or close the app.
+The app makes no network requests on its own. The only network uses are two buttons you press yourself: downloading a llama.cpp runtime (github.com) and the Find models page (huggingface.co, only when you search or filter results, open a model or download). Setup from source also downloads Python packages. Afterwards the llama.cpp server listens on `127.0.0.1` only, on a random port, behind a random per-launch API key, and stops when you switch engines, start training or close the app.
 
 ---
 

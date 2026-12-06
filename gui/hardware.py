@@ -7,15 +7,40 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
-from functools import lru_cache
+import threading
 
 OVERHEAD = 1.2          # a loaded model needs its weights plus room for the context and compute buffers
 
 
-@lru_cache(maxsize=1)
+_result: tuple[int, int] | None = None
+_thread: threading.Thread | None = None
+
+
+def _probe():
+    global _result
+    _result = (_gpu_memory(), _ram())
+
+
+def start():
+    """Begin working out this computer's memory in the background (asking the GPU can take seconds). Safe to call again."""
+    global _thread
+    if _result is None and (_thread is None or not _thread.is_alive()):
+        _thread = threading.Thread(target=_probe, name="memory-probe", daemon=True); _thread.start()
+
+
+def ready() -> bool:
+    return _result is not None
+
+
 def memory() -> tuple[int, int]:
-    """(GPU memory in bytes, system RAM in bytes); 0 when it cannot be determined. GPU memory is the largest NVIDIA card."""
-    return _gpu_memory(), _ram()
+    """(GPU memory in bytes, system RAM in bytes); 0 when it cannot be determined. GPU memory is the largest NVIDIA card.
+
+    Never waits for a probe that ``start`` has begun: until it finishes this is (0, 0), which reads as "unknown".
+    Without ``start`` the first call does the work itself.
+    """
+    if _result is None and _thread is not None and _thread.is_alive(): return 0, 0
+    if _result is None: _probe()
+    return _result
 
 
 def _ram() -> int:

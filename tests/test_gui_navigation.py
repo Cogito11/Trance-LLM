@@ -58,7 +58,8 @@ class ChatNavigationTests(unittest.TestCase):
         class Menu(QMenu):
             def exec(menu,position=None,*args):
                 shown.extend(action.text() for action in menu.actions())
-                return next((action for action in menu.actions() if action.text()==label and action.isEnabled()),None)
+                every=[action for action in menu.actions()]+[sub for action in menu.actions() if action.menu() for sub in action.menu().actions()]
+                return next((action for action in every if action.text()==label and action.isEnabled()),None)
         with patch("gui.app.QMenu",Menu): trigger()
         return shown
 
@@ -206,9 +207,31 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertFalse(self.window.statusBar().isVisible())
         path=self.state/"export.json"
         with patch("gui.app.QFileDialog.getSaveFileName",return_value=(str(path),"JSON")):
-            shown=self.choose_from_menu(lambda:QTest.mouseClick(self.window.chat_menu_button,Qt.MouseButton.LeftButton),"Export")
+            shown=self.choose_from_menu(lambda:QTest.mouseClick(self.window.chat_menu_button,Qt.MouseButton.LeftButton),"Export as JSON")
         self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
         self.assertEqual(read_json(path)["messages"][-1]["content"],"mock reply")
+
+    def test_export_is_one_menu_item_that_opens_the_two_formats(self):
+        self.load_mock();self.reply("What is 2+2?","It is **four**.")
+        seen=[]
+        class Menu(QMenu):
+            def exec(menu,position=None,*args):
+                export=next(a for a in menu.actions() if a.text()=="Export")
+                seen.append([a.text() for a in export.menu().actions()]);return None
+        with patch("gui.app.QMenu",Menu): QTest.mouseClick(self.window.chat_menu_button,Qt.MouseButton.LeftButton)
+        self.assertEqual(seen,[["Export as Markdown","Export as JSON"]])
+
+    def test_a_chat_can_be_exported_as_markdown(self):
+        self.load_mock();self.reply("What is 2+2?","It is **four**.")
+        path=self.state/"chat.md"
+        with patch("gui.app.QFileDialog.getSaveFileName",return_value=(str(path),"Markdown")) as dialog:
+            shown=self.choose_from_menu(lambda:QTest.mouseClick(self.window.chat_menu_button,Qt.MouseButton.LeftButton),"Export as Markdown")
+        self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
+        self.assertTrue(dialog.call_args.args[2].endswith(".md"));self.assertIn("*.md",dialog.call_args.args[3])
+        text=path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("# What is 2+2?\n"));self.assertIn("## You\n\nWhat is 2+2?",text);self.assertIn("\n\nIt is **four**.\n",text)
+        with patch("gui.app.QFileDialog.getSaveFileName",return_value=("","")):                  # cancelling the dialog writes nothing
+            self.choose_from_menu(lambda:QTest.mouseClick(self.window.chat_menu_button,Qt.MouseButton.LeftButton),"Export as Markdown")
 
     def test_message_box_grows_for_wrapped_text_and_shrinks_when_cleared(self):
         self.app.processEvents()
@@ -1247,7 +1270,7 @@ class ChatNavigationTests(unittest.TestCase):
         QTest.mousePress(self.window.chat_list.viewport(),Qt.MouseButton.RightButton,pos=position)
         QTest.mouseRelease(self.window.chat_list.viewport(),Qt.MouseButton.RightButton,pos=position)
         self.assertEqual(self.window.current_chat["id"],temporary_id)
-        for label,method in (("Rename","_rename_chat"),("Duplicate","_duplicate_chat"),("Export","_export_chat"),("Delete","_delete_chat")):
+        for label,method in (("Rename","_rename_chat"),("Duplicate","_duplicate_chat"),("Export as JSON","_export_chat"),("Delete","_delete_chat")):
             with patch.object(self.window,method) as callback:
                 shown=self.choose_from_menu(lambda:self.window._chat_context_menu(position),label)
                 self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])

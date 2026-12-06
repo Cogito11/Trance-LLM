@@ -241,7 +241,8 @@ class WindowCase(AppCase):
         class Menu(QMenu):
             def exec(menu, position=None, *args):
                 shown.extend((a.text(), a.isEnabled()) for a in menu.actions())
-                return next((a for a in menu.actions() if a.text() == label and a.isEnabled()), None)
+                every = list(menu.actions()) + [s for a in menu.actions() if a.menu() for s in a.menu().actions()]
+                return next((a for a in every if a.text() == label and a.isEnabled()), None)
         with patch("gui.app.QMenu", Menu): trigger()
         return shown
 
@@ -607,7 +608,7 @@ class ChatActionTests(WindowCase):
 
     def test_header_menu_actions_target_the_open_chat(self):
         w = self.w; chat = self.chat_with(w); w.chats.append(chat); w._refresh_chats(); self.show_chat(w, chat)
-        for label, method in (("Rename", "_rename_chat"), ("Duplicate", "_duplicate_chat"), ("Export", "_export_chat"), ("Delete", "_delete_chat")):
+        for label, method in (("Rename", "_rename_chat"), ("Duplicate", "_duplicate_chat"), ("Export as JSON", "_export_chat"), ("Delete", "_delete_chat")):
             with patch.object(w, method) as callback:
                 self.choose_from_menu(lambda: QTest.mouseClick(w.chat_menu_button, Qt.MouseButton.LeftButton), label)
                 callback.assert_called_once_with(chat["id"])
@@ -628,7 +629,7 @@ class ChatActionTests(WindowCase):
         open_chat = self.chat_with(w, (("the open one", "yes"),)); w.chats.append(open_chat); w._refresh_chats(); self.show_chat(w, open_chat)
         target = Path(self.temp.name) / "out.json"
         with patch("gui.app.QFileDialog.getSaveFileName", return_value=(str(target), "JSON")) as dialog:
-            self.choose_from_menu(lambda: w._chat_context_menu(w.chat_list.visualItemRect(w.chat_list.item(0)).center()), "Export")
+            self.choose_from_menu(lambda: w._chat_context_menu(w.chat_list.visualItemRect(w.chat_list.item(0)).center()), "Export as JSON")
         self.assertEqual(read_json(target)["id"], other["id"])
         self.assertEqual(dialog.call_args.args[2], "Other- chat-1.json")                      # a safe file name from the title
         self.assertEqual(w.current_chat["id"], open_chat["id"])

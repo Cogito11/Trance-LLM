@@ -4,19 +4,21 @@ from __future__ import annotations
 import os
 import struct
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu
 
-from gui import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION, huggingface as hub, library
+from gui import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION, hardware, huggingface as hub, library
 from gui.gguf import read_gguf_info
-from gui.models_pages import FindModelsPage, MyModelsPage
+from gui.find_models import ENTRY, FindModelsPage, _DownloadWorker, recommend
+from gui.models_pages import MyModelsPage
 from gui.settings import SettingsPage
 from tests.fake_hub import FakeHub
 from tests.test_gguf import chat_model, gguf_bytes, kv_str, kv_u32, write
@@ -197,6 +199,185 @@ class FindModelsPageTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: "gated" in self.page.message.text()))
         self.assertEqual(self.page.variants, [])
 
+    # -- narrowing, comparing and choosing ------------------------------------------------------------------------
+    def searches(self):
+        return [path for path, _ in self.hub.log if path == "/api/models"]
+
+    def settle(self):
+        self.assertTrue(wait_for(lambda: self.page.search_button.isEnabled()))
+
+    def ids(self):
+        return [self.page.results.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.page.results.count())]
+
+    def test_filters_wait_for_a_first_search_then_apply_at_once(self):
+        self.page.publisher.setCurrentIndex(1); self.page.hide_gated.setChecked(True); QTest.qWait(300)
+        self.assertEqual(self.hub.log, [])                                         # choosing a filter is not asking for anything
+        self.page.reset_button.click(); QTest.qWait(100); self.assertEqual(self.hub.log, [])
+        self.page.run_search(popular=True); self.settle()
+        self.assertEqual(self.page.results.count(), 3)
+        self.page.hide_gated.setChecked(True); self.settle()
+        self.assertEqual(len(self.searches()), 2); self.assertTrue(self.page.reset_button.isVisible())
+
+    def test_searching_does_not_open_a_model_by_itself(self):
+        self.page.family_buttons[0].click(); self.settle()
+        self.page.run_search(popular=True); self.settle(); QTest.qWait(300)
+        self.assertEqual(self.page.results.currentRow(), -1)
+        self.assertEqual({path for path, _ in self.hub.log}, {"/api/models"})
+
+    def test_a_pasted_link_opens_that_model(self):
+        self.page.query.setText(f"https://huggingface.co/{self.repo}/tree/main"); self.page.run_search()
+        self.assertTrue(wait_for(lambda: self.page.variants))
+        self.assertEqual((self.ids(), self.page.repo_id), ([self.repo], self.repo))
+        self.assertIn("Exact match", self.page.status.text())
+
+    def test_an_unknown_full_name_falls_back_to_searching(self):
+        self.page.query.setText("acme/Sec"); self.page.run_search()
+        self.assertTrue(wait_for(lambda: self.page.results.count()))
+        self.assertEqual(self.ids(), ["acme/Second-GGUF"])
+
+    def test_no_matches_offers_a_way_out(self):
+        self.page.query.setText("zzzz"); self.page.run_search(); self.settle()
+        self.assertTrue(self.page.clear_button.isVisible()); self.assertEqual(self.page.body.currentIndex(), 0)
+        self.page.clear_button.click(); self.assertTrue(wait_for(lambda: self.page.results.count() == 3))
+        self.assertEqual(self.page.query.text(), "")
+
+    def test_a_failed_search_can_be_retried(self):
+        good, self.page.base = self.page.base, "http://127.0.0.1:9"
+        self.page.query.setText("tiny"); self.page.run_search(); self.settle()
+        self.assertTrue(self.page.retry_button.isVisible() and self.page.message.isVisible())
+        self.page.base = good; self.page.query.setText("tiny"); self.page.run_search()
+        self.assertTrue(wait_for(lambda: self.page.results.count() == 1))
+        self.assertFalse(self.page.message.isVisible())
+
+    def test_a_slow_earlier_search_cannot_replace_a_newer_one(self):
+        real = hub.search_page
+        def slow_for_tiny(**kw):
+            if kw["query"] == "tiny": time.sleep(0.8)
+            return real(**kw)
+        with patch.object(hub, "search_page", slow_for_tiny):
+            self.page.query.setText("tiny"); self.page.run_search()
+            self.page.query.setText("second"); self.page.run_search()
+            self.assertTrue(wait_for(lambda: self.page.results.count()))
+            self.assertTrue(wait_for(lambda: not self.page.threads))                # both replies have arrived
+            QTest.qWait(100)
+        self.assertEqual(self.ids(), ["acme/Second-GGUF"])
+
+    def test_the_suggested_file_is_shown_first_and_downloads_like_its_row(self):
+        with patch.object(hardware, "memory", return_value=(12 << 30, 32 << 30)):
+            self.page.resize(1000, 700)
+            self.search(); self.select(0)
+            self.assertTrue(self.page.best.isVisible()); self.assertEqual(self.page.best_name.text(), "Q4_K_M")
+            done = Spy(self.page.downloaded); self.page.best_button.click()
+            self.assertEqual(self.page.best_button.text(), "Cancel"); self.assertTrue(self.page.download_bar.isVisible())
+            self.assertTrue(wait_for(lambda: done.count() == 1))
+            self.assertEqual(self.page.best_button.text(), "Load")
+
+    def test_a_file_format_in_the_search_picks_that_file(self):
+        self.search("tiny q8"); self.select(0)
+        self.assertEqual((self.page.best_name.text(), self.page.best_eyebrow.text()), ("Q8_0", "THE FILE YOU SEARCHED FOR"))
+        self.search("tiny q2"); self.select(0)
+        self.assertIn("no Q2 file", self.page.repo_note.text())
+
+    def test_the_download_stays_in_view_and_can_be_loaded_from_the_bar(self):
+        self.search(); self.select(0)
+        done, load = Spy(self.page.downloaded), Spy(self.page.load_requested)
+        self.page.rows["Tiny-Q4_K_M.gguf"].button.click()
+        self.page.query.setText("second"); self.page.run_search()                  # look at something else meanwhile
+        self.assertTrue(wait_for(lambda: done.count() == 1)); self.settle()
+        self.assertTrue(self.page.download_bar.isVisible()); self.assertIn("Downloaded", self.page.bar_title.text())
+        self.page.bar_button.click()
+        self.assertEqual(load[0], [str((self.root / "acme/Tiny-GGUF/Tiny-Q4_K_M.gguf").resolve())])
+        self.search("tiny")
+        self.assertTrue(self.page.results.item(0).data(ENTRY)[1])                  # and the list says it is here
+
+    def test_a_failed_download_can_be_resumed_from_the_bar(self):
+        self.search(); self.select(0)
+        self.hub.cut_after["Tiny-Q8_0.gguf"] = 100_000
+        self.page.rows["Tiny-Q8_0.gguf"].button.click()
+        self.assertTrue(wait_for(lambda: self.page.worker is None and self.page.message.isVisible()))
+        self.assertEqual(self.page.bar_button.text(), "Resume")
+        self.page.query.setText("second"); self.page.run_search(); self.settle()
+        done = Spy(self.page.downloaded); self.page.bar_button.click()
+        self.assertTrue(wait_for(lambda: done.count() == 1))
+
+    def test_progress_survives_files_over_two_gigabytes(self):
+        def big(repo_id, variant, root, progress, cancelled, base=None):
+            progress(1_000_000, 4_800_000_000); return [root / "x.gguf"]
+        worker = _DownloadWorker("a/b", None, self.root, "", self.page)
+        got = Spy(worker.progress)
+        with patch.object(hub, "download", big):
+            worker.start(); self.assertTrue(wait_for(lambda: got.count())); worker.wait()
+        self.assertEqual(got[0], [1_000_000, 4_800_000_000])
+
+    def test_an_empty_first_batch_can_be_searched_further(self):
+        empty = hub.Page([], f"{self.hub.base}/api/models?filter=gguf")
+        self.page._searched_for = "x"; self.page._search_args = dict(query="", base=self.hub.base)
+        self.page._searched(empty, False, append=False); self.page._next_url = empty.next_url
+        self.assertTrue(self.page.further_button.isVisible())
+        self.page._say("old error", error=True); self.page.further_button.click()
+        self.assertFalse(self.page.message.isVisible())
+        self.assertTrue(wait_for(lambda: self.page.results.count() == 3))
+
+    def test_a_split_model_is_downloaded_only_when_every_part_is_here(self):
+        folder = self.root / "acme/Big-GGUF"; folder.mkdir(parents=True)
+        (folder / "big-00001-of-00002.gguf").write_bytes(b"x")
+        self.assertFalse(self.page._has_files("acme/Big-GGUF"))
+        (folder / "big-00002-of-00002.gguf").write_bytes(b"x")
+        self.assertTrue(self.page._has_files("acme/Big-GGUF"))
+
+    def test_helper_files_alone_do_not_count_as_a_downloaded_model(self):
+        folder = self.root / "acme/Help-GGUF"; (folder / "MTP").mkdir(parents=True)
+        (folder / "MTP" / "mtp-help-Q4_0.gguf").write_bytes(b"x"); (folder / "mmproj-help.gguf").write_bytes(b"x")
+        self.assertFalse(self.page._has_files("acme/Help-GGUF"))
+        (folder / "help-Q4_K_M.gguf").write_bytes(b"x")
+        self.assertTrue(self.page._has_files("acme/Help-GGUF"))
+
+    def test_a_slow_gpu_answer_does_not_hold_up_the_page(self):
+        import threading, time
+        release = threading.Event()
+        def slow_gpu():
+            release.wait(10); return 8 << 30
+        with patch.object(hardware, "_result", None), patch.object(hardware, "_thread", None), \
+                patch.object(hardware, "_gpu_memory", slow_gpu), patch.object(hardware, "_ram", return_value=16 << 30):
+            page = FindModelsPage(self.root, base=self.hub.base); self.addCleanup(dispose, page)
+            started = time.monotonic(); page.show(); QApplication.processEvents()
+            self.assertLess(time.monotonic() - started, 1.0)                           # it did not wait for the GPU
+            self.assertIn("Checking", page.memory_label.text()); self.assertEqual(hardware.memory(), (0, 0))
+            self.assertGreaterEqual(page.size_filter.findData("fits"), 0)
+            release.set(); end = time.monotonic() + 5
+            while "Checking" in page.memory_label.text() and time.monotonic() < end: QTest.qWait(50)
+            self.assertEqual(page.memory_label.text(), "This computer: 8 GB GPU  \u00b7  16 GB RAM")
+            self.assertEqual(hardware.memory(), (8 << 30, 16 << 30))
+
+    def test_the_page_drops_the_fits_filter_once_it_learns_the_memory_is_unknown(self):
+        with patch.object(hardware, "_result", None), patch.object(hardware, "_thread", None), \
+                patch.object(hardware, "_gpu_memory", return_value=0), patch.object(hardware, "_ram", return_value=0):
+            page = FindModelsPage(self.root, base=self.hub.base); self.addCleanup(dispose, page)
+            page.show(); end = __import__("time").monotonic() + 5
+            while "Checking" in page.memory_label.text() and __import__("time").monotonic() < end: QTest.qWait(50)
+            self.assertEqual(page.size_filter.findData("fits"), -1); self.assertEqual(page.memory_label.text(), "")
+
+    def test_files_sharing_a_format_are_told_apart_by_name(self):
+        self.hub.repos["acme/Two-GGUF"] = {"files": {"a-Q4_K_M.gguf": b"x" * 10, "b-Q4_K_M.gguf": b"x" * 20}}
+        self.search("two"); self.select(0)
+        self.assertEqual([self.page.rows[k].detail.text() for k in self.page.rows], ["a-Q4_K_M.gguf", "b-Q4_K_M.gguf"])
+
+    def test_a_format_in_the_search_finds_the_unsloth_spelling(self):
+        self.hub.repos["acme/Dyn-GGUF"] = {"files": {"d-UD-Q4_K_XL.gguf": b"x" * 10}}
+        self.search("dyn q4_k_xl"); self.select(0)
+        self.assertEqual(self.page.best_name.text(), "UD-Q4_K_XL"); self.assertNotIn("no Q4", self.page.repo_note.text())
+
+    def test_a_narrow_page_shows_the_list_then_the_model(self):
+        self.page.resize(480, 700); self.search()
+        self.assertTrue(self.page.list_panel.isVisible()); self.assertFalse(self.page.detail_panel.isVisible())
+        self.select(0); self.page._open_details()
+        self.assertFalse(self.page.list_panel.isVisible()); self.assertTrue(self.page.back_button.isVisible())
+        self.page.back_button.click(); self.assertTrue(self.page.list_panel.isVisible())
+        self.page.resize(1000, 700); QTest.qWait(50)
+        self.assertTrue(self.page.list_panel.isVisible() and self.page.detail_panel.isVisible())
+        self.assertLessEqual(self.page.minimumSizeHint().width(), 420)
+
+
     def test_an_unreachable_server_is_reported_and_the_search_button_comes_back(self):
         self.page.base = "http://127.0.0.1:9"; self.page.query.setText("x"); self.page.run_search()
         self.assertTrue(wait_for(lambda: self.page.search_button.isEnabled() and "reach" in self.page.message.text()))
@@ -285,5 +466,239 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.assertIn(str((folder / "acme/Tiny-GGUF/Tiny-Q4_K_M.gguf").resolve()), window.preferences["gguf_paths"])   # outside the scanned folders, so it is remembered
 
 
+class RecommendationTests(unittest.TestCase):
+    GIB = 1 << 30
+
+    def variants(self, *sizes):
+        return [hub.Variant(label, [hub.RepoFile(f"m-{label}.gguf", int(gib * self.GIB))]) for label, gib in sizes]
+
+    def pick(self, variants, gpu, ram):
+        got, why = recommend(variants, gpu * self.GIB, ram * self.GIB)
+        return (got.label if got else None), why
+
+    def test_it_prefers_q4_k_m_when_it_fits_the_gpu(self):
+        files = self.variants(("Q2_K", 3), ("Q4_K_M", 5), ("Q8_0", 8))
+        self.assertEqual(self.pick(files, 12, 32)[0], "Q4_K_M")
+
+    def test_it_steps_down_to_stay_on_the_gpu(self):
+        files = self.variants(("Q2_K", 3), ("Q3_K_M", 4), ("Q4_K_M", 6), ("Q8_0", 9))
+        self.assertEqual(self.pick(files, 6, 32)[0], "Q3_K_M")
+
+    def test_it_falls_back_to_ram_and_says_it_is_slower(self):
+        label, why = self.pick(self.variants(("Q2_K", 11), ("Q4_K_M", 18)), 8, 32)
+        self.assertEqual(label, "Q4_K_M"); self.assertIn("slower", why)
+        self.assertEqual(self.pick(self.variants(("Q4_K_M", 5)), 0, 16)[0], "Q4_K_M")
+
+    def test_it_only_mentions_ram_for_a_file_that_would_use_it(self):
+        label, why = self.pick(self.variants(("alpha", 3), ("beta", 5)), 12, 32)               # no format in the names
+        self.assertEqual(label, "beta"); self.assertNotIn("RAM", why)
+        label, why = self.pick(self.variants(("IQ2_XS", 5), ("Q8_0", 20)), 8, 32)
+        self.assertEqual(label, "IQ2_XS"); self.assertNotIn("slower", why)
+
+    def test_it_suggests_nothing_when_nothing_can_run(self):
+        label, why = self.pick(self.variants(("Q4_K_M", 90)), 8, 32)
+        self.assertIsNone(label); self.assertIn("smaller model", why)
+
+    def test_unknown_memory_still_offers_the_usual_choice(self):
+        self.assertEqual(self.pick(self.variants(("Q4_K_M", 5), ("Q8_0", 8)), 0, 0)[0], "Q4_K_M")
+        self.assertEqual(self.pick([], 8, 32), (None, ""))
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeletionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.root = Path(self.tmp.name).resolve(); self.addCleanup(self.tmp.cleanup)
+
+    def info(self, path, kind="gguf", **extra):
+        return {"kind": kind, "path": str(path), **extra}
+
+    def test_a_split_model_deletes_every_part(self):
+        parts = [self.root / "dl/acme/Big" / f"big-{i:05d}-of-00003.gguf" for i in (1, 2, 3)]
+        for part in parts: part.parent.mkdir(parents=True, exist_ok=True); part.write_bytes(b"x" * 10)
+        plan = library.deletion_plan(self.info(parts[0]))
+        self.assertEqual(sorted(plan["files"]), parts); self.assertEqual(plan["files"][-1], parts[0]); self.assertEqual(plan["size"], 30)
+        self.assertEqual(library.delete_files(plan["files"], tidy=[self.root / "dl"]), "")
+        self.assertFalse((self.root / "dl/acme").exists())                      # the emptied folders go...
+        self.assertTrue((self.root / "dl").is_dir())                            # ...but not the folder that was being tidied
+
+    def test_a_trance_model_takes_its_tokenizer_file(self):
+        model = self.root / "m.bin"; model.write_bytes(b"x" * 5); Path(str(model) + ".tok").write_bytes(b"y" * 3)
+        plan = library.deletion_plan(self.info(model, "trance"))
+        self.assertEqual([p.name for p in plan["files"]], ["m.bin.tok", "m.bin"]); self.assertEqual(plan["size"], 8)
+
+    def test_folders_with_other_files_are_kept(self):
+        model = self.root / "dl/acme/a.gguf"; model.parent.mkdir(parents=True); model.write_bytes(b"x"); (model.parent / "notes.txt").write_text("keep")
+        library.delete_files([model], tidy=[self.root / "dl"])
+        self.assertTrue((model.parent / "notes.txt").is_file())
+
+    def test_folders_outside_the_tidy_list_are_never_removed(self):
+        model = self.root / "elsewhere/a.gguf"; model.parent.mkdir(); model.write_bytes(b"x")
+        library.delete_files([model], tidy=[self.root / "dl"])
+        self.assertTrue(model.parent.is_dir())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_hugging_face_cache_model_removes_the_link_and_the_blob(self):
+        repo = self.root / "hub/models--acme--Tiny"; blob = repo / "blobs/abc123"; link = repo / "snapshots/rev1/tiny-Q4_K_M.gguf"
+        blob.parent.mkdir(parents=True); link.parent.mkdir(parents=True); blob.write_bytes(b"x" * 20); link.symlink_to(blob)
+        other = repo / "snapshots/rev2/tiny-Q4_K_M.gguf"; other.parent.mkdir(); other.symlink_to(blob)         # another revision of the same file
+        plan = library.deletion_plan(self.info(blob, listed_path=str(link)))
+        self.assertEqual(plan["size"], 20); self.assertIn(blob, plan["files"]); self.assertIn(link, plan["files"]); self.assertIn(other, plan["files"])
+        self.assertEqual(library.delete_files(plan["files"]), "")
+        self.assertFalse(blob.exists() or link.is_symlink() or other.is_symlink())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_any_other_link_is_removed_without_touching_what_it_points_to(self):
+        real = self.root / "keep/real.gguf"; real.parent.mkdir(); real.write_bytes(b"x" * 9)
+        link = self.root / "dl/link.gguf"; link.parent.mkdir(); link.symlink_to(real)
+        plan = library.deletion_plan(self.info(real, listed_path=str(link)))
+        self.assertEqual(plan["files"], [link]); self.assertEqual(plan["size"], 0); self.assertTrue(plan["notes"])
+        library.delete_files(plan["files"])
+        self.assertTrue(real.is_file()); self.assertFalse(link.is_symlink())
+
+    def test_a_failure_part_way_keeps_the_model_listed_and_removes_the_rest_on_retry(self):
+        parts = [self.root / f"big-{i:05d}-of-00003.gguf" for i in (1, 2, 3)]
+        for part in parts: part.write_bytes(b"x")
+        plan = library.deletion_plan(self.info(parts[0]))
+        self.assertEqual(plan["files"][-1], parts[0])                              # the listed file goes last
+        real = Path.unlink
+        def flaky(path, missing_ok=False):
+            if path.name == parts[1].name: raise PermissionError(13, "Permission denied")
+            return real(path, missing_ok=missing_ok)
+        with patch.object(Path, "unlink", flaky):
+            message = library.delete_files(plan["files"])
+        self.assertIn("big-00002", message); self.assertIn("try again", message)
+        self.assertTrue(parts[0].is_file()); self.assertFalse(parts[2].exists())   # nothing hidden: the model is still found, and what could go has gone
+        self.assertEqual(library.delete_files(library.deletion_plan(self.info(parts[0]))["files"]), "")
+        self.assertFalse(any(p.exists() for p in parts))
+
+    def test_split_parts_with_a_capital_suffix_are_all_found(self):
+        parts = [self.root / f"M-{i:05d}-of-00002.GGUF" for i in (1, 2)]
+        for part in parts: part.write_bytes(b"x")
+        self.assertEqual(sorted(library.deletion_plan(self.info(parts[0]))["files"]), parts)
+
+    def test_folders_that_are_scanned_for_models_are_never_tidied_away(self):
+        model = self.root / "home/.lmstudio/models/owner/repo/m.gguf"; model.parent.mkdir(parents=True); model.write_bytes(b"x")
+        library.delete_files([model], tidy=[self.root / "home"], keep=[self.root / "home/.lmstudio/models"])
+        self.assertFalse((self.root / "home/.lmstudio/models/owner").exists())
+        self.assertTrue((self.root / "home/.lmstudio/models").is_dir())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_trance_model_that_is_a_link_removes_only_the_link(self):
+        real = self.root / "elsewhere/m.bin"; real.parent.mkdir(); real.write_bytes(b"x"); Path(str(real) + ".tok").write_bytes(b"y")
+        link = self.root / "models/m.bin"; link.parent.mkdir(); link.symlink_to(real)
+        plan = library.deletion_plan(self.info(real, "trance", listed_path=str(link)))
+        self.assertEqual(plan["files"], [link]); self.assertTrue(plan["notes"])
+        library.delete_files(plan["files"]); self.assertTrue(real.is_file()); self.assertTrue(Path(str(real) + ".tok").is_file())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_link_inside_the_download_folder_counts_as_being_downloaded_into(self):
+        page = FindModelsPage(self.root / "dl", base="http://127.0.0.1:9"); self.addCleanup(dispose, page)
+        outside = self.root / "outside/x.gguf"; outside.parent.mkdir(); outside.write_bytes(b"x")
+        link = self.root / "dl/acme/Repo/x.gguf"; link.parent.mkdir(parents=True); link.symlink_to(outside)
+        page.worker = object(); page.active_root, page.active_repo = self.root / "dl", "acme/Repo"
+        self.assertTrue(page.is_downloading_into([link])); self.assertFalse(page.is_downloading_into([outside]))
+        page.worker = None
+
+    def test_a_file_that_cannot_be_removed_is_reported(self):
+        target = self.root / "a.gguf"; target.write_bytes(b"x")
+        with patch.object(Path, "unlink", side_effect=PermissionError(13, "Permission denied")):
+            self.assertIn("Permission denied", library.delete_files([target]))
+
+
+class DeleteFromMyModelsTests(unittest.TestCase):
+    def setUp(self):
+        from gui import app as appmod
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.dl = Path(self.tmp.name).resolve() / "downloads"
+        self.model = write(self.dl / "acme/Tiny-GGUF/Tiny-Q4_K_M.gguf", *chat_model("Doomed"))
+        self.other = write(self.dl / "acme/Other-GGUF/Other-Q4_K_M.gguf", *chat_model("Survivor"))
+        scan = patch("gui.app.discover_gguf", return_value=[]); scan.start(); self.addCleanup(scan.stop)
+        runs = patch("gui.app.latest_run", return_value=None); runs.start(); self.addCleanup(runs.stop)
+        self.window = appmod.MainWindow(state_dir=Path(self.tmp.name) / "state"); self.window.timer.stop()
+        self.window.show(); self.addCleanup(lambda: dispose(self.window))
+        self.window.find_models_page.set_download_folder(self.dl); self.window._set_download_folder(str(self.dl))
+        self.window.preferences["gguf_paths"] = [str(self.model.resolve()), str(self.other.resolve())]
+        self.window.preferences["default_model"] = str(self.model.resolve())
+        self.window.refresh_models(); self.window._show_page(7)
+
+    def choose(self, row, label):
+        """Open a row's three-dots menu and pick `label` (a real QMenu.exec would block); returns {label: (enabled, tooltip)}."""
+        seen = {}
+        class Menu(QMenu):
+            def exec(menu, *args):
+                for a in menu.actions(): seen[a.text()] = (a.isEnabled(), a.toolTip())
+                return next((a for a in menu.actions() if a.text() == label and a.isEnabled()), None)
+        with patch("gui.models_pages.QMenu", Menu): row.more_button.click()
+        return seen
+
+    def rows(self):
+        from gui.models_pages import ModelRow
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)               # rows that were replaced are deleted later
+        return {r.rec["title"]: r for r in self.window.my_models_page.findChildren(ModelRow)}
+
+    def test_deleting_asks_first_then_removes_only_that_model(self):
+        self.choose(self.rows()["Doomed"], "Delete\u2026")
+        prompt = self.window.delete_prompt
+        self.assertTrue(prompt.isVisible()); self.assertIn("Doomed", prompt.title.text()); self.assertIn("Tiny-Q4_K_M.gguf", prompt.files.toPlainText())
+        self.assertTrue(self.model.is_file())                                          # nothing is deleted by asking
+        prompt.cancel_button.click(); self.assertTrue(self.model.is_file()); self.assertFalse(prompt.isVisible())
+        self.choose(self.rows()["Doomed"], "Delete\u2026"); prompt.delete_button.click()
+        self.assertFalse(self.model.exists()); self.assertTrue(self.other.is_file())
+        self.assertFalse((self.dl / "acme/Tiny-GGUF").exists())
+        self.assertEqual(sorted(self.rows()), ["Survivor"])
+        self.assertIn("Deleted", self.window.statusBar().currentMessage())
+        self.assertNotIn(str(self.model.resolve()), self.window.preferences["gguf_paths"]); self.assertEqual(self.window.preferences["default_model"], "")
+
+    def test_the_menu_has_show_folder_and_delete_and_show_folder_opens_the_folder(self):
+        row = self.rows()["Doomed"]; spy = Spy(row.folder_requested)
+        with patch("gui.app.QDesktopServices.openUrl") as opened: seen = self.choose(row, "Show folder")
+        opened.assert_called_once()
+        self.assertEqual(list(seen), ["Show folder", "Delete\u2026"]); self.assertTrue(seen["Delete\u2026"][0])
+        self.assertEqual(spy, [[str(self.model.parent)]])
+        self.assertFalse(self.window.delete_prompt.isVisible()); self.assertTrue(self.model.is_file())
+
+    def test_the_row_shows_load_details_and_one_more_button(self):
+        row = self.rows()["Doomed"]
+        self.assertEqual([row.load_button.text(), row.details_button.text(), row.more_button.text()], ["Load", "Details", "\u22ef"])
+        self.assertFalse(hasattr(row, "delete_button")); self.assertFalse(hasattr(row, "folder_button"))
+
+    def test_the_loaded_model_cannot_be_deleted(self):
+        path = str(self.model.resolve())
+        with patch.object(type(self.window), "active_model", property(lambda s: path)):
+            self.window.refresh_models()
+            row = self.rows()["Doomed"]
+            seen = self.choose(row, "Delete\u2026")
+            self.assertFalse(seen["Delete\u2026"][0]); self.assertIn("Eject", seen["Delete\u2026"][1]); self.assertFalse(self.window.delete_prompt.isVisible())
+            self.window._ask_delete_model(path)                                        # even if asked another way
+            self.assertFalse(self.window.delete_prompt.isVisible()); self.assertIn("Eject", self.window.statusBar().currentMessage())
+        self.assertTrue(self.model.is_file())
+
+    def test_a_model_that_gets_loaded_while_the_question_is_open_is_not_deleted(self):
+        path = str(self.model.resolve())
+        self.choose(self.rows()["Doomed"], "Delete\u2026")
+        with patch.object(type(self.window), "active_model", property(lambda s: path)):
+            self.window.delete_prompt.delete_button.click()
+        self.assertTrue(self.model.is_file()); self.assertIn("Eject", self.window.statusBar().currentMessage())
+
+    def test_a_model_that_is_already_gone_just_leaves_the_list(self):
+        self.model.unlink(); self.window._ask_delete_model(str(self.model.resolve()))
+        self.assertFalse(self.window.delete_prompt.isVisible()); self.assertNotIn("Doomed", self.rows())
+
+    def test_a_download_in_the_same_repository_blocks_deleting(self):
+        with patch.object(self.window.find_models_page, "is_downloading_into", return_value=True):
+            self.window._ask_delete_model(str(self.model.resolve()))
+        self.assertFalse(self.window.delete_prompt.isVisible()); self.assertTrue(self.model.is_file())
+
+    def test_enter_does_not_confirm_a_deletion(self):
+        self.choose(self.rows()["Doomed"], "Delete\u2026")
+        prompt = self.window.delete_prompt
+        self.assertFalse(prompt.delete_button.autoDefault()); self.assertIs(self.window.focusWidget(), prompt.cancel_button)
+
+    def test_a_deleted_download_can_be_downloaded_again(self):
+        page = self.window.find_models_page
+        self.assertTrue(page._has_files("acme/Tiny-GGUF"))
+        self.choose(self.rows()["Doomed"], "Delete\u2026"); self.window.delete_prompt.delete_button.click()
+        self.assertFalse(page._has_files("acme/Tiny-GGUF"))

@@ -129,6 +129,25 @@ class DiscoveryTests(unittest.TestCase):
         found = discover_gguf([self.root])
         self.assertEqual([m["title"] for m in found], ["alpha", "Zeta"])
 
+    def test_importance_matrix_files_are_not_models_but_a_model_named_for_one_is(self):
+        from gui.gguf import helper_kind
+        for name in ("imatrix_unsloth.gguf", "imatrix.gguf", "Qwen3.8-27B-imatrix.gguf", "imatrix_unsloth.dat"):
+            self.assertEqual(helper_kind(name), "imatrix", name)
+        for name in ("m-Q4_K_M-imatrix.gguf", "imatrix-Q4_K_M.gguf", "imatrix-model-IQ4_XS.gguf", "model.gguf"):
+            self.assertEqual(helper_kind(name), "", name)
+        write(self.root / "model.gguf", *chat_model("Model"))
+        matrix = write(self.root / "imatrix_unsloth.gguf", *chat_model("Matrix"))
+        self.assertEqual([m["title"] for m in discover_gguf([self.root])], ["Model"])
+        with self.assertRaisesRegex(ValueError, "Importance matrix"):
+            read_gguf_info(matrix)
+
+    def test_mtp_drafters_are_not_listed_or_added_as_models(self):
+        write(self.root / "model.gguf", *chat_model("Model"))
+        drafter = write(self.root / "MTP" / "mtp-model.gguf", *chat_model("Drafter"))
+        self.assertEqual([m["title"] for m in discover_gguf([self.root])], ["Model"])
+        with self.assertRaisesRegex(ValueError, "MTP drafter"):
+            read_gguf_info(drafter)
+
     def test_only_the_first_part_of_a_split_model_is_listed(self):
         for part in (1, 2, 3):
             write(self.root / f"big-{part:05d}-of-00003.gguf", *chat_model("Big"))
