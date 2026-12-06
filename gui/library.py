@@ -5,12 +5,9 @@ a ``facts`` list of (label, value) pairs for the details view.
 """
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
-from .gguf import default_model_folders
-
-_SPLIT = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<count>\d{5})\.gguf$", re.IGNORECASE)
+from .gguf import SPLIT_PART, default_model_folders, helper_kind
 
 
 def format_size(size: float) -> str:
@@ -30,7 +27,7 @@ def format_count(n: float) -> str:
 
 def shard_paths(path: Path) -> list[Path]:
     """All the files of a model: just the file itself, or every part of a split GGUF that is present beside it."""
-    match = _SPLIT.match(path.name)
+    match = SPLIT_PART.match(path.name)
     if not match: return [path]
     parts = [path.with_name(f"{match['stem']}-{i:05d}-of-{match['count']}{path.suffix}") for i in range(1, int(match["count"]) + 1)]
     return [p for p in parts if p.is_file()] or [path]
@@ -58,6 +55,12 @@ def deletion_plan(info: dict) -> dict:
         else:
             links.append(entry)
             notes.append(f"{entry.name} is a link. Only the link is removed; the file it points to is kept.")
+    if info.get("kind") == "gguf":
+        try: companions = sorted(p.name for p in listed.parent.iterdir() if p.suffix.lower() == ".gguf" and helper_kind(p) and p not in entries)
+        except OSError: companions = []
+        if companions:
+            shown = ", ".join(companions[:3]) + (f" and {len(companions) - 3} more" if len(companions) > 3 else "")
+            notes.append(f"Companion files in this folder ({shown}) are kept, since other models may use them.")
     files = list(dict.fromkeys([*real, *links]))
     if listed in files: files.append(files.pop(files.index(listed)))          # the file the model is listed by goes last (see delete_files)
     size = sum(p.stat().st_size for p in files if p.is_file() and not p.is_symlink())
@@ -89,6 +92,11 @@ def delete_files(files: list[Path], *, tidy: list[Path] = (), keep: list[Path] =
     return " ".join(problems)
 
 
+def _resolved(path: str) -> str:
+    try: return str(Path(path).resolve())
+    except OSError: return str(path)
+
+
 def source_of(info: dict, *, project_models: Path, download_folder: Path, saved: list[str]) -> str:
     """Where a model came from, in words a person would use."""
     where = Path(info.get("listed_path") or info["path"])
@@ -100,7 +108,7 @@ def source_of(info: dict, *, project_models: Path, download_folder: Path, saved:
     if inside(project_models): return "Project models folder"
     if inside(home / ".lmstudio" / "models") or inside(home / ".cache" / "lm-studio" / "models"): return "LM Studio"
     if any("huggingface" in str(f) and inside(f) for f in default_model_folders()): return "Hugging Face cache"
-    if info["path"] in saved: return "Added manually"
+    if info["path"] in {_resolved(s) for s in saved}: return "Added manually"
     return "Other folder"
 
 
@@ -124,7 +132,7 @@ def record(info: dict, *, project_models: Path, download_folder: Path, saved: li
             if info.get(key): facts.append((label, info[key]))
         facts += [("Files", f"{len(parts)} parts" if len(parts) > 1 else "1 file"), ("Tensors", f"{info['tensor_count']:,}") if info.get("tensor_count") else ("Tensors", "Not stated")]
         return {"kind": "gguf", "path": info["path"], "title": title or info["title"], "format": "GGUF" + (f" {quant}" if quant else ""),
-                "size": size, "location": str(listed), "folder": str(listed.parent), "source": source,
+                "size": size, "location": str(listed), "folder": str(listed.parent), "source": source, "removable": source == "Added manually",
                 "summary": [p for p in (info.get("size_label"), f"{info['context_length']:,} token context" if info["context_length"] else "") if p], "facts": facts}
     tok = Path(str(path) + ".tok")
     size = path.stat().st_size + (tok.stat().st_size if tok.is_file() else 0)
@@ -134,5 +142,5 @@ def record(info: dict, *, project_models: Path, download_folder: Path, saved: li
              ("Feed-forward width", f"{info['feed_forward_dim']:,}"), ("Vocabulary", f"{info['vocab_size']:,} tokens"),
              ("Training step", f"{info['step']:,}"), ("Contents", contents), ("Tokenizer file", tok.name if tok.is_file() else "Missing")]
     return {"kind": "trance", "path": info["path"], "title": title or path.stem, "format": "Trance", "size": size, "location": str(path),
-            "folder": str(path.parent), "source": source, "summary": [f"{format_count(info['parameters'])} parameters", f"{info['context_length']:,} token context"],
+            "folder": str(path.parent), "source": source, "removable": False, "summary": [f"{format_count(info['parameters'])} parameters", f"{info['context_length']:,} token context"],
             "facts": facts}

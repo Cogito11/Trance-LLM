@@ -6,6 +6,7 @@ from datetime import datetime
 import copy
 import json
 import math
+import os
 import random
 import re
 from pathlib import Path
@@ -37,7 +38,7 @@ from . import APP_NAME, hardware
 from .storage import ROOT, STATE, atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, PageStack, PaneToggle,
-                      LinkedSlider, ReflowGrid, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
+                      LinkedSlider, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
 from .config_builder import ConfigBuilder, parameter_count
@@ -60,7 +61,6 @@ def label(text, name=None):
     return widget
 
 
-PAGE_MARGIN = 30                                     # left and right margin of every page
 SIDEBAR_WIDTH, GENERATION_WIDTH = 230, 264           # the two side panels
 # Side panels the person can hide: side -> the saved preference that says it is hidden. The sidebar can be hidden on any
 # screen; the generation panel only exists on Chat and Compare, and its button is on Chat.
@@ -285,6 +285,7 @@ class MainWindow(QMainWindow):
         self.my_models_page.refresh_requested.connect(self.refresh_models)
         self.my_models_page.find_requested.connect(lambda: self._show_page(8))
         self.my_models_page.delete_requested.connect(self._ask_delete_model)
+        self.my_models_page.remove_requested.connect(self._remove_model)
         self.find_models_page = FindModelsPage(self.download_folder); self.pages.addWidget(self.find_models_page)  # page 8
         self.find_models_page.downloaded.connect(self._models_downloaded)
         self.find_models_page.load_requested.connect(self._load_model)
@@ -785,7 +786,10 @@ class MainWindow(QMainWindow):
             try: info = read_gguf_info(Path(saved))
             except (OSError, ValueError): continue
             found = existing.get(info["path"], {})
-            existing[info["path"]] = {**{k: found[k] for k in ("listed_path", "folder") if k in found}, **info}
+            kept = {k: found[k] for k in ("listed_path", "folder") if k in found}
+            if "listed_path" in kept and not os.path.lexists(kept["listed_path"]): del kept["listed_path"]      # the link it was listed by is gone
+            if "listed_path" not in kept and Path(saved) != Path(info["path"]): kept["listed_path"] = saved   # added through a link: the link is what is listed
+            existing[info["path"]] = {**kept, **info}
         self.models = [m for m in existing.values() if Path(m["path"]).is_file()]
         for combo in (self.compare_a,self.compare_b):
             previous = combo.currentData(); combo.blockSignals(True); combo.clear(); combo.addItem("Choose a model…","")
@@ -923,12 +927,35 @@ class MainWindow(QMainWindow):
         if not path: return
         try:
             if backend_kind(path) == "gguf":
-                info = read_gguf_info(Path(path)); saved = [p for p in self.preferences.get("gguf_paths", []) if p != info["path"]]
-                self.preferences["gguf_paths"] = saved + [info["path"]]; self._save_preferences()
+                info = read_gguf_info(Path(path))
+                self._forget_added(info["path"], keep_default=True)       # adding it again must not change which model starts up
+                self.preferences["gguf_paths"] = self.preferences.get("gguf_paths", []) + [str(Path(path).absolute())]   # as picked: a link stays a link
+                self._save_preferences()
             else: info = model_info(Path(path))
             self.models.append(info); self.refresh_models()
             if load: self._load_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
         except (OSError,ValueError) as error: self.statusBar().showMessage(str(error))
+
+    def _forget_added(self, path, listed=None, *, keep_default=False):
+        """Drop a model from the list of files the person added (by whichever spelling was saved), and from being the default.
+        `listed` is the link the model was added by, which no longer resolves to `path` once the link itself has been deleted."""
+        def same(saved):
+            if listed and saved == listed: return True
+            try: return str(Path(saved).resolve()) == path
+            except OSError: return saved == path
+        self.preferences["gguf_paths"] = [p for p in self.preferences.get("gguf_paths", []) if not same(p)]
+        if not keep_default and self.preferences.get("default_model") == path: self.preferences["default_model"] = ""
+
+    def _remove_model(self, path):
+        """Take an added model off the list. The file is not touched."""
+        info = next((m for m in self.models if m["path"] == path), None)
+        if info is None: return
+        if path == self.active_model: self.statusBar().showMessage("Eject this model before removing it from the list"); return
+        if self._loading_model and str(Path(self._loading_model).resolve()) == path:
+            self.statusBar().showMessage("Wait for this model to finish loading, or cancel it, before removing it from the list"); return
+        self._forget_added(path, info.get("listed_path")); self._save_preferences()
+        self.models.remove(info); self.refresh_models()
+        self.statusBar().showMessage(f"Removed {self._model_name(path)} from the list. The file was not touched.")
 
     def _delete_blocked(self, info, plan):
         """Why this model cannot be deleted right now, or "" when it can."""
@@ -955,7 +982,15 @@ class MainWindow(QMainWindow):
         if source in ("LM Studio", "Hugging Face cache"):
             owner = "LM Studio" if source == "LM Studio" else "the Hugging Face cache"
             plan["notes"].insert(0, f"These files belong to {owner}, so other programs that use them will lose this model too.")
+        if info.get("kind") != "gguf" and self._is_resume_checkpoint(path):
+            plan["notes"].insert(0, "This is the saved checkpoint from your last stopped training run. If you delete it, that run can no longer be resumed.")
         self.delete_prompt.ask(path, self._model_name(path), plan)
+
+    def _is_resume_checkpoint(self, path):
+        status = read_json(self.training_dir/"status.json", {}) if self.training_dir else {}
+        checkpoint = status.get("checkpoint")
+        try: return status.get("status") == "stopped" and bool(checkpoint) and str((ROOT/checkpoint).resolve()) == path
+        except OSError: return False
 
     def _delete_model(self, path, plan):
         info = next((m for m in self.models if m["path"] == path), None)
@@ -966,9 +1001,7 @@ class MainWindow(QMainWindow):
         error = delete_files(plan["files"], tidy=[ROOT / "models", self.download_folder], keep=default_model_folders())
         if not error:
             self.models.remove(info)
-            self.preferences["gguf_paths"] = [p for p in self.preferences.get("gguf_paths", []) if p != path]
-            if self.preferences.get("default_model") == path: self.preferences["default_model"] = ""
-            self._save_preferences()
+            self._forget_added(path, info.get("listed_path")); self._save_preferences()
         self.refresh_models(); self.find_models_page.files_changed()
         self.statusBar().showMessage(error or f"Deleted {name} and freed {format_size(plan['size'])}")
 
@@ -1810,17 +1843,20 @@ class MainWindow(QMainWindow):
                 elif kind=="log": self.train_log.appendPlainText(event.get("message",""))
             status=read_json(self.training_dir/"status.json",{})
             active=run_alive(status)
+            checkpoint_exists=bool(status.get("checkpoint")) and (ROOT/status["checkpoint"]).is_file()
             if status.get("status") in ("starting","running") and not active:
                 self.train_message.setText("The training supervisor is no longer running. Check the run folder for logs and saved checkpoints.")
             elif status.get("status")=="failed": self.train_message.setText("Training failed. " + status.get("error","See the log and run folder for details."))
-            elif status.get("status")=="stopped": self.train_message.setText("Stopped safely. The saved optimizer checkpoint can be resumed.")
+            elif status.get("status")=="stopped":
+                self.train_message.setText("Stopped safely. The saved optimizer checkpoint can be resumed." if checkpoint_exists else
+                                           "Stopped, but its saved checkpoint is gone, so this run cannot be resumed.")
             elif status.get("status")=="complete": self.train_message.setText("Training complete. Refresh the model list to chat with the saved model.")
             if active != self.training_active:
                 self.training_active=active; self._set_busy(self.engine.busy)
                 if not active: self.refresh_models()
                 self._refresh_runs()
             self.train_stop.setEnabled(active and not (self.training_dir/"stop.request").exists())
-            self.resume_button.setEnabled(not active and status.get("status")=="stopped" and bool(status.get("checkpoint")))
+            self.resume_button.setEnabled(not active and status.get("status")=="stopped" and checkpoint_exists)
             self._update_status()
         except (ValueError,OSError) as error: self.train_message.setText(str(error))
 

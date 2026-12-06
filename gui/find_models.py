@@ -12,20 +12,19 @@ the network until the person searches, picks a model or presses Download; the pa
 from __future__ import annotations
 
 import os
-import re
 import threading
 import time
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QRectF, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
-                               QListWidget, QListWidgetItem, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSplitter,
+                               QListWidget, QListWidgetItem, QProgressBar, QPushButton, QScrollArea, QSplitter,
                                QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from . import hardware, huggingface as hub
-from .gguf import helper_kind
+from .gguf import SPLIT_PART, helper_kind
 from .library import format_count as format_params, format_size
 from .theme import COLORS as C
 from .widgets import NoWheelComboBox, ReflowRow, ShrinkableLabel
@@ -696,9 +695,9 @@ class FindModelsPage(QWidget):
         except OSError: return False
         parts: dict[tuple[Path, str, int], int] = {}
         for path in files:
-            split = re.search(r"-\d{5}-of-(\d{5})\.gguf$", path.name, re.IGNORECASE)
+            split = SPLIT_PART.match(path.name)
             if not split: return True
-            key = (path.parent, path.name[:split.start()], int(split.group(1)))
+            key = (path.parent, split["stem"], int(split["count"]))
             parts[key] = parts.get(key, 0) + 1
         return any(have >= key[2] for key, have in parts.items())
 

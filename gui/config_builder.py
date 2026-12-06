@@ -10,7 +10,7 @@ import tempfile
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QWidget,QVBoxLayout,QHBoxLayout,QFormLayout,QLabel,QLineEdit,
-    QComboBox,QPushButton,QSpinBox,QDoubleSpinBox,QTabWidget,QPlainTextEdit,QFileDialog,QScrollArea)
+    QPushButton,QSpinBox,QDoubleSpinBox,QTabWidget,QPlainTextEdit,QFileDialog,QScrollArea)
 
 from . import storage
 from .widgets import NoWheelComboBox

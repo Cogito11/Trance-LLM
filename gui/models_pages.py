@@ -35,6 +35,7 @@ class ModelRow(QFrame):
     load_requested = Signal(str)
     folder_requested = Signal(str)
     delete_requested = Signal(str)
+    remove_requested = Signal(str)
 
     def __init__(self, rec: dict, loaded: bool, parent=None):
         super().__init__(parent)
@@ -57,7 +58,7 @@ class ModelRow(QFrame):
         self.load_button = _compact(QPushButton("Loaded" if loaded else "Load"), "primary"); self.load_button.setEnabled(not loaded)
         self.details_button = _compact(QPushButton("Details")); self.details_button.setCheckable(True)
         self.more_button = _compact(QPushButton("\u22ef")); self.more_button.setFixedWidth(40)
-        self.more_button.setToolTip("More: show the folder, delete"); self.more_button.setAccessibleName(f"More actions for {rec['title']}")
+        self.more_button.setToolTip("More: show the folder, remove from the list, delete"); self.more_button.setAccessibleName(f"More actions for {rec['title']}")
         for b in (self.load_button, self.details_button, self.more_button): top.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
         box.addLayout(top)
         self.details = QWidget(); self.details.setStyleSheet("background: transparent;"); grid = QGridLayout(self.details); grid.setContentsMargins(0, 4, 0, 0); grid.setHorizontalSpacing(18); grid.setVerticalSpacing(5)
@@ -75,11 +76,16 @@ class ModelRow(QFrame):
     def _open_menu(self):
         menu = QMenu(self); round_popup(menu); menu.setToolTipsVisible(True)
         folder = menu.addAction("Show folder")
+        remove = menu.addAction("Remove from list") if self.rec.get("removable") else None     # only for files the person added themselves
+        if remove:
+            remove.setEnabled(not self.loaded)
+            remove.setToolTip("Eject this model before removing it" if self.loaded else "Forget this model. Its file is not touched")
         delete = menu.addAction("Delete\u2026")
         delete.setEnabled(not self.loaded)
         delete.setToolTip("Eject this model before deleting it" if self.loaded else "Delete this model's files from this computer")
         action = menu.exec(self.more_button.mapToGlobal(QPoint(self.more_button.width() - menu.sizeHint().width(), self.more_button.height() + 4)))
         if action == folder: self.folder_requested.emit(self.rec["folder"])
+        elif remove and action == remove: self.remove_requested.emit(self.rec["path"])
         elif action == delete: self.delete_requested.emit(self.rec["path"])
 
     def _toggle_details(self, shown: bool):
@@ -93,6 +99,7 @@ class MyModelsPage(QWidget):
     refresh_requested = Signal()
     find_requested = Signal()
     delete_requested = Signal(str)
+    remove_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -112,7 +119,6 @@ class MyModelsPage(QWidget):
     def set_models(self, records: list[dict], loaded: str):
         """Show these display records (see library.record); ``loaded`` is the path of the model in memory, if any."""
         _clear(self.rows)
-        self.record_count = len(records)
         total = sum(r["size"] for r in records)
         self.intro.setText(f"{len(records)} model{'s' if len(records) != 1 else ''}  \u00b7  {format_size(total)} on disk" if records else
                            "No models found yet. Use Find models to download one, or add a model file you already have.")
@@ -124,5 +130,6 @@ class MyModelsPage(QWidget):
                 row = ModelRow(rec, rec["path"] == loaded)
                 row.load_requested.connect(self.load_requested)
                 row.delete_requested.connect(self.delete_requested)
+                row.remove_requested.connect(self.remove_requested)
                 row.folder_requested.connect(lambda folder: QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
                 self.rows.addWidget(row)

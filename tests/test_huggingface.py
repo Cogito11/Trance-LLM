@@ -215,6 +215,27 @@ class FakeServerTests(unittest.TestCase):
         ranged = [h.get("Range") for path, h in self.hub.log if path.startswith("/cdn/")]
         self.assertEqual(ranged, [f"bytes={kept}-"])                                                      # it asked only for the rest
 
+    def test_a_resume_answered_from_the_wrong_place_starts_over_instead_of_gluing_bytes(self):
+        v = self.variant("Q8_0")
+        self.hub.cut_after["Tiny-Q8_0.gguf"] = 300_000
+        with self.assertRaises(hub.HubError): hub.download(self.repo, v, self.root, lambda d, t: None, lambda: False, base=self.hub.base)
+        self.hub.range_from_wrong_place = True; self.hub.log.clear()
+        hub.download(self.repo, v, self.root, lambda d, t: None, lambda: False, base=self.hub.base)
+        self.assertEqual((self.root / "acme/Tiny-GGUF/Tiny-Q8_0.gguf").read_bytes(), DATA * 2)          # still whole and correct
+        asked = [h.get("Range") for path, h in self.hub.log if path.startswith("/cdn/")]
+        self.assertEqual(len(asked), 2); self.assertIsNotNone(asked[0]); self.assertIsNone(asked[1])     # it noticed, then asked for everything
+
+    def test_a_partial_reply_that_does_not_say_where_it_starts_is_accepted(self):
+        class Reply:
+            headers = {}
+        self.assertTrue(hub._starts_at(Reply(), 100))
+        Reply.headers = {"Content-Range": "bytes 100-199/200"}; self.assertTrue(hub._starts_at(Reply(), 100)); self.assertFalse(hub._starts_at(Reply(), 99))
+        Reply.headers = {"Content-Range": "garbage"}; self.assertFalse(hub._starts_at(Reply(), 100))
+
+    def test_an_absurdly_large_reply_is_refused(self):
+        self.hub.huge_reply = hub.MAX_REPLY + 10
+        with self.assertRaisesRegex(hub.HubError, "larger than any real one"): hub.search_page("tiny", base=self.hub.base)
+
     def test_a_corrupted_download_is_discarded(self):
         v = self.variant("Q4_K_M")
         self.hub.repos[self.repo]["files"]["Tiny-Q4_K_M.gguf"] = b"\xff" * len(DATA)                    # the server now serves different bytes

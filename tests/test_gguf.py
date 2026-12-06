@@ -17,6 +17,7 @@ def _s(text: str) -> bytes:
 
 def kv_str(key, value): return _s(key) + struct.pack("<I", 8) + _s(value)
 def kv_u32(key, value): return _s(key) + struct.pack("<I", 4) + struct.pack("<I", value)
+def kv_f32(key, value): return _s(key) + struct.pack("<I", 6) + struct.pack("<f", value)
 def kv_u32_array(key, values): return _s(key) + struct.pack("<I", 9) + struct.pack("<IQ", 4, len(values)) + b"".join(struct.pack("<I", v) for v in values)
 def kv_str_array(key, values): return _s(key) + struct.pack("<I", 9) + struct.pack("<IQ", 8, len(values)) + b"".join(_s(v) for v in values)
 
@@ -140,6 +141,21 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual([m["title"] for m in discover_gguf([self.root])], ["Model"])
         with self.assertRaisesRegex(ValueError, "Importance matrix"):
             read_gguf_info(matrix)
+
+    def test_the_shared_split_name_pattern(self):
+        from gui.gguf import SPLIT_PART
+        found = SPLIT_PART.match("Big-Q4_K_M-00002-of-00005.GGUF")
+        self.assertEqual((found["stem"], int(found["index"]), int(found["count"]), found["ext"]), ("Big-Q4_K_M", 2, 5, ".GGUF"))
+        for name in ("Big-Q4_K_M.gguf", "Big-2-of-5.gguf", "Big-00002-of-00005.gguf.part", "Big-00002-of-00005.bin"): self.assertIsNone(SPLIT_PART.match(name), name)
+
+    def test_template_and_sampling_readers_still_agree_after_sharing_a_walker(self):
+        from gui.gguf import read_chat_template, read_sampling_metadata
+        path = write(self.root / "t.gguf", *chat_model("T"), kv_str("tokenizer.chat_template", "{{ x }}"), kv_str_array("tokenizer.ggml.tokens", ["a", "b"]),
+                     kv_f32("general.sampling.temp", 0.5))
+        self.assertEqual(read_chat_template(path), "{{ x }}"); self.assertEqual(read_sampling_metadata(path), {"temperature": 0.5})
+        bare = write(self.root / "b.gguf", *chat_model("B"))
+        self.assertEqual(read_chat_template(bare), ""); self.assertEqual(read_sampling_metadata(bare), {})
+        with self.assertRaises(ValueError): read_chat_template(self.root / "missing.gguf")
 
     def test_mtp_drafters_are_not_listed_or_added_as_models(self):
         write(self.root / "model.gguf", *chat_model("Model"))

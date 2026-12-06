@@ -54,7 +54,6 @@ class ThemeCard(QPushButton):
 
     def __init__(self, name: str, parent=None):
         super().__init__(parent)
-        self.theme_name = name
         title, blurb = PALETTE_INFO[name]
         self.setObjectName("themeCard"); self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor); self.setMinimumSize(190, 160)

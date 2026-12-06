@@ -4,20 +4,37 @@ from __future__ import annotations
 import re
 
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+_HEADING = re.compile(r"^(\s{0,3})(#{1,6})(?=\s|$)")
+
+
+def _scan(text: str):
+    """The lines of ``text`` as (line, inside_code), and the fence still open at the end ("" when none is)."""
+    opened, lines = "", []
+    for line in text.split("\n"):
+        found = _FENCE.match(line)
+        if found:
+            marks, rest = found.group(1), found.group(2)
+            if not opened:
+                if marks[0] == "~" or "`" not in rest: opened = marks; lines.append((line, True)); continue
+            elif marks[0] == opened[0] and len(marks) >= len(opened) and not rest.strip():
+                opened = ""; lines.append((line, True)); continue
+        lines.append((line, bool(opened)))
+    return lines, opened
 
 
 def _close_fences(text: str) -> str:
     """Close a code block left open (a stopped reply often has one), so it cannot swallow the messages after it."""
-    opened = ""
-    for line in text.split("\n"):
-        found = _FENCE.match(line)
-        if not found: continue
-        marks, rest = found.group(1), found.group(2)
-        if not opened:
-            if marks[0] == "~" or "`" not in rest: opened = marks
-        elif marks[0] == opened[0] and len(marks) >= len(opened) and not rest.strip():
-            opened = ""
+    opened = _scan(text)[1]
     return f"{text}\n{opened}" if opened else text
+
+
+def _demote_headings(text: str) -> str:
+    """Move headings in a message two levels down (to at most 6), so they cannot be mistaken for the speaker headings
+    this export is built from. Lines inside code blocks are left alone."""
+    def demote(line, inside):
+        found = None if inside else _HEADING.match(line)
+        return f"{found.group(1)}{'#' * min(6, len(found.group(2)) + 2)}{line[found.end(2):]}" if found else line
+    return "\n".join(demote(line, inside) for line, inside in _scan(text)[0])
 
 
 def _outcome(message: dict) -> str:
@@ -43,10 +60,10 @@ def chat_markdown(chat: dict) -> str:
         blocks.append(f"## {name}")
         thinking = str(message.get("thinking") or "").strip()
         if thinking:
-            quoted = "\n".join(f"> {line}".rstrip() for line in _close_fences(thinking).split("\n"))
+            quoted = "\n".join(f"> {line}".rstrip() for line in _close_fences(_demote_headings(thinking)).split("\n"))
             blocks.append(f"> **Reasoning**\n>\n{quoted}")
         content = str(message.get("content") or "").strip("\n")
-        if content.strip(): blocks.append(_close_fences(content))
+        if content.strip(): blocks.append(_close_fences(_demote_headings(content)))
         outcome = "" if user else _outcome(message)
         if outcome: blocks.append(f"*{outcome}*")
     return "\n\n".join(blocks) + "\n"

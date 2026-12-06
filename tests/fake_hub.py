@@ -29,6 +29,8 @@ class FakeHub:
         self.log: list[tuple[str, dict]] = []
         self.queries: list[dict] = []                  # the query string of every search, parsed
         self.reject_expand = False
+        self.range_from_wrong_place = False            # answer a Range request from five bytes too early, and say so
+        self.huge_reply = 0                             # a search reply padded to this many bytes
         hub = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -51,7 +53,9 @@ class FakeHub:
                     if start + limit < len(found):
                         following = {**query, "cursor": [str(start + limit)]}
                         headers["Link"] = f'<{hub.base}/api/models?{urlencode(following, doseq=True)}>; rel="next"'
-                    return self._send(200, json.dumps(found[start:start + limit]).encode(), headers)
+                    payload = json.dumps(found[start:start + limit]).encode()
+                    if hub.huge_reply: payload = payload[:-1] + b" " * hub.huge_reply + b"]"
+                    return self._send(200, payload, headers)
                 one = re.match(r"^/api/models/([^/]+/[^/]+)$", path)
                 if one:
                     if one.group(1) not in hub.repos: return self._send(401)         # as the real site answers
@@ -76,6 +80,7 @@ class FakeHub:
                 start = 0
                 found = re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))
                 if found: start = int(found.group(1))
+                if found and hub.range_from_wrong_place and start > 5: start -= 5
                 if start >= len(data) > 0: return self._send(416)
                 body, code = data[start:], 206 if found else 200
                 headers = {"Content-Type": "application/octet-stream"}

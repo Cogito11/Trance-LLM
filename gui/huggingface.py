@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import APP_VERSION
-from .gguf import helper_kind
+from .gguf import SPLIT_PART, helper_kind
 
 HUB = "https://huggingface.co"
 TIMEOUT = 30
@@ -44,7 +44,6 @@ _FILTER_PAGES = 3                # ...and look at most this many pages before ha
 _EXPAND = ("downloads", "likes", "lastModified", "gated", "tags", "pipeline_tag", "gguf")
 
 _REPO = re.compile(r"^[A-Za-z0-9][\w.-]{0,95}/[A-Za-z0-9][\w.-]{0,95}$")
-_SHARD = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
 _QUANT_WORD = re.compile(r"^(?:ud-)?(?:i?q\d(?:_[a-z0-9]+)*|bf16|f16|f32|mxfp4)$")
 _SIZE_WORD = re.compile(r"^\d+(?:\.\d+)?[bm]$")
 _GENERIC_WORDS = {"instruct", "chat", "it", "base", "model", "coder", "code", "reasoning", "thinking", "vision", "distill",
@@ -210,10 +209,15 @@ def _http_message(code: int) -> str:
         code, f"Hugging Face returned an error (HTTP {code}).")
 
 
+MAX_REPLY = 16 << 20            # no real listing comes near this; a bigger reply is a broken or hostile server
+
+
 def _json(url: str):
     with _request(url) as response:
         try:
-            return json.loads(response.read().decode("utf-8")), response.headers.get("Link", "")
+            body = response.read(MAX_REPLY + 1)
+            if len(body) > MAX_REPLY: raise HubError("Hugging Face sent a reply far larger than any real one, so it was ignored.")
+            return json.loads(body.decode("utf-8")), response.headers.get("Link", "")
         except (ValueError, UnicodeDecodeError) as error:
             raise HubError("Hugging Face sent a reply this app could not read.") from error
 
@@ -339,13 +343,14 @@ def variants(files: list[RepoFile]) -> list[Variant]:
     for file in files:
         name = Path(file.path).name
         if not name.lower().endswith(".gguf") or helper_kind(file.path): continue
-        base = _SHARD.sub("", name)
+        shard = SPLIT_PART.match(name)
+        base = shard["stem"] + shard["ext"] if shard else name
         groups.setdefault((str(Path(file.path).parent), base), []).append(file)
     result = []
     for (_folder, base), parts in groups.items():
         parts.sort(key=lambda f: f.path)
-        shard = _SHARD.search(parts[0].path)
-        if shard and len(parts) != int(shard.group(2)): continue        # an incomplete set cannot be loaded
+        shard = SPLIT_PART.match(Path(parts[0].path).name)
+        if shard and len(parts) != int(shard["count"]): continue        # an incomplete set cannot be loaded
         result.append(Variant(quantization(base) or Path(base).stem, parts))
     return sorted(result, key=lambda v: (v.size, v.label))
 
@@ -361,12 +366,17 @@ def destination(root: Path, repo_id: str, file: RepoFile) -> Path:
     return target
 
 
+def _is_complete(target: Path, file: RepoFile) -> bool:
+    """Whether this file is already fully on disk (any size will do when the Hub did not say what it should be)."""
+    return target.is_file() and (not file.size or target.stat().st_size == file.size)
+
+
 def local_state(repo_id: str, variant: Variant, root: Path) -> tuple[str, int]:
     """("done" | "partial" | "none", bytes already on disk) for a variant, so the button can say Download, Resume or Downloaded."""
     have, complete = 0, True
     for file in variant.files:
         target = destination(root, repo_id, file)
-        if target.is_file() and (not file.size or target.stat().st_size == file.size):
+        if _is_complete(target, file):
             have += target.stat().st_size; continue
         complete = False
         part = target.with_name(target.name + ".part")
@@ -384,19 +394,37 @@ def download(repo_id: str, variant: Variant, root: Path, progress: Callable[[int
     targets = [(file, destination(root, repo_id, file)) for file in variant.files]
     total = variant.size
     remaining = sum(f.size - (t.with_name(t.name + ".part").stat().st_size if t.with_name(t.name + ".part").is_file() else 0)
-                    for f, t in targets if not (t.is_file() and (not f.size or t.stat().st_size == f.size)))
+                    for f, t in targets if not _is_complete(t, f))
     anchor = Path(root)
     while not anchor.exists() and anchor != anchor.parent: anchor = anchor.parent
     if shutil.disk_usage(anchor).free < remaining + (256 << 20):
         raise HubError(f"Not enough free disk space: this needs about {remaining / 1e9:.1f} GB more.")
     done, finished = 0, []
     for file, target in targets:
-        if target.is_file() and (not file.size or target.stat().st_size == file.size):
+        if _is_complete(target, file):
             done += target.stat().st_size; finished.append(target); progress(done, total); continue
         target.parent.mkdir(parents=True, exist_ok=True)
         _fetch(repo_id, file, target, lambda n, base_done=done: progress(base_done + n, total), cancelled, base)
         done += file.size or target.stat().st_size; finished.append(target)
     return finished
+
+
+def _starts_at(response, offset: int) -> bool:
+    """Whether a partial reply really begins at ``offset``. A reply that does not say where it begins cannot be checked."""
+    header = response.headers.get("Content-Range")
+    if header is None: return True
+    found = re.match(r"bytes (\d+)-", header)
+    return bool(found) and int(found.group(1)) == offset
+
+
+def _open_at(url: str, part: Path, have: int):
+    """(response, bytes already kept). Asks for the rest of a partial file; if the server answers from the wrong place the
+    partial file is thrown away and the whole file is requested instead, rather than gluing mismatched bytes together."""
+    response = _request(url, {"Range": f"bytes={have}-"} if have else None)
+    if have and response.status == 206 and not _starts_at(response, have):
+        response.close(); part.unlink(missing_ok=True)
+        return _request(url), 0
+    return response, have
 
 
 def _fetch(repo_id: str, file: RepoFile, target: Path, progress: Callable[[int], None], cancelled: Callable[[], bool], base: str):
@@ -411,7 +439,8 @@ def _fetch(repo_id: str, file: RepoFile, target: Path, progress: Callable[[int],
             with part.open("rb") as existing:
                 while block := existing.read(1 << 20): hasher.update(block)
     else:
-        with _request(url, {"Range": f"bytes={have}-"} if have else None) as response:
+        response, have = _open_at(url, part, have); got = have
+        with response:
             if have and response.status != 206:         # the server ignored the range: start over rather than corrupt the file
                 have = got = 0
             if hasher and have:

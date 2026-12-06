@@ -42,6 +42,21 @@ class ChatMarkdownTests(unittest.TestCase):
         for body in ("```py\nx\n```", "````md\n```\ninner\n```\n````", "~~~\nx\n~~~"):
             self.assertEqual(chat_markdown(chat(reply(body))).count("```") + chat_markdown(chat(reply(body))).count("~~~"), body.count("```") + body.count("~~~"))
 
+    def test_headings_inside_a_message_cannot_pass_for_speaker_headings(self):
+        text = chat_markdown(chat(you("## You\nlook"), reply("# Big\n### Mid\n###### Deep\n#hashtag\n    # code-ish")))
+        self.assertEqual(text.count("\n## You\n"), 1)                      # only the real speaker heading is level 2
+        self.assertIn("#### You\nlook", text)
+        self.assertIn("\n### Big\n##### Mid\n###### Deep\n#hashtag\n    # code-ish", text)   # capped at 6; a hashtag and indented code are not headings
+
+    def test_headings_inside_code_blocks_are_left_alone(self):
+        body = "```bash\n# install\n## step\n```\n~~~\n# also code\n~~~\n# real heading"
+        text = chat_markdown(chat(reply(body)))
+        self.assertIn("# install\n## step\n```", text); self.assertIn("# also code", text); self.assertIn("\n### real heading", text)
+        self.assertNotIn("### install", text); self.assertNotIn("### also code", text)
+
+    def test_reasoning_headings_are_demoted_inside_the_quote(self):
+        self.assertIn("> ### Plan", chat_markdown(chat(you("q"), reply("a", thinking="# Plan"))))
+
     def test_an_empty_chat_is_just_its_title(self):
         self.assertEqual(chat_markdown(chat()), "# My chat\n")
 

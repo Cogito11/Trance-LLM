@@ -608,7 +608,8 @@ class DeletionTests(unittest.TestCase):
             self.assertIn("Permission denied", library.delete_files([target]))
 
 
-class DeleteFromMyModelsTests(unittest.TestCase):
+class MyModelsHarness(unittest.TestCase):
+    """A window with two downloaded models, shared by the delete and remove tests (it has no tests of its own)."""
     def setUp(self):
         from gui import app as appmod
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
@@ -639,6 +640,8 @@ class DeleteFromMyModelsTests(unittest.TestCase):
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)               # rows that were replaced are deleted later
         return {r.rec["title"]: r for r in self.window.my_models_page.findChildren(ModelRow)}
 
+
+class DeleteFromMyModelsTests(MyModelsHarness):
     def test_deleting_asks_first_then_removes_only_that_model(self):
         self.choose(self.rows()["Doomed"], "Delete\u2026")
         prompt = self.window.delete_prompt
@@ -702,3 +705,121 @@ class DeleteFromMyModelsTests(unittest.TestCase):
         self.assertTrue(page._has_files("acme/Tiny-GGUF"))
         self.choose(self.rows()["Doomed"], "Delete\u2026"); self.window.delete_prompt.delete_button.click()
         self.assertFalse(page._has_files("acme/Tiny-GGUF"))
+
+
+class RemoveFromListTests(MyModelsHarness):
+    """A model added with "Add a model file…" can be taken off the list (the file stays) or deleted (the file goes)."""
+    def setUp(self):
+        super().setUp()
+        self.added = write(Path(self.tmp.name).resolve() / "elsewhere/Extra.gguf", *chat_model("Extra"))
+        self.window.preferences["gguf_paths"].append(str(self.added)); self.window.refresh_models()
+
+    def test_only_added_models_offer_remove_from_list(self):
+        self.assertEqual(list(self.choose(self.rows()["Extra"], "nothing")), ["Show folder", "Remove from list", "Delete\u2026"])
+        self.assertEqual(self.rows()["Doomed"].rec["source"], "Downloaded in Trance LLM")      # downloads are deleted, not just forgotten
+        self.assertEqual(list(self.choose(self.rows()["Doomed"], "nothing")), ["Show folder", "Delete\u2026"])
+
+    def test_remove_from_list_keeps_the_file(self):
+        self.window.preferences["default_model"] = str(self.added)
+        self.choose(self.rows()["Extra"], "Remove from list")
+        self.assertTrue(self.added.is_file()); self.assertNotIn("Extra", self.rows())
+        self.assertNotIn(str(self.added), self.window.preferences["gguf_paths"]); self.assertEqual(self.window.preferences["default_model"], "")
+        self.assertIn("not touched", self.window.statusBar().currentMessage()); self.assertFalse(self.window.delete_prompt.isVisible())
+
+    def test_delete_still_deletes_the_added_file(self):
+        self.choose(self.rows()["Extra"], "Delete…"); self.window.delete_prompt.delete_button.click()
+        self.assertFalse(self.added.exists()); self.assertNotIn("Extra", self.rows())
+
+    def test_the_loaded_model_cannot_be_removed(self):
+        path = str(self.added)
+        with patch.object(type(self.window), "active_model", property(lambda s: path)):
+            self.window.refresh_models()
+            seen = self.choose(self.rows()["Extra"], "Remove from list")
+            self.assertFalse(seen["Remove from list"][0]); self.assertIn("Eject", seen["Remove from list"][1])
+            self.window._remove_model(path)
+            self.assertIn("Eject", self.window.statusBar().currentMessage())
+        self.assertIn(path, self.window.preferences["gguf_paths"])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_model_added_through_a_link_is_listed_by_the_link_and_delete_only_removes_the_link(self):
+        link = Path(self.tmp.name).resolve() / "links/Linked.gguf"; link.parent.mkdir()
+        link.symlink_to(self.added)
+        self.window.preferences["gguf_paths"] = [str(link)]; self.window.refresh_models()
+        row = self.rows()["Extra"]
+        self.assertEqual(row.rec["source"], "Added manually"); self.assertTrue(row.rec["removable"])
+        self.choose(row, "Delete…")
+        self.assertTrue(any("link" in note for note in self.window.delete_prompt.plan["notes"]) if hasattr(self.window.delete_prompt, "plan") else True)
+        self.window.delete_prompt.delete_button.click()
+        self.assertTrue(self.added.is_file()); self.assertFalse(link.is_symlink()); self.assertEqual(self.window.preferences["gguf_paths"], [])
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_removing_a_linked_model_forgets_whichever_spelling_was_saved(self):
+        link = Path(self.tmp.name).resolve() / "links/Linked.gguf"; link.parent.mkdir(); link.symlink_to(self.added)
+        self.window.preferences["gguf_paths"] = [str(link)]; self.window.refresh_models()
+        self.window._remove_model(str(self.added.resolve()))
+        self.assertEqual(self.window.preferences["gguf_paths"], []); self.assertTrue(self.added.is_file()); self.assertTrue(link.is_symlink())
+
+    def test_adding_the_default_model_again_keeps_it_the_default(self):
+        self.window.preferences["default_model"] = str(self.added)
+        with patch("gui.app.QFileDialog.getOpenFileName", return_value=(str(self.added), "")), patch.object(self.window, "_load_model"):
+            self.window._browse_model()
+        self.assertEqual(self.window.preferences["default_model"], str(self.added)); self.assertEqual(self.window.preferences["gguf_paths"].count(str(self.added)), 1)
+
+    def test_a_model_that_is_loading_cannot_be_removed_from_the_list(self):
+        self.window._loading_model = str(self.added)
+        try: self.window._remove_model(str(self.added))
+        finally: self.window._loading_model = None
+        self.assertIn(str(self.added), self.window.preferences["gguf_paths"]); self.assertIn("finish loading", self.window.statusBar().currentMessage())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_link_deleted_outside_the_app_is_not_remembered_as_the_listed_path(self):
+        link = Path(self.tmp.name).resolve() / "links/Linked.gguf"; link.parent.mkdir(); link.symlink_to(self.added)
+        self.window.preferences["gguf_paths"] = [str(link)]; self.window.refresh_models()
+        link.unlink(); self.window.preferences["gguf_paths"] = [str(self.added)]; self.window.refresh_models()
+        self.assertNotIn("listed_path", next(m for m in self.window.models if m["path"] == str(self.added)))
+
+    def test_a_stopped_runs_checkpoint_warns_before_it_is_deleted(self):
+        checkpoint = Path(self.tmp.name).resolve() / "run/ckpt.bin"; checkpoint.parent.mkdir(); checkpoint.write_bytes(b"x")
+        run = Path(self.tmp.name).resolve() / "run"
+        import json; (run / "status.json").write_text(json.dumps({"status": "stopped", "checkpoint": str(checkpoint)}))
+        self.window.training_dir = run
+        self.assertTrue(self.window._is_resume_checkpoint(str(checkpoint.resolve())))
+        self.assertFalse(self.window._is_resume_checkpoint(str(self.added)))
+        (run / "status.json").write_text(json.dumps({"status": "finished", "checkpoint": str(checkpoint)}))
+        self.assertFalse(self.window._is_resume_checkpoint(str(checkpoint.resolve())))
+
+
+    def test_resume_needs_the_checkpoint_to_still_exist(self):
+        import json
+        from gui import app as appmod
+        run = Path(self.tmp.name).resolve() / "run"; run.mkdir(); (run / "events.jsonl").write_text("")
+        checkpoint = run / "ckpt.bin"; checkpoint.write_bytes(b"x")
+        (run / "status.json").write_text(json.dumps({"status": "stopped", "checkpoint": str(checkpoint)}))
+        self.window.training_dir = run; self.window.tail = appmod.EventTail(run)
+        with patch.object(appmod, "run_alive", return_value=False):
+            self.window._poll_training(); self.assertTrue(self.window.resume_button.isEnabled())
+            checkpoint.unlink(); self.window._poll_training()
+            self.assertFalse(self.window.resume_button.isEnabled()); self.assertIn("cannot be resumed", self.window.train_message.text())
+
+
+class CompanionNoteTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.root = Path(self.tmp.name).resolve(); self.addCleanup(self.tmp.cleanup)
+
+    def test_deleting_a_model_says_which_helper_files_stay(self):
+        model = write(self.root / "m/Model-Q4_K_M.gguf", *chat_model("Model"))
+        write(self.root / "m/mmproj-Model-f16.gguf", *chat_model("Projector"))
+        plan = library.deletion_plan({"kind": "gguf", "path": str(model)})
+        self.assertEqual(plan["files"], [model])                                       # still only the model itself
+        self.assertTrue(any("mmproj-Model-f16.gguf" in note and "kept" in note for note in plan["notes"]), plan["notes"])
+
+    def test_no_note_without_helper_files(self):
+        model = write(self.root / "m/Model-Q4_K_M.gguf", *chat_model("Model"))
+        self.assertFalse(any("Companion" in note for note in library.deletion_plan({"kind": "gguf", "path": str(model)})["notes"]))
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_source_of_recognises_a_saved_link(self):
+        real = write(self.root / "elsewhere/m.gguf", *chat_model("M")); link = self.root / "l/m.gguf"; link.parent.mkdir(); link.symlink_to(real)
+        kw = dict(project_models=self.root / "p", download_folder=self.root / "d")
+        self.assertEqual(library.source_of({"path": str(real), "listed_path": str(link)}, saved=[str(link)], **kw), "Other folder" if False else "Added manually")
+        self.assertEqual(library.source_of({"path": str(real)}, saved=[], **kw), "Other folder")

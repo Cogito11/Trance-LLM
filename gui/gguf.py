@@ -22,7 +22,8 @@ FILE_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9:
 _WANTED = {"general.architecture", "general.name", "general.file_type", "general.size_label", "general.license", "general.finetune",
            "general.quantized_by", "general.organization"}
 _ARCH_SUFFIXES = (".context_length", ".block_count", ".embedding_length", ".attention.head_count", ".expert_count")   # per-architecture keys
-_SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+# One part of a split model: ``<stem>-00001-of-00003.gguf``. Every module that deals with split files uses this.
+SPLIT_PART = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<count>\d{5})(?P<ext>\.gguf)$", re.IGNORECASE)
 
 
 def _read(f, size: int) -> bytes:
@@ -135,8 +136,9 @@ def _skip(m, pos: int, kind: int) -> int:
     raise ValueError("Unsupported GGUF value type")
 
 
-def read_chat_template(path: Path) -> str:
-    """The model's Jinja chat template, or "" if it has none. Raises ValueError for unreadable files."""
+def _walk_metadata(path: Path, visit) -> None:
+    """Call ``visit(key, kind, data, pos)`` for each key/value in a GGUF header (``data`` is the memory-mapped file and
+    ``pos`` where the value starts) until it returns True. Raises ValueError for anything unreadable."""
     try:
         with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
             if m[:4] != MAGIC:
@@ -149,13 +151,21 @@ def read_chat_template(path: Path) -> str:
                 length = struct.unpack_from("<Q", m, pos)[0]
                 key = bytes(m[pos + 8:pos + 8 + length]).decode("utf-8", "replace"); pos += 8 + length
                 kind = struct.unpack_from("<I", m, pos)[0]; pos += 4
-                if key == "tokenizer.chat_template" and kind == _STRING:
-                    size = struct.unpack_from("<Q", m, pos)[0]
-                    return bytes(m[pos + 8:pos + 8 + size]).decode("utf-8", "replace")
+                if visit(key, kind, m, pos): return
                 pos = _skip(m, pos, kind)
     except (OSError, struct.error) as error:
         raise ValueError(f"Cannot read GGUF file: {error}") from error
-    return ""
+
+
+def read_chat_template(path: Path) -> str:
+    """The model's Jinja chat template, or "" if it has none. Raises ValueError for unreadable files."""
+    found = []
+    def visit(key, kind, m, pos):
+        if key != "tokenizer.chat_template" or kind != _STRING: return False
+        size = struct.unpack_from("<Q", m, pos)[0]
+        found.append(bytes(m[pos + 8:pos + 8 + size]).decode("utf-8", "replace")); return True
+    _walk_metadata(path, visit)
+    return found[0] if found else ""
 
 
 # ---- sampling defaults --------------------------------------------------------------------------------------------
@@ -170,24 +180,12 @@ _FAMILY_SAMPLING = (("gpt-oss", {"temperature": 1.0, "top_p": 1.0, "top_k": 0}),
 def read_sampling_metadata(path: Path) -> dict:
     """The sampling values stored in a GGUF file (temperature, top_p, top_k), a subset of them or {}. Raises ValueError for unreadable files."""
     found = {}
-    try:
-        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
-            if m[:4] != MAGIC:
-                raise ValueError("Not a GGUF file")
-            version, _tensors, count = struct.unpack_from("<IQQ", m, 4)
-            if version not in (2, 3) or count > 100_000:
-                raise ValueError(f"Unsupported GGUF version {version}")
-            pos = 24
-            for _ in range(count):
-                length = struct.unpack_from("<Q", m, pos)[0]
-                key = bytes(m[pos + 8:pos + 8 + length]).decode("utf-8", "replace"); pos += 8 + length
-                kind = struct.unpack_from("<I", m, pos)[0]; pos += 4
-                if key in _SAMPLING_KEYS and kind in _SCALARS and kind != 7:
-                    value = struct.unpack_from(_SCALARS[kind], m, pos)[0]
-                    found[_SAMPLING_KEYS[key]] = int(value) if key.endswith("top_k") else float(value)
-                pos = _skip(m, pos, kind)
-    except (OSError, struct.error) as error:
-        raise ValueError(f"Cannot read GGUF file: {error}") from error
+    def visit(key, kind, m, pos):
+        if key in _SAMPLING_KEYS and kind in _SCALARS and kind != 7:
+            value = struct.unpack_from(_SCALARS[kind], m, pos)[0]
+            found[_SAMPLING_KEYS[key]] = int(value) if key.endswith("top_k") else float(value)
+        return False
+    _walk_metadata(path, visit)
     return found
 
 
@@ -264,9 +262,9 @@ def discover_gguf(folders: list[Path] | None = None, *, limit: int = 300, max_de
                     if entry.is_dir() and depth < max_depth:
                         stack.append((Path(entry.path), depth + 1))
                     elif entry.name.lower().endswith(".gguf") and entry.is_file():
-                        part = _SPLIT_PART.search(entry.name)
+                        part = SPLIT_PART.match(entry.name)
                         real = str(Path(entry.path).resolve())
-                        if (part and int(part.group(1)) != 1) or real in seen:
+                        if (part and int(part["index"]) != 1) or real in seen:
                             continue
                         seen.add(real)
                         info = read_gguf_info(Path(entry.path))

@@ -490,12 +490,6 @@ class RuntimeManager(QObject):
         if self._get_active() == key[8:]: self._set_active("")
         self.refresh()
 
-    def has_download(self) -> bool:
-        return self._managed() is not None
-
-    def custom_path(self) -> str:
-        return self._get_custom() or ""
-
     def refresh(self):
         """Re-evaluate what is installed; probes versions of external binaries off the UI thread."""
         info = self.resolve()
