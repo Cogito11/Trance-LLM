@@ -70,9 +70,10 @@ def largest_that_fits() -> int:
 
 
 def memory_text() -> str:
+    """"8 GB GPU  ·  16 GB RAM": the memory this computer has, for the badge at the right of the page title."""
     gpu, ram = hardware.memory()
     parts = [f"{n / (1 << 30):.0f} GB {what}" for n, what in ((gpu, "GPU"), (ram, "RAM")) if n]
-    return "This computer: " + "  \u00b7  ".join(parts) if parts else ""
+    return "  \u00b7  ".join(parts)
 
 
 def bits(label: str) -> int:
@@ -327,16 +328,19 @@ class FindModelsPage(QWidget):
         self._searched_for: str | None = None            # the words of the last search; None before the first one
         self._search_number, self._next_url, self._search_args = 0, "", {}
         self._narrow, self._showing_details, self._bar_action = False, False, ""
-        self._memory_read = False
+        self._memory_read, self._memory_text = False, ""
         self._build()
         self._show_folder(); self._show_welcome(); self._show_placeholder()
 
     # -- layout ---------------------------------------------------------------------------------------------------
     def _build(self):
         layout = QVBoxLayout(self); layout.setContentsMargins(30, 28, 30, 18); layout.setSpacing(10)
-        layout.addWidget(_label("Find models", "title"))
-        layout.addWidget(_label("GGUF models from Hugging Face. Nothing is sent until you search, open a model or download one.",
-                                "muted", wrap=True))
+        self.memory_label = QLabel(""); self.memory_label.setObjectName("badge"); self.memory_label.setVisible(False)    # like Settings' version badge
+        self.memory_label.setToolTip("The memory on this computer. It decides which models and files are suggested as a fit.")
+        self.memory_label.setAccessibleName("Memory on this computer")
+        heading = QHBoxLayout(); heading.setSpacing(12)
+        heading.addWidget(_label("Find models", "title"), 1); heading.addWidget(self.memory_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(heading)
 
         search = QHBoxLayout(); search.setSpacing(8)
         self.query = QLineEdit(); self.query.setObjectName("findSearch"); self.query.setClearButtonEnabled(True)
@@ -359,9 +363,8 @@ class FindModelsPage(QWidget):
         layout.addWidget(ReflowRow([self.publisher, self.size_filter, self.sort], [self.hide_gated, self.reset_button], spacing=8))
 
         line = QHBoxLayout(); line.setSpacing(12)
-        self.status = ShrinkableLabel(""); self.status.setObjectName("muted"); line.addWidget(self.status, 1)
-        self.memory_label = ShrinkableLabel(""); self.memory_label.setObjectName("muted"); line.addWidget(self.memory_label)
-        layout.addLayout(line)
+        self.status = ShrinkableLabel(""); self.status.setObjectName("muted"); self.status.setVisible(False); line.addWidget(self.status, 1)
+        layout.addLayout(line)                       # (a line with nothing to say takes no room)
 
         self.body = QStackedWidget(); self.body.setMinimumSize(320, 220); layout.addWidget(self.body, 1)
         self.body.addWidget(self._build_welcome())
@@ -506,16 +509,25 @@ class FindModelsPage(QWidget):
         self._memory_read = True
         if hardware.ready(): self._memory_known(); return
         hardware.start()                    # asking the GPU can take seconds: the page opens now and fills this in when it is known
-        self.memory_label.setText("Checking this computer\u2026")
+        self._show_memory("Checking this computer\u2026")
         self._memory_timer = QTimer(self); self._memory_timer.setInterval(150)
         self._memory_timer.timeout.connect(self._memory_poll); self._memory_timer.start()
+
+    def _set_status(self, text: str):
+        """The line under the filters: what a search is doing or found. It is hidden when empty, so it leaves no gap."""
+        self.status.setText(text); self.status.setVisible(bool(text))
+
+    def _show_memory(self, text: str):
+        """The memory badge in the title row. Hidden when there is nothing to show, and in a narrow window where the title needs the room."""
+        self._memory_text = text
+        self.memory_label.setText(text); self.memory_label.setVisible(bool(text) and not self._narrow)
 
     def _memory_poll(self):
         if not hardware.ready(): return
         self._memory_timer.stop(); self._memory_known()
 
     def _memory_known(self):
-        self.memory_label.setText(memory_text())
+        self._show_memory(memory_text())
         if not largest_that_fits():
             self.size_filter.removeItem(self.size_filter.findData("fits"))       # (if it was chosen, the list falls back and searches again)
         self._refresh_results(); self._render_variants()
@@ -524,7 +536,7 @@ class FindModelsPage(QWidget):
         super().resizeEvent(event)
         narrow = self.width() < NARROW
         if narrow != self._narrow: self._narrow = narrow; self._arrange()
-        self.memory_label.setVisible(not narrow)
+        self.memory_label.setVisible(bool(self._memory_text) and not narrow)
 
     def _arrange(self):
         """Side by side when there is room; otherwise the list, then the chosen model with a way back."""
@@ -580,7 +592,7 @@ class FindModelsPage(QWidget):
         self.body.setCurrentIndex(0)
 
     def _show_welcome(self):
-        self.status.setText("")
+        self._set_status("")
         self._show_state("What would you like to run?", "Pick a model family, search by name, or start with what others download most.",
                          families=True, popular=True)
 
@@ -636,7 +648,7 @@ class FindModelsPage(QWidget):
         self._search_args = dict(query=text, sort=self.sort.currentData(), base=self.base, **self._filters())
         self._next_url = ""; self.more_button.setVisible(False)
         self.results.clear(); self._show_placeholder(); self._close_details()
-        self._say(""); self.status.setText("Searching Hugging Face\u2026")
+        self._say(""); self._set_status("Searching Hugging Face\u2026")
         self._show_state("Searching\u2026", "Asking Hugging Face for matching models.")
         args = dict(self._search_args)
 
@@ -669,19 +681,16 @@ class FindModelsPage(QWidget):
             if repo.id not in shown: self._add_result(repo)
         self._next_url = page.next_url
         self.more_button.setText("Load more results"); self.more_button.setEnabled(True); self.more_button.setVisible(bool(page.next_url))
-        count, text = self.results.count(), (self._searched_for or "").strip()
+        count = self.results.count()
         if not count:
-            self.status.setText("No GGUF models matched.")
+            self._set_status("No GGUF models matched.")
             if page.next_url:
                 self._show_state("Nothing found yet", "No match among the results checked so far. There are more to look through.",
                                  further=True, clear=True)
             else:
                 self._show_state("No models match", "Try fewer words, or loosen the filters.", clear=True)
             return
-        what = f"{count}{'+' if page.next_url else ''} model{'s' if count != 1 or page.next_url else ''}"
-        if exact: self.status.setText("Exact match. Filters are not applied to a link or full name.")
-        elif text: self.status.setText(f"{what} for \u201c{text}\u201d")
-        else: self.status.setText(f"{what}  \u00b7  {self.sort.currentText().lower()} first")
+        self._set_status("Exact match. Filters are not applied to a link or full name." if exact else "")      # otherwise the list speaks for itself
         self.body.setCurrentIndex(1); self._arrange()
         if append and count == before and before:
             self._say("No new matches in that batch." + (" Load more to keep looking." if page.next_url else ""))
@@ -689,7 +698,7 @@ class FindModelsPage(QWidget):
 
     def _search_failed(self, text: str, *, append: bool):
         self.search_button.setEnabled(True); self.further_button.setEnabled(True)
-        self.status.setText("Search failed."); self._say(text, error=True)
+        self._set_status("Search failed."); self._say(text, error=True)
         if append: self.more_button.setText("Load more results"); self.more_button.setEnabled(True)
         else: self._show_state("Search failed", "Check the message below, then try again.", retry=True)
 

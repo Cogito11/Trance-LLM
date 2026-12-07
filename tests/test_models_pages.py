@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMenu
+from PySide6.QtWidgets import QApplication, QLabel, QMenu
 
 from gui import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION, hardware, huggingface as hub, library
 from gui.gguf import read_gguf_info
@@ -113,7 +113,7 @@ class MyModelsPageTests(unittest.TestCase):
 
     def test_it_lists_models_by_kind_and_marks_the_loaded_one(self):
         page = MyModelsPage(); self.addCleanup(dispose, page); page.set_models(self.records(), "/m/a.gguf")
-        self.assertIn("2 models", page.intro.text()); self.assertIn("4.0 GB", page.intro.text())
+        self.assertEqual(page.summary_badge.text(), "2 models  \u00b7  4.0 GB on disk"); self.assertFalse(page.intro.isVisibleTo(page))
         rows = page.findChildren(__import__("gui.models_pages", fromlist=["ModelRow"]).ModelRow)
         by_title = {r.rec["title"]: r for r in rows}
         self.assertTrue(by_title["Alpha"].loaded_badge.isVisibleTo(page) or not by_title["Alpha"].loaded_badge.isHidden())
@@ -129,7 +129,17 @@ class MyModelsPageTests(unittest.TestCase):
 
     def test_an_empty_library_says_where_to_get_models(self):
         page = MyModelsPage(); self.addCleanup(dispose, page); page.set_models([], "")
-        self.assertIn("Find models", page.intro.text())
+        self.assertIn("Find models", page.intro.text()); self.assertTrue(page.intro.isVisibleTo(page)); self.assertFalse(page.summary_badge.isVisibleTo(page))
+
+    def test_the_total_is_a_badge_at_the_right_end_of_the_title_row(self):
+        page = MyModelsPage(); self.addCleanup(dispose, page); page.set_models(self.records(), ""); page.resize(1000, 700); page.show(); QApplication.processEvents()
+        title = next(l for l in page.findChildren(QLabel) if l.text() == "My models"); badge = page.summary_badge
+        corner = lambda w, point: w.mapTo(page, point)
+        self.assertTrue(badge.isVisible()); self.assertEqual(badge.objectName(), "badge")
+        self.assertLess(corner(title, title.rect().topRight()).x(), corner(badge, badge.rect().topLeft()).x())
+        self.assertAlmostEqual(corner(badge, badge.rect().center()).y(), corner(title, title.rect().center()).y(), delta=4)
+        self.assertGreater(corner(badge, badge.rect().topRight()).x(), page.width() - 60, "at the right edge, where Settings puts its version badge")
+        page.set_models([], ""); self.assertFalse(badge.isVisible(), "nothing to total")
 
 
 class FindModelsPageTests(unittest.TestCase):
@@ -347,8 +357,35 @@ class FindModelsPageTests(unittest.TestCase):
             self.assertGreaterEqual(page.size_filter.findData("fits"), 0)
             release.set(); end = time.monotonic() + 5
             while "Checking" in page.memory_label.text() and time.monotonic() < end: QTest.qWait(50)
-            self.assertEqual(page.memory_label.text(), "This computer: 8 GB GPU  \u00b7  16 GB RAM")
+            self.assertEqual(page.memory_label.text(), "8 GB GPU  \u00b7  16 GB RAM")
             self.assertEqual(hardware.memory(), (8 << 30, 16 << 30))
+
+    def test_the_title_row_holds_the_memory_badge_and_the_two_old_lines_are_gone(self):
+        from PySide6.QtWidgets import QLabel
+        from gui.find_models import NARROW
+        with patch.object(hardware, "_result", (8 << 30, 16 << 30)), patch.object(hardware, "_thread", None):
+            page = FindModelsPage(self.root, base=self.hub.base); self.addCleanup(dispose, page)
+            page.resize(1000, 720); page.show(); QApplication.processEvents(); QTest.qWait(50)
+            title = next(l for l in page.findChildren(QLabel) if l.text() == "Find models")
+            badge = page.memory_label
+            self.assertEqual((badge.objectName(), badge.text()), ("badge", "8 GB GPU  \u00b7  16 GB RAM"))
+            self.assertTrue(badge.isVisible())
+            self.assertLess(title.geometry().right(), badge.geometry().left(), "at the right end of the title row")
+            self.assertAlmostEqual(badge.geometry().center().y(), title.geometry().center().y(), delta=4)
+            self.assertEqual(page.width() - badge.geometry().right() - 1, 30, "flush with the page margin, where Settings puts its version badge")
+            texts = " ".join(l.text() for l in page.findChildren(QLabel))
+            self.assertNotIn("GGUF models from Hugging Face", texts); self.assertNotIn("This computer", texts)
+            page.run_search(popular=True); self.assertTrue(wait_for(lambda: page.results.count()))
+            self.assertEqual(page.status.text(), ""); self.assertFalse(page.status.isVisible(), "no line, and no gap")
+            self.assertNotIn("most downloaded first", " ".join(l.text() for l in page.findChildren(QLabel)))
+            page.resize(NARROW - 40, 720); QApplication.processEvents(); self.assertFalse(badge.isVisible(), "the title keeps the room in a narrow window")
+            page.resize(1000, 720); QApplication.processEvents(); self.assertTrue(badge.isVisible())
+
+    def test_a_search_by_words_shows_no_count_line_either(self):
+        self.page.query.setText("sec"); self.page.run_search(); self.settle()
+        self.assertTrue(self.page.results.count()); self.assertEqual(self.page.status.text(), ""); self.assertFalse(self.page.status.isVisibleTo(self.page))
+        self.page.query.setText("zzzznothing"); self.page.run_search(); self.settle()
+        self.assertIn("No GGUF models matched", self.page.status.text(), "a search that finds nothing still says so")
 
     def test_the_page_drops_the_fits_filter_once_it_learns_the_memory_is_unknown(self):
         with patch.object(hardware, "_result", None), patch.object(hardware, "_thread", None), \

@@ -103,8 +103,10 @@ class MyModelsPage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        layout = _scrolling_page(self, "My models")
-        self.intro = QLabel(); self.intro.setObjectName("muted"); self.intro.setWordWrap(True); layout.addWidget(self.intro)
+        self.summary_badge = QLabel(); self.summary_badge.setObjectName("badge")      # "2 models · 4.0 GB on disk", top right like Settings' version badge
+        self.summary_badge.setToolTip("How many models were found, and the disk space they use together.")
+        layout = _scrolling_page(self, "My models", self.summary_badge)
+        self.intro = QLabel(); self.intro.setObjectName("muted"); self.intro.setWordWrap(True); layout.addWidget(self.intro)    # only for the empty list
         actions = QHBoxLayout(); actions.setSpacing(8)
         self.find_button = _compact(QPushButton("Find models"), "primary"); self.add_button = _compact(QPushButton("Add a model file\u2026"))
         self.refresh_button = _compact(QPushButton("Refresh"))
@@ -120,8 +122,10 @@ class MyModelsPage(QWidget):
         """Show these display records (see library.record); ``loaded`` is the path of the model in memory, if any."""
         _clear(self.rows)
         total = sum(r["size"] for r in records)
-        self.intro.setText(f"{len(records)} model{'s' if len(records) != 1 else ''}  \u00b7  {format_size(total)} on disk" if records else
-                           "No models found yet. Use Find models to download one, or add a model file you already have.")
+        self.summary_badge.setText(f"{len(records)} model{'s' if len(records) != 1 else ''}  \u00b7  {format_size(total)} on disk")
+        self.summary_badge.setVisible(bool(records))
+        self.intro.setText("" if records else "No models found yet. Use Find models to download one, or add a model file you already have.")
+        self.intro.setVisible(not records)
         for heading, kind in (("TRANCE MODELS", "trance"), ("GGUF MODELS", "gguf")):
             group = sorted((r for r in records if r["kind"] == kind), key=lambda r: r["title"].lower())
             if not group: continue
