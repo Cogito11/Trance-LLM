@@ -43,7 +43,7 @@ class ChatNavigationTests(unittest.TestCase):
     def tearDown(self):
         self.window.close()
         self.app.processEvents()
-        sheet=theme.apply_palette("teal")   # a test may have switched themes
+        sheet=theme.apply_palette(theme.DEFAULT_PALETTE)   # a test may have switched themes
         if self.app.styleSheet()!=sheet:self.app.setStyleSheet(sheet)
         self.generate.stop();self.runs.stop();self.gguf_scan.stop();self.temp.cleanup()
 
@@ -81,7 +81,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(w.windowTitle(),APP_NAME)
         self.assertEqual([s.text() for s in w.sections],["Chat","Train","More"])
         self.assertEqual({page:nav.text() for page,nav in w.nav.items()},
-                         {2:"Train",3:"Configs",1:"Compare",5:"Settings",7:"My models",8:"Find models",6:"Runtimes",4:"Documentation"})
+                         {2:"Train",3:"Configs",1:"Compare",5:"Settings",7:"My models",8:"Find models",9:"Downloads",6:"Runtimes",4:"Documentation"})
         self.assertTrue(w.sections[0].isChecked())
         click(w.sections[1])                      # a section opens its page immediately
         self.assertEqual((w.pages.currentIndex(),w.section_stack.currentIndex()),(2,1))
@@ -106,7 +106,7 @@ class ChatNavigationTests(unittest.TestCase):
         click(w.sections[0]);click(w.sections[1]);self.assertEqual(w.pages.currentIndex(),1)  # Train remembers Compare
         train_panel=w.section_stack.widget(1);more_panel=w.section_stack.widget(2)
         self.assertIn(w.nav[1],train_panel.findChildren(QPushButton))
-        self.assertEqual([b.text() for b in more_panel.findChildren(QPushButton)],["Settings","My models","Find models","Runtimes","Documentation"])
+        self.assertEqual([b.text() for b in more_panel.findChildren(QPushButton)],["Settings","My models","Find models","Downloads","Runtimes","Documentation"])
         click(w.sections[2]);click(w.nav[6]);self.assertEqual(w.pages.currentIndex(),6)
         self.assertIs(w.pages.currentWidget(),w.runtimes_page)
 
@@ -366,7 +366,7 @@ class ChatNavigationTests(unittest.TestCase):
         w=self.window;amber=theme.PALETTES["amber"]
         QTest.mouseClick(w.sections[2],Qt.MouseButton.LeftButton);QTest.mouseClick(w.nav[5],Qt.MouseButton.LeftButton)
         self.assertEqual(w.pages.currentIndex(),5)
-        self.assertTrue(w.settings_page.cards["teal"].isChecked())
+        self.assertTrue(w.settings_page.cards["teal"].isChecked())   # the default
         w.transcript.render([{"role":"assistant","content":"hello","status":"complete"}])
         QTest.mouseClick(w.settings_page.cards["amber"],Qt.MouseButton.LeftButton)
         self.assertEqual(theme.COLORS["accent"],amber["accent"])

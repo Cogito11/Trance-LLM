@@ -49,7 +49,7 @@ class FooterCase(unittest.TestCase):
     def tearDown(self):
         for w in getattr(self, "windows", []): w.operation = None; w.close()
         self.app.processEvents()
-        sheet = theme.apply_palette("teal")
+        sheet = theme.apply_palette(theme.DEFAULT_PALETTE)
         if self.app.styleSheet() != sheet: self.app.setStyleSheet(sheet)
         for p in self.patches: p.stop()
         self.temp.cleanup()
@@ -149,7 +149,7 @@ class FooterTests(FooterCase):
         """The same gap above the capitals of the first line as below the descenders of the last one, and the same at the sides."""
         from PySide6.QtGui import QColor
         w = self.window([saved_chat(exchanges=1)]); t = w.transcript; self.settle()
-        image = t.viewport().grab().toImage(); fill = QColor(theme.COLORS["selected_bg"])
+        image = t.viewport().grab().toImage(); fill = QColor(theme.COLORS["bubble"])
         rect = next(iter(t._bubble_rects())); left, right = int(rect.left()) + 3, int(rect.right()) - 3
         top, bottom = int(rect.top()), int(rect.bottom())
         ink = [(x, y) for y in range(top + 3, bottom - 2) for x in range(left + 8, right - 8) if abs(QColor(image.pixel(x, y)).lightness() - fill.lightness()) > 40]
@@ -163,7 +163,7 @@ class FooterTests(FooterCase):
         chat = saved_chat(exchanges=1); chat["messages"][0]["content"] = "a longer question that has to wrap over several lines " * 12
         w = self.window([chat]); t = w.transcript; self.settle()
         from PySide6.QtGui import QColor
-        image = t.viewport().grab().toImage(); fill = QColor(theme.COLORS["selected_bg"])
+        image = t.viewport().grab().toImage(); fill = QColor(theme.COLORS["bubble"])
         rect = next(iter(t._bubble_rects())); top, bottom = int(rect.top()), int(rect.bottom())
         ink = [y for y in range(top + 3, bottom - 2) for x in range(int(rect.left()) + 20, int(rect.right()) - 20) if abs(QColor(image.pixel(x, y)).lightness() - fill.lightness()) > 40]
         self.assertLessEqual(abs((min(ink) - top) - (bottom - max(ink))), 2)
@@ -432,6 +432,85 @@ class DeleteTests(FooterCase):
     def test_deleting_keeps_a_draft_you_were_typing(self):
         w = self.window([saved_chat()]); w.composer.setPlainText("draft")
         self.click(w, 1, "delete"); self.click(w, 1, "delete"); self.assertEqual(w.composer.toPlainText(), "draft")
+
+
+class RegenerateTests(FooterCase):
+    """Regenerate (on the newest reply) and Generate response (under a message of yours that nothing has answered)."""
+
+    def loaded(self, chats):
+        w = self.window(chats); w.engine.loaded_model = "/unused-cpu-model.bin"; w._active_model_changed(); self.settle()
+        return w
+
+    def test_only_the_newest_reply_gets_regenerate(self):
+        w = self.window([saved_chat()])
+        self.assertNotIn("regenerate", self.parts(w, 1)); self.assertIn("regenerate", self.parts(w, 3))
+        self.assertNotIn("regenerate", self.parts(w, 0), "it belongs to replies, not to your messages")
+        names = list(self.parts(w, 3)); self.assertEqual(names[:3], ["copy", "regenerate", "edit"])
+
+    def test_regenerate_replaces_the_reply_and_leaves_the_rest_of_the_chat(self):
+        w = self.loaded([saved_chat()]); w.composer.setPlainText("a draft I have not sent")
+        self.click(w, 3, "regenerate")
+        messages = w.current_chat["messages"]
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "assistant"])
+        self.assertEqual(messages[2]["content"], "question 2"); self.assertEqual(messages[3]["status"], "generating")
+        self.assertEqual(messages[3]["content"], "", "the old answer is gone")
+        self.mock_generate.assert_called_once()
+        model, prompt, settings = self.mock_generate.call_args.args
+        self.assertEqual(model, "/unused-cpu-model.bin"); self.assertIn("question 2", prompt[-1]["content"])
+        self.assertNotIn("answer 2", str(prompt)); self.assertIn("answer** 1", str(prompt), "the earlier exchange is still the context")
+        self.assertEqual(w.composer.toPlainText(), "a draft I have not sent", "the message box is left alone")
+
+    def test_a_branch_ends_on_your_message_and_offers_generate_response(self):
+        w = self.loaded([saved_chat()])
+        w._message_action("branch", 2); self.settle()
+        self.assertEqual(len(w.current_chat["messages"]), 3); self.assertEqual(w.current_chat["messages"][-1]["role"], "user")
+        parts = self.parts(w, 2)
+        self.assertIn("respond", parts); self.assertTrue(parts["respond"][2]); self.assertEqual(parts["respond"][1], "Generate a response to this message")
+        self.assertNotIn("respond", self.parts(w, 0), "only the message nothing has answered")
+        self.click(w, 2, "respond")
+        messages = w.current_chat["messages"]
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "assistant"]); self.assertEqual(messages[-1]["status"], "generating")
+        self.assertIn("question 2", self.mock_generate.call_args.args[1][-1]["content"])
+
+    def test_the_button_is_clear_of_the_other_buttons(self):
+        w = self.window([saved_chat(exchanges=1)]); w._message_action("delete", 1); self.settle()
+        parts = self.parts(w, 0); pill = parts["respond"][0]
+        self.assertLess(pill.right(), parts["copy"][0].left()); self.assertGreater(pill.width(), 100)
+        self.assertLessEqual(parts["delete"][0].right(), w.transcript.viewport().width())
+
+    def test_deleting_a_reply_brings_generate_response_back(self):
+        w = self.window([saved_chat(exchanges=1)]); self.assertNotIn("respond", self.parts(w, 0))
+        self.click(w, 1, "delete"); self.click(w, 1, "delete")
+        self.assertEqual(len(w.current_chat["messages"]), 1); self.assertIn("respond", self.parts(w, 0))
+
+    def test_neither_waits_for_nor_interrupts_a_running_reply(self):
+        w = self.loaded([saved_chat()]); self.busy(w); self.settle()
+        self.assertFalse(self.parts(w, 3).get("regenerate", (0, 0, False))[2])
+        before = copy.deepcopy(w.current_chat["messages"]); w._message_action("regenerate", 3)
+        self.assertEqual(w.current_chat["messages"], before); self.mock_generate.assert_not_called()
+        self.busy(w, False); self.settle()
+        self.assertTrue(self.parts(w, 3)["regenerate"][2])
+
+    def test_another_chat_is_blocked_while_the_engine_is_busy_even_though_its_edit_buttons_are_free(self):
+        w = self.loaded([saved_chat("A", 1), saved_chat("B", 1)])
+        chat = w.current_chat; chat["messages"].pop(); w.transcript.render(chat["messages"]); self.settle()     # this one now ends on your message
+        self.assertTrue(self.parts(w, 0)["respond"][2])
+        w.operation = "chat"; w.reply_chat = next(c for c in w.chats if c is not chat); w._set_busy(True); self.settle()
+        self.assertNotEqual(w.transcript._generation_blocked, "")
+        self.assertFalse(self.parts(w, 0)["respond"][2]); self.assertIn("finished", self.parts(w, 0)["respond"][1])
+        w._message_action("respond", 0); self.mock_generate.assert_not_called()
+        self.busy(w, False)
+
+    def test_without_a_model_it_says_so_and_changes_nothing(self):
+        w = self.window([saved_chat()]); before = copy.deepcopy(w.current_chat["messages"])
+        w._message_action("regenerate", 3)
+        self.assertEqual(w.current_chat["messages"], before, "the reply is not thrown away when nothing can write another")
+        self.assertIn("No model", w.statusBar().currentMessage()); self.mock_generate.assert_not_called()
+
+    def test_an_older_message_cannot_be_regenerated_by_a_stale_click(self):
+        w = self.loaded([saved_chat()]); before = copy.deepcopy(w.current_chat["messages"])
+        w._message_action("regenerate", 1); w._message_action("respond", 0)
+        self.assertEqual(w.current_chat["messages"], before); self.mock_generate.assert_not_called()
 
 
 if __name__ == "__main__":

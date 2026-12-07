@@ -217,7 +217,7 @@ class WindowCase(AppCase):
         for window in getattr(self, "windows", []): window.close()
         self.app.processEvents()
         for p in reversed(self.patches): p.stop()
-        sheet = theme.apply_palette("teal")
+        sheet = theme.apply_palette(theme.DEFAULT_PALETTE)
         if self.app.styleSheet() != sheet: self.app.setStyleSheet(sheet)
         self.temp.cleanup()
 

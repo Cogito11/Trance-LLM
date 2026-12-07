@@ -16,9 +16,12 @@ Chats are stored on your computer, under `data/gui/` in your project folder. Rep
 Every message ends with small buttons:
 
 - **Copy** puts the text on the clipboard, markdown included.
+- **Regenerate** (newest reply only) throws that reply away and writes a new one from the same message, with the model that is loaded and the generation settings as they are now. The message box is left alone. It waits while another reply is being written.
 - **Edit** opens a popup (Ctrl+Enter or **Save** applies). Later prompts use the edited text. Editing your message does not write a new reply.
 - **Branch** copies the chat up to and including that exact message, yours or a reply, into a new chat titled `<title> (branch)` and opens it. Branching at your message leaves the reply it got behind. The original is untouched.
 - **Delete** removes that one message and nothing else. Click once, then again within three seconds to confirm. Deleting the last message in a saved chat deletes the chat. The model is only ever sent a strictly alternating conversation: a message of yours whose reply was deleted is sent together with your next one, and a reply whose message was deleted is joined to the reply before it (or left out if none comes before).
+
+A message of yours that nothing has answered (a branch ends on one, and so does a chat whose reply you deleted) shows a **Generate response** button instead, which writes the reply it never got.
 
 A reply also shows its speed (for example `42.7 tok/s`) and, when it ended early, why: `stopped`, `response limit reached` or `context window full`. Hover the speed for the total tokens and seconds. For GGUF models the speed is the server's generation speed and leaves out the time spent reading your prompt.
 

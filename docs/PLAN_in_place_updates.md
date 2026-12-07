@@ -4,7 +4,7 @@
 not yet possible for Windows.** The app already has most of the groundwork; the missing pieces are mainly in how
 releases are published, not in the GUI.
 
-## Where things stand (0.7.1)
+## Where things stand (0.7.2)
 
 Done in this change:
 
@@ -34,7 +34,7 @@ Already true and helpful:
 3. **No update metadata is embedded.** Building with `appimagetool -u gh-releases-zsync|Cogito11|Trance-LLM|latest|TranceLLM-*-x86_64.AppImage.zsync`
    and uploading the `.zsync` file would allow delta updates, so an update downloads only what changed instead of the
    whole bundle (Qt, Python and cuBLAS make the AppImage large).
-4. **Version comparison.** Tags look like `v12` or `v0.14`, while `APP_VERSION` is `0.7.1`. The tagged workflow should
+4. **Version comparison.** Tags look like `v12` or `v0.14`, while `APP_VERSION` is `0.7.2`. The tagged workflow should
    check that the tag and `APP_VERSION` agree, and the updater should compare parsed versions, never strings. The
    rolling release is a replaced pre-release and has no version to compare, so it must be ignored: only tagged
    releases count.

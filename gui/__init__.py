@@ -2,7 +2,7 @@
 
 APP_NAME = "Trance LLM"
 APP_SLUG = "trance-llm"
-APP_VERSION = "0.7.1"
+APP_VERSION = "0.7.2"
 APPIMAGE_NAME = f"TranceLLM-{APP_VERSION}-x86_64.AppImage"
 APP_DEVELOPER = "Cole Bishop"
 APP_DEVELOPER_HANDLE = "@cogito11"

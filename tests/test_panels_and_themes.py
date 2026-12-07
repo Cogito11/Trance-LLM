@@ -17,7 +17,7 @@ from gui.settings import ThemePreview
 from gui.storage import atomic_json, new_chat, read_json
 from gui.widgets import STYLE, ReflowRow
 
-PAGES = ("chat", "compare", "training", "configs", "docs", "settings", "runtimes", "my models", "find models")
+PAGES = ("chat", "compare", "training", "configs", "docs", "settings", "runtimes", "my models", "find models", "downloads")
 HALF_OF_1920 = 960
 
 
@@ -38,12 +38,14 @@ class ThemeDataTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def tearDown(self):
-        theme.apply_palette("teal")
+        theme.apply_palette(theme.DEFAULT_PALETTE)
 
     def test_black_and_white_join_the_original_three(self):
         self.assertEqual(list(theme.PALETTES), ["teal", "indigo", "amber", "black", "white"])
         self.assertEqual(set(theme.PALETTE_INFO), set(theme.PALETTES))
         self.assertEqual(theme.DEFAULT_PALETTE, "teal")
+        self.assertEqual(theme.THEMES, ("teal", "indigo", "amber", "black", "white", "system"), "System default is last")
+        self.assertEqual(set(theme.THEME_INFO), set(theme.THEMES))
 
     def test_every_palette_is_a_complete_set_of_tokens(self):
         reference = set(theme.PALETTES["teal"])
@@ -129,7 +131,7 @@ class WindowCase(unittest.TestCase):
         for window in self.windows: window.close()
         self.app.processEvents()
         for p in reversed(self.patches): p.stop()
-        sheet = theme.apply_palette("teal")
+        sheet = theme.apply_palette(theme.DEFAULT_PALETTE)
         self.app.setPalette(theme.build_palette())
         if self.app.styleSheet() != sheet: self.app.setStyleSheet(sheet)
         self.temp.cleanup()
@@ -169,7 +171,7 @@ class ThemeSwitchingTests(WindowCase):
 
     def test_the_settings_page_has_a_card_for_every_theme(self):
         w = self.window()
-        self.assertEqual(list(w.settings_page.cards), list(theme.PALETTES))
+        self.assertEqual(list(w.settings_page.cards), list(theme.THEMES))
         self.assertTrue(w.settings_page.cards["teal"].isChecked())
 
     def test_choosing_white_repaints_the_whole_app_and_is_remembered(self):
@@ -527,6 +529,90 @@ class ReflowRowTests(WindowCase):
         gap = b.mapTo(row, b.rect().topLeft()).x() - (a.mapTo(row, a.rect().topLeft()).x() + a.width())
         self.assertEqual(gap, 16)                                                                   # the pages' own spacing
         row.close()
+
+
+class SystemThemeTests(WindowCase):
+    """The System default theme, the quieter bubbles on the colored themes, and the wheel-proof number boxes.
+
+    The offscreen Qt platform cannot report (or be told) a light or dark setting, so the system's answer is a stand-in
+    here: `scheme` changes what theme.system_scheme returns and emits the signal Qt itself emits when the setting changes.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.current = "black"
+        patcher = patch.object(theme, "system_scheme", lambda: self.current); patcher.start(); self.addCleanup(patcher.stop)
+
+    def scheme(self, which):
+        from PySide6.QtGui import QGuiApplication
+        self.current = "white" if which == Qt.ColorScheme.Light else "black"
+        QGuiApplication.styleHints().colorSchemeChanged.emit(which); QTest.qWait(30); self.app.processEvents()
+
+    def test_a_system_that_does_not_say_gets_black(self):
+        patch.stopall(); self.assertEqual(theme.system_scheme(), "black")      # this platform reports no setting at all
+
+    def test_system_default_is_black_or_white_by_the_system_setting(self):
+        self.scheme(Qt.ColorScheme.Dark); self.assertEqual(theme.resolve("system"), "black")
+        self.scheme(Qt.ColorScheme.Light); self.assertEqual(theme.resolve("system"), "white")
+        self.assertEqual((theme.resolve("amber"), theme.resolve("neon")), ("amber", "teal"))
+
+    def test_a_new_install_stays_on_teal_whatever_the_system_says(self):
+        self.current = "white"
+        w = self.window()
+        self.assertEqual(w._theme_name, "teal"); self.assertTrue(w.settings_page.cards["teal"].isChecked())
+        self.assertEqual(theme.COLORS["base"], theme.PALETTES["teal"]["base"])
+
+    def test_picking_it_matches_a_light_system(self):
+        self.current = "white"
+        w = self.window({"theme": "system"})
+        self.assertEqual(w._theme_name, "system"); self.assertTrue(w.settings_page.cards["system"].isChecked())
+        self.assertEqual(theme.COLORS["base"], theme.PALETTES["white"]["base"])
+
+    def test_it_follows_the_system_while_the_app_is_open_but_other_themes_do_not(self):
+        self.scheme(Qt.ColorScheme.Dark); w = self.window({"theme": "system"})
+        self.assertEqual(theme.COLORS["base"], theme.PALETTES["black"]["base"])
+        self.scheme(Qt.ColorScheme.Light)
+        self.assertEqual(theme.COLORS["base"], theme.PALETTES["white"]["base"]); self.assertIn(theme.PALETTES["white"]["base"], self.app.styleSheet())
+        w._set_theme("amber"); self.scheme(Qt.ColorScheme.Dark)
+        self.assertEqual(theme.COLORS["accent"], theme.PALETTES["amber"]["accent"], "a theme the person picked stays put")
+        w._set_theme("system")
+        self.assertEqual(theme.COLORS["base"], theme.PALETTES["black"]["base"])
+
+    def test_choosing_it_is_remembered_and_an_older_choice_is_kept(self):
+        w = self.window({"theme": "indigo"}); self.assertEqual(w._theme_name, "indigo")
+        QTest.mouseClick(w.settings_page.cards["system"], Qt.MouseButton.LeftButton)
+        self.assertEqual(read_json(self.state / "settings.json")["theme"], "system")
+
+    def test_its_card_shows_both_modes(self):
+        from PySide6.QtGui import QColor
+        w = self.window(); preview = w.settings_page.cards["system"].findChild(ThemePreview)
+        image = preview.grab().toImage(); width, height = image.width(), image.height()
+        left, right = QColor(image.pixel(int(width * 0.1), int(height * 0.85))), QColor(image.pixel(int(width * 0.9), int(height * 0.15)))   # the black half's sidebar, the white half's page
+        self.assertLess(left.lightness(), 60); self.assertGreater(right.lightness(), 200)
+
+    def test_your_bubble_is_quiet_on_the_colored_themes_and_unchanged_on_black_and_white(self):
+        for name in ("teal", "indigo", "amber"):
+            p = theme.PALETTES[name]
+            self.assertEqual((p["bubble"], p["bubble_border"]), (theme.PALETTES["teal"]["bubble"], theme.PALETTES["teal"]["bubble_border"]), name)
+            self.assertNotEqual(p["bubble"], p["selected_bg"], f"{name}: no longer the accent-tinted selection color")
+            r, g, b = (int(p["bubble"][i:i + 2], 16) for i in (1, 3, 5)); self.assertLess(max(r, g, b) - min(r, g, b), 40, f"{name}: a slate, not a color")
+        for name in ("black", "white"):
+            p = theme.PALETTES[name]; self.assertEqual((p["bubble"], p["bubble_border"]), (p["selected_bg"], p["border_strong"]), name)
+        for name in theme.PALETTES: self.assertGreaterEqual(contrast(theme.PALETTES[name]["text"], theme.PALETTES[name]["bubble"]), 7, name)
+
+    def test_the_generation_panel_leaves_the_wheel_to_the_scrolling(self):
+        from PySide6.QtCore import QPoint, QPointF
+        from PySide6.QtGui import QWheelEvent
+        w = self.window()
+        for box in (w.temperature, w.top_p, w.top_k, w.max_tokens, w.seed, w.context_spin):
+            before = box.value()
+            event = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                                Qt.ScrollPhase.NoScrollPhase, False)
+            box.wheelEvent(event)
+            self.assertFalse(event.isAccepted(), "the wheel goes to the panel behind"); self.assertEqual(box.value(), before)
+            if box.isEnabled() and box.maximum() > box.minimum():                 # its arrows and typing still work
+                box.stepUp() if before < box.maximum() else box.stepDown(); self.assertNotEqual(box.value(), before)
+            self.assertEqual(box.focusPolicy(), Qt.FocusPolicy.StrongFocus)
 
 
 if __name__ == "__main__":

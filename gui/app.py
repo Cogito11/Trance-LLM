@@ -15,7 +15,7 @@ import uuid
 import tempfile
 
 from PySide6.QtCore import Qt, QTimer, QLockFile, QPoint
-from PySide6.QtGui import QFont, QDesktopServices, QIcon, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtGui import QFont, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame,
     QLabel, QPushButton, QComboBox, QListWidgetItem, QStackedWidget, QDoubleSpinBox,
@@ -30,14 +30,16 @@ from .library import delete_files, deletion_plan, format_size, record as library
 from .runtime import FROZEN
 from .edit_prompt import EditPrompt
 from .rename_prompt import RenamePrompt
+from .close_prompt import ClosePrompt
 from .delete_prompt import DeletePrompt
+from .downloads import DownloadsPage
 from .export import chat_markdown
 from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager
 from . import APP_NAME, hardware
 from .storage import ROOT, STATE, atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
-from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, PageStack, PaneToggle,
+from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
                       LinkedSlider, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
@@ -126,8 +128,9 @@ class MainWindow(QMainWindow):
         # belong in history; preserve every conversation that has content.
         self.chats = [chat for chat in self.chats if isinstance(chat,dict) and chat.get("messages")]
         if not isinstance(self.preferences, dict): self.preferences = {}
-        self._theme_name = self.preferences.get("theme") if self.preferences.get("theme") in theme.PALETTES else theme.DEFAULT_PALETTE
+        self._theme_name = self.preferences.get("theme") if self.preferences.get("theme") in theme.THEMES else theme.DEFAULT_PALETTE
         self._apply_stylesheet(self._theme_name)
+        QGuiApplication.styleHints().colorSchemeChanged.connect(self._system_scheme_changed)
         for chat in self.chats:
             for message in chat.get("messages", []):
                 if message.get("status") == "generating":
@@ -255,7 +258,7 @@ class MainWindow(QMainWindow):
         train_box.addWidget(self.run_list,1); train_box.addWidget(self.run_empty,1,Qt.AlignmentFlag.AlignTop)
 
         more_box = panel()
-        nav_button(more_box,5,"Settings"); nav_button(more_box,7,"My models"); nav_button(more_box,8,"Find models"); nav_button(more_box,6,"Runtimes"); nav_button(more_box,4,"Documentation"); more_box.addStretch(1)
+        nav_button(more_box,5,"Settings"); nav_button(more_box,7,"My models"); nav_button(more_box,8,"Find models"); nav_button(more_box,9,"Downloads"); nav_button(more_box,6,"Runtimes"); nav_button(more_box,4,"Documentation"); more_box.addStretch(1)
 
         card = QFrame(); card.setObjectName("statusCard")
         card_layout = QHBoxLayout(card); card_layout.setContentsMargins(12,10,12,10); card_layout.setSpacing(10)
@@ -290,6 +293,19 @@ class MainWindow(QMainWindow):
         self.find_models_page.downloaded.connect(self._models_downloaded)
         self.find_models_page.load_requested.connect(self._load_model)
         self.find_models_page.folder_changed.connect(self._set_download_folder)
+        self.downloads_page = DownloadsPage(); self.pages.addWidget(self.downloads_page)   # page 9
+        self.downloads_page.set_records(self.preferences.get("downloads"))
+        self.find_models_page.download_changed.connect(self.downloads_page.upsert)
+        self.find_models_page.download_progress.connect(self.downloads_page.progress)
+        self.find_models_page.downloads_requested.connect(lambda: self._show_page(9))
+        self.downloads_page.resume_requested.connect(self._resume_download)
+        self.downloads_page.cancel_requested.connect(self._cancel_download)
+        self.downloads_page.load_requested.connect(self._load_model)
+        self.downloads_page.find_requested.connect(lambda: self._show_page(8))
+        self.downloads_page.runtimes_requested.connect(lambda: self._show_page(6))
+        self.downloads_page.changed.connect(self._save_downloads)
+        self._runtime_record = None                                   # the Downloads page record of the runtime being installed
+        self._close_confirmed = False
         self._add_sidebar_toggles()
         self.settings = SidePanel(GENERATION_WIDTH); self.settings.setObjectName("settings")
         outer = QVBoxLayout(self.settings); outer.setContentsMargins(0,0,0,0)
@@ -299,17 +315,17 @@ class MainWindow(QMainWindow):
         settings = QVBoxLayout(content); settings.setContentsMargins(20,22,20,12); settings.setSpacing(9)
         settings.addWidget(label("GENERATION", "eyebrow"))
         self.settings_scope = label("No model loaded","settingsScope"); self.settings_scope.setWordWrap(True); settings.addWidget(self.settings_scope)
-        self.temperature = QDoubleSpinBox(); self.temperature.setRange(.05,2); self.temperature.setSingleStep(.05); self.temperature.setValue(self.preferences.get("temperature",.8))
-        self.top_p = QDoubleSpinBox(); self.top_p.setRange(.01,1); self.top_p.setSingleStep(.05); self.top_p.setValue(self.preferences.get("top_p",.95))
-        self.top_k = QSpinBox(); self.top_k.setRange(0,1024); self.top_k.setValue(self.preferences.get("top_k",40))
-        self.max_tokens = QSpinBox(); self.max_tokens.setRange(0,1023); self.max_tokens.setSpecialValueText("No limit")
+        self.temperature = NoWheelDoubleSpinBox(); self.temperature.setRange(.05,2); self.temperature.setSingleStep(.05); self.temperature.setValue(self.preferences.get("temperature",.8))
+        self.top_p = NoWheelDoubleSpinBox(); self.top_p.setRange(.01,1); self.top_p.setSingleStep(.05); self.top_p.setValue(self.preferences.get("top_p",.95))
+        self.top_k = NoWheelSpinBox(); self.top_k.setRange(0,1024); self.top_k.setValue(self.preferences.get("top_k",40))
+        self.max_tokens = NoWheelSpinBox(); self.max_tokens.setRange(0,1023); self.max_tokens.setSpecialValueText("No limit")
         # Small Trance models do best with a modest cap; chat models should be left to finish their answer. Remember each separately.
         self._max_values = {"trance": self.preferences.get("max_new_tokens",160), "gguf": self.preferences.get("max_new_tokens_gguf",0)}
         self._max_kind = "trance"; self.max_tokens.setValue(self._max_values["trance"])
         self.max_tokens.valueChanged.connect(lambda value: self._max_values.__setitem__(self._max_kind, value))
         # Trance models keep a fixed seed so a reply can be repeated; GGUF models start with a random one ("Random" is -1 for llama.cpp).
         self._seed_values = {"trance": self.preferences.get("seed",4004), "gguf": self.preferences.get("seed_gguf",-1)}
-        self.seed = QSpinBox(); self.seed.setRange(0,2**31-1); self.seed.setValue(self._seed_values["trance"])
+        self.seed = NoWheelSpinBox(); self.seed.setRange(0,2**31-1); self.seed.setValue(self._seed_values["trance"])
         self._sampling_kind = "trance"
         self._trance_values = {"temperature": self.temperature.value(), "top_p": self.top_p.value(), "top_k": self.top_k.value()}
         saved_sampling = self.preferences.get("model_sampling")        # per GGUF model: its sampling values and its context window
@@ -317,7 +333,7 @@ class MainWindow(QMainWindow):
         self._sampling_save = QTimer(self); self._sampling_save.setSingleShot(True); self._sampling_save.timeout.connect(self._save_preferences)
         for spin in (self.temperature, self.top_p, self.top_k): spin.valueChanged.connect(self._sampling_edited)
         self.seed.valueChanged.connect(lambda _v: self._sampling_save.start(600))
-        self.context_spin = QSpinBox(); self.context_spin.setSingleStep(256); self.context_spin.setGroupSeparatorShown(True); self.context_spin.setKeyboardTracking(False)
+        self.context_spin = NoWheelSpinBox(); self.context_spin.setSingleStep(256); self.context_spin.setGroupSeparatorShown(True); self.context_spin.setKeyboardTracking(False)
         self.think_combo = NoWheelComboBox(); self.think_combo.activated.connect(self._think_combo_picked)
         self.top_k_slider = LinkedSlider.scaled(self.top_k, 0, 200, 1)
         self.temperature_slider = LinkedSlider.scaled(self.temperature, .05, 2, 100); self.top_p_slider = LinkedSlider.scaled(self.top_p, .01, 1, 100)
@@ -584,6 +600,11 @@ class MainWindow(QMainWindow):
         self.runtimes.progress.connect(self.runtime_prompt.show_progress)
         self.runtimes.install_failed.connect(self.runtime_prompt.show_error)
         self.runtimes.changed.connect(self._runtimes_changed)
+        self.runtimes.changed.connect(self._runtimes_changed_for_downloads)
+        self.runtimes.progress.connect(self._runtime_progress)
+        self.runtimes.install_failed.connect(self._runtime_failed)
+        self.close_prompt = ClosePrompt(self); self.close_prompt.setGeometry(self.rect())
+        self.close_prompt.confirmed.connect(self._close_anyway)
         self.chat_content = QStackedWidget()
         self.transcript = Transcript(actions=True); self.chat_content.addWidget(self.transcript)
         self.transcript.message_action.connect(self._message_action)
@@ -682,7 +703,7 @@ class MainWindow(QMainWindow):
         self.config_editor.textChanged.connect(self._validate_editor)
         self._load_config()
 
-    SECTION_OF_PAGE = {0: 0, 2: 1, 3: 1, 1: 1, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2}  # page index -> sidebar section
+    SECTION_OF_PAGE = {0: 0, 2: 1, 3: 1, 1: 1, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2}  # page index -> sidebar section
 
     def _open_section(self, section):
         self._show_page(self.section_last[section])
@@ -903,6 +924,9 @@ class MainWindow(QMainWindow):
         self.runtime_prompt.set_installing()
         self.runtimes.start_install(self.runtimes.recommended())
 
+    def _close_anyway(self):
+        self._close_confirmed = True; self.close()
+
     def _runtimes_changed(self):
         self._refresh_model_ui()                                                # the "Needs runtime" tags follow what is installed
         prompt = self.runtime_prompt
@@ -1002,7 +1026,7 @@ class MainWindow(QMainWindow):
         if not error:
             self.models.remove(info)
             self._forget_added(path, info.get("listed_path")); self._save_preferences()
-        self.refresh_models(); self.find_models_page.files_changed()
+        self.refresh_models(); self.find_models_page.files_changed(); self.downloads_page.files_changed()
         self.statusBar().showMessage(error or f"Deleted {name} and freed {format_size(plan['size'])}")
 
     def _model_name(self, path):
@@ -1160,10 +1184,16 @@ class MainWindow(QMainWindow):
         if app.styleSheet() != sheet: app.setStyleSheet(sheet)   # re-polishing every widget is slow; skip no-ops
 
     def _set_theme(self, name):
-        if name not in theme.PALETTES or name == self._theme_name: return
+        if name not in theme.THEMES or name == self._theme_name: return
         self._theme_name = name
         self._apply_stylesheet(name)
         self.preferences["theme"] = name; self._save_preferences()
+        self._restyle()
+
+    def _system_scheme_changed(self, *_args):
+        """The operating system switched between light and dark: a window on the System default theme follows it."""
+        if self._theme_name != theme.SYSTEM or self._closing: return
+        self._apply_stylesheet(self._theme_name)
         self._restyle()
 
     def _restyle(self):
@@ -1238,6 +1268,12 @@ class MainWindow(QMainWindow):
         self.composer.setPlainText(self._drafts.pop(self._draft_chat_id, "") if self._draft_chat_id else "")
         self.composer.moveCursor(QTextCursor.MoveOperation.End)
 
+    def _generation_block_reason(self):
+        """Why Regenerate and Generate response cannot be used right now (they need the engine to themselves), or \"\"."""
+        if self.training_active: return "wait for training to finish"
+        if not (self.engine.busy or self._busy): return ""
+        return {"chat": "available when the current reply has finished", "load": "wait for the model to finish loading"}.get(self.operation, "wait for the current task to finish")
+
     def _update_composer_hint(self):
         generating = self._busy and self.operation == "chat" and self.reply_chat is not None
         if not generating: text = "Enter a Message\u2026"
@@ -1252,6 +1288,7 @@ class MainWindow(QMainWindow):
     def _refresh_reply_marks(self):
         """Everything that depends on which chat is open while a reply is being written into one of them."""
         self.transcript.set_actions_locked(self._actions_locked())
+        self.transcript.set_generation_blocked(self._generation_block_reason())
         self._update_composer_hint()
         replying = self._replying_chat_id()
         for row in range(self.chat_list.count()):
@@ -1361,7 +1398,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "settings"): self._fit_generation_panel()          # the generation panel steps aside when the window is too narrow for it
-        for overlay in (getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None), getattr(self, "edit_prompt", None), getattr(self, "delete_prompt", None)):
+        for overlay in (getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None), getattr(self, "edit_prompt", None), getattr(self, "delete_prompt", None), getattr(self, "close_prompt", None)):
             if overlay is not None: overlay.setGeometry(self.rect())
         if hasattr(self, "suggestion_row") and self._welcome_active: self._fill_suggestions()
 
@@ -1458,13 +1495,14 @@ class MainWindow(QMainWindow):
             else: self._new_chat(force=True)
         else: self._refresh_chats()
 
-    # ---- the buttons under a reply: Edit, Branch and Delete (Copy is handled by the transcript itself) -----------------
+    # ---- the buttons under a message: Edit, Branch, Delete, Regenerate and Generate response (Copy is handled by the transcript itself) --
 
     def _message_action(self, action, index):
         chat = self.current_chat
         if not chat or self._actions_locked(): return                   # in the chat a reply is being written into, these wait until it has finished
         messages = chat["messages"]
         if not 0 <= index < len(messages) or messages[index].get("role") not in ("user", "assistant"): return
+        if action in ("regenerate", "respond"): self._generate_reply(index); return
         if action == "edit": self.edit_prompt.ask(chat["id"], index, messages[index].get("content",""), yours=messages[index]["role"] == "user")
         elif action == "branch": self._branch_chat(index)
         elif action == "delete": self._delete_message(index)
@@ -1627,12 +1665,41 @@ class MainWindow(QMainWindow):
         if self.current_chat["title"]=="New conversation": self.current_chat["title"]=" ".join(text.split())[:45]
         if not self.current_chat.get("temporary") and not any(c["id"]==self.current_chat["id"] for c in self.chats):
             self.chats.insert(0,self.current_chat)
-        self.composer.clear(); self._drafts.pop(self.current_chat["id"], None); self.operation="chat"; self.reply_chat=self.current_chat
+        self.composer.clear(); self._drafts.pop(self.current_chat["id"], None)
+        self._run_reply(model, prompt, settings)
+
+    def _run_reply(self, model, prompt, settings):
+        """Start the reply that was just added (as the last, \"generating\" message) to the open chat."""
+        self.operation="chat"; self.reply_chat=self.current_chat
         self._refresh_chats(); self._save_chats()
         self._show_page(0)
         self._show_chat_content()
         self.transcript.follow_end(); self.transcript.render(self.current_chat["messages"]); self._set_busy(True)   # sending jumps to the reply
         self.engine.generate(model,prompt,settings)
+
+    def _generate_reply(self, index):
+        """Write the reply to the open chat's last message, which has to be one of yours or the reply to one.
+
+        Generate response: the message has no reply (a branch ends there, or its reply was deleted), so one is added.
+        Regenerate: the last reply is thrown away and written again from the same message, with the model that is loaded
+        and the generation settings as they are now. Whatever is typed in the message box is left alone either way.
+        """
+        chat = self.current_chat; messages = chat["messages"] if chat else []
+        if self.training_active: return
+        if self.engine.busy or self._busy:
+            self.statusBar().showMessage({"chat": "Stop the current response first", "load": "Wait for the model to finish loading"}.get(self.operation, "Wait for the current task to finish")); return
+        if not messages or index != len(messages) - 1: return                          # only the end of the chat can be answered again
+        asked = index - 1 if messages[index].get("role") == "assistant" else index
+        if asked < 0 or messages[asked].get("role") != "user" or not str(messages[asked].get("content", "")).strip(): return
+        model = self.active_model
+        if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
+        text = messages[asked]["content"]
+        prompt = prompt_messages(messages[:asked], text)
+        chat["model"] = model
+        settings = self._generation_settings(model)
+        del messages[asked + 1:]                                                       # the reply being replaced, if there is one
+        messages.append({"role":"assistant","content":"","status":"generating","token_limit":settings["max_new_tokens"],"model_name":self._model_name(model)})
+        self._run_reply(model, prompt, settings)
 
     def _start_compare(self):
         if self.engine.busy or self.training_active: return
@@ -1884,8 +1951,51 @@ class MainWindow(QMainWindow):
         directory=self.training_dir or ROOT/"models"
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
+    # ---- downloads ---------------------------------------------------------------------------------------------------
+
+    def _save_downloads(self):
+        self.preferences["downloads"] = self.downloads_page.records(); self._save_preferences()
+
+    def _resume_download(self, record):
+        if not self.find_models_page.resume_download(record): self.statusBar().showMessage("That download cannot be resumed from here. Open Find models to start it again.")
+
+    def _cancel_download(self, record_id):
+        if record_id.startswith("runtime:"): self.runtimes.cancel_install()
+        else: self.find_models_page.cancel_download(record_id)
+
+    def _downloads_running(self) -> bool:
+        return self.find_models_page.downloading() or self.runtimes.installing
+
+    def _runtime_progress(self, done, total, *_text):
+        if self._runtime_record is not None: self.downloads_page.progress(self._runtime_record["id"], done, total, 0.0)
+
+    def _runtimes_changed_for_downloads(self):
+        """Keep a Downloads record for the llama.cpp runtime being installed: one is added when the install starts and
+        settled when it ends (installed if its folder is there, otherwise failed or cancelled)."""
+        if self.runtimes.installing and self._runtime_record is None:
+            flavor_id = self.runtimes.installing_flavor
+            flavor = next((f for f in self.runtimes.flavors if f.id == flavor_id), None)
+            self._runtime_record = {"id": f"runtime:{flavor_id}", "kind": "runtime", "title": "llama.cpp runtime", "detail": flavor.label if flavor else flavor_id,
+                                    "state": "downloading", "done": 0, "total": 0, "message": "", "flavor": flavor_id}
+            self.downloads_page.upsert(self._runtime_record)
+        elif not self.runtimes.installing and self._runtime_record is not None:
+            record, self._runtime_record = self._runtime_record, None
+            installed = any(r.key == self.runtimes.install_key(record["flavor"]) for r in self.runtimes.installed())
+            self.downloads_page.upsert({**record, "state": "done" if installed else "failed", "message": "" if installed else "Cancelled."})
+
+    def _runtime_failed(self, message):
+        """install_failed arrives just after the install has ended, with the reason (empty when it was cancelled)."""
+        if message: self.downloads_page.update_message(self._last_runtime_id(), message)
+
+    def _last_runtime_id(self) -> str:
+        return next((r["id"] for r in self.downloads_page.records() if r["kind"] == "runtime"), "")
+
     def closeEvent(self,event):
+        if not self._close_confirmed and self._downloads_running():
+            event.ignore(); self.close_prompt.ask(self.downloads_page.active()); return    # closing would stop them: ask first
         self._closing=True
+        self.downloads_page.pause_active("Stopped when the app closed. Resume continues from where it left off.")
+        self._close_confirmed = False
         if self.operation:
             message=self._active_message()
             if message is not None: message.update(status="cancelled",note="Stopped when the application closed")
@@ -1898,7 +2008,7 @@ class MainWindow(QMainWindow):
 def main():
     parser=argparse.ArgumentParser(description="Trance LLM desktop GUI")
     parser.add_argument("--screenshot",type=Path,help="Render the app to a PNG and exit; no model computation")
-    parser.add_argument("--page",choices=("chat","compare","training","configs","docs","settings","runtimes","models","find"),default="chat")
+    parser.add_argument("--page",choices=("chat","compare","training","configs","docs","settings","runtimes","models","find","downloads"),default="chat")
     args=parser.parse_args()
     app=QApplication.instance() or QApplication([]); app.setApplicationName(APP_NAME); app.setStyle("Fusion"); app.setStyleSheet(STYLE)
     lock=None
@@ -1912,7 +2022,7 @@ def main():
     # Layout captures never overwrite live conversation history or preferences.
     capture_state=tempfile.TemporaryDirectory(prefix="trance-layout-") if args.screenshot else None
     window=MainWindow(state_dir=Path(capture_state.name) if capture_state else None)
-    window.show(); window._show_page(("chat","compare","training","configs","docs","settings","runtimes","models","find").index(args.page))
+    window.show(); window._show_page(("chat","compare","training","configs","docs","settings","runtimes","models","find","downloads").index(args.page))
     if args.screenshot:
         def capture():
             args.screenshot.parent.mkdir(parents=True,exist_ok=True)

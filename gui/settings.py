@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QGridLayout, Q
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
-from .theme import PALETTES, PALETTE_INFO
+from .theme import DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
 from .version import install_format, system_description
 from .widgets import NoWheelComboBox, ShrinkableLabel
 
@@ -24,13 +24,26 @@ class ThemePreview(QWidget):
         self.setFixedHeight(58)
 
     def paintEvent(self, event):
-        colors = PALETTES[self.name]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         frame = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         shape = QPainterPath(); shape.addRoundedRect(frame, 8, 8)
+        if self.name == SYSTEM:                                   # both modes at once: Black on the left, White on the right
+            half = frame.width() / 2
+            for colors, part in ((PALETTES["black"], QRectF(frame.left(), frame.top(), half, frame.height())),
+                                 (PALETTES["white"], QRectF(frame.left() + half, frame.top(), half, frame.height()))):
+                painter.save(); painter.setClipRect(part); self._miniature(painter, frame, shape, colors); painter.restore()
+            painter.setPen(QPen(QColor(PALETTES["black"]["border_strong"]), 1)); painter.setBrush(Qt.BrushStyle.NoBrush)
+        else:
+            colors = PALETTES[self.name]
+            self._miniature(painter, frame, shape, colors)
+            painter.setPen(QPen(QColor(colors["border_strong"]), 1)); painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(shape)
+
+    @staticmethod
+    def _miniature(painter, frame, shape, colors):
         painter.fillPath(shape, QColor(colors["base"]))
-        painter.save(); painter.setClipPath(shape)
+        painter.save(); painter.setClipPath(shape, Qt.ClipOperation.IntersectClip)
         side = QRectF(frame.left(), frame.top(), frame.width() * 0.27, frame.height())
         painter.fillRect(side, QColor(colors["surface"]))
         painter.fillRect(QRectF(side.right(), frame.top(), 1, frame.height()), QColor(colors["border"]))
@@ -45,8 +58,6 @@ class ThemePreview(QWidget):
         bar(frame.right() - 44, frame.bottom() - 19, 34, 11, "accent", 5)         # a primary button
         bar(frame.right() - 55, frame.bottom() - 17, 7, 7, "accent_2", 3.5)        # the secondary accent
         painter.restore()
-        painter.setPen(QPen(QColor(colors["border_strong"]), 1)); painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPath(shape)
 
 
 class ThemeCard(QPushButton):
@@ -54,7 +65,7 @@ class ThemeCard(QPushButton):
 
     def __init__(self, name: str, parent=None):
         super().__init__(parent)
-        title, blurb = PALETTE_INFO[name]
+        title, blurb = THEME_INFO[name]
         self.setObjectName("themeCard"); self.setCheckable(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor); self.setMinimumSize(190, 160)
         self.setAccessibleName(f"{title} theme")
@@ -493,7 +504,7 @@ class SettingsPage(QWidget):
     theme_selected = Signal(str)
     default_model_selected = Signal(str)
 
-    def __init__(self, current: str = "teal", parent=None):
+    def __init__(self, current: str = DEFAULT_PALETTE, parent=None):
         super().__init__(parent)
         self.version_badge = QLabel(f"Version {APP_VERSION}"); self.version_badge.setObjectName("badge")
         self.version_badge.setAccessibleName(f"Trance LLM version {APP_VERSION}")
@@ -502,7 +513,7 @@ class SettingsPage(QWidget):
         self.about_card = AboutCard(); layout.addWidget(self.about_card)
         eyebrow = QLabel("APPEARANCE"); eyebrow.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(eyebrow)
         self.group = QButtonGroup(self); self.group.setExclusive(True); self.cards = {}
-        for name in PALETTES:
+        for name in THEMES:
             card = ThemeCard(name); self.group.addButton(card); self.cards[name] = card
             card.clicked.connect(lambda checked=False, n=name: self.theme_selected.emit(n))
         self.theme_grid = ThemeGrid(self.cards.values()); layout.addWidget(self.theme_grid)

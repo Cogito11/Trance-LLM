@@ -20,6 +20,7 @@ from gui.gguf import read_gguf_info
 from gui.find_models import ENTRY, FindModelsPage, _DownloadWorker, recommend
 from gui.models_pages import MyModelsPage
 from gui.settings import SettingsPage
+from gui.storage import atomic_json, read_json
 from tests.fake_hub import FakeHub
 from tests.test_gguf import chat_model, gguf_bytes, kv_str, kv_u32, write
 
@@ -464,6 +465,170 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.assertIn("Integration Tiny", titles)
         self.assertEqual(window.preferences["download_dir"], str(folder))
         self.assertIn(str((folder / "acme/Tiny-GGUF/Tiny-Q4_K_M.gguf").resolve()), window.preferences["gguf_paths"])   # outside the scanned folders, so it is remembered
+
+
+class DownloadsPageTests(unittest.TestCase):
+    """The Downloads page: its records, what it does to old ones at startup, and the close-while-downloading prompt."""
+
+    def setUp(self):
+        from gui.downloads import DownloadsPage
+        self.page = DownloadsPage(); self.addCleanup(lambda: dispose(self.page))
+
+    @staticmethod
+    def record(state="downloading", name="Tiny-GGUF", **extra):
+        return {"id": f"acme/{name}:Q4", "kind": "model", "title": name, "detail": "Q4_K_M", "repo_id": f"acme/{name}", "root": "/tmp/models",
+                "state": state, "files": [{"path": "Tiny-Q4.gguf", "size": 1000, "sha256": ""}], "done": 400, "total": 1000, "message": "", "paths": [], **extra}
+
+    def test_it_starts_empty_with_a_way_to_find_models(self):
+        self.assertTrue(self.page.empty.isVisibleTo(self.page)); self.assertFalse(self.page.clear_button.isVisibleTo(self.page))
+        found = Spy(self.page.find_requested); self.page.find_button.click(); self.assertEqual(found.count(), 1)
+
+    def test_a_running_download_shows_progress_and_cancel_and_moves_the_bar_in_place(self):
+        saved, cancelled = Spy(self.page.changed), Spy(self.page.cancel_requested)
+        self.page.upsert(self.record()); self.assertEqual(saved.count(), 1)
+        row = self.page._rows["acme/Tiny-GGUF:Q4"]
+        self.assertEqual((row.badge.text(), row.primary.text()), ("Downloading", "Cancel")); self.assertEqual(row.progress.value(), 400)
+        self.page.progress("acme/Tiny-GGUF:Q4", 800, 1000, 2e6)
+        self.assertEqual(row.progress.value(), 800); self.assertIn("2.0 MB/s", row.status.text())
+        self.assertEqual(saved.count(), 1, "progress ticks are not saved")
+        row.primary.click(); self.assertEqual(cancelled[0], ["acme/Tiny-GGUF:Q4"])
+
+    def test_records_come_back_after_a_restart_and_a_cut_off_download_becomes_resumable(self):
+        saved = [self.record("downloading"), self.record("failed", "Other", message="Network error"), self.record("done", "Gone", paths=["/nonexistent/x.gguf"]),
+                 {"id": "junk"}, "nonsense", self.record("paused", "NoFiles", files=[])]
+        self.page.set_records(saved)
+        states = {r["title"]: r for r in self.page.records()}
+        self.assertEqual(set(states), {"Tiny-GGUF", "Other"}, "a finished model whose file is gone, a record with nothing to resume and junk are dropped")
+        self.assertEqual(states["Tiny-GGUF"]["state"], "paused"); self.assertIn("Interrupted", states["Tiny-GGUF"]["message"])
+        resume = Spy(self.page.resume_requested); self.page._rows["acme/Tiny-GGUF:Q4"].primary.click()
+        self.assertEqual(resume[0][0]["repo_id"], "acme/Tiny-GGUF")
+        self.assertIn("Network error", self.page._rows["acme/Other:Q4"].status.text())
+
+    def test_a_finished_model_can_be_loaded_and_the_list_can_be_cleaned(self):
+        with tempfile.TemporaryDirectory() as folder:
+            model = Path(folder) / "Tiny.gguf"; model.write_bytes(b"x")
+            self.page.upsert(self.record("done", paths=[str(model)])); self.page.upsert(self.record("paused", "Other"))
+            load = Spy(self.page.load_requested); row = self.page._rows["acme/Tiny-GGUF:Q4"]
+            self.assertEqual(row.primary.text(), "Load now"); row.primary.click(); self.assertEqual(load[0], [str(model)])
+            self.assertTrue(self.page.clear_button.isVisibleTo(self.page)); self.page.clear_button.click()
+            self.assertEqual([r["title"] for r in self.page.records()], ["Other"], "only finished ones are cleared")
+            self.page.remove("acme/Other:Q4"); self.assertEqual(self.page.records(), []); self.assertTrue(model.exists(), "the files are not touched")
+
+    def test_a_running_download_cannot_be_removed_from_the_list(self):
+        self.page.upsert(self.record()); self.page.remove("acme/Tiny-GGUF:Q4"); self.assertEqual(len(self.page.records()), 1)
+
+    def test_closing_marks_running_downloads_so_the_next_launch_can_resume_them(self):
+        self.page.upsert(self.record()); self.page.upsert({"id": "runtime:cuda", "kind": "runtime", "title": "llama.cpp runtime", "detail": "CUDA",
+                                                         "state": "downloading", "done": 5, "total": 10, "message": ""})
+        self.page.pause_active("Stopped when the app closed.")
+        by_kind = {r["kind"]: r for r in self.page.records()}
+        self.assertEqual(by_kind["model"]["state"], "paused"); self.assertEqual(by_kind["runtime"]["state"], "failed")
+        self.assertEqual(self.page.active(), [])
+
+    def test_only_the_newest_records_are_kept(self):
+        from gui.downloads import KEPT
+        for n in range(KEPT + 5): self.page.upsert(self.record("paused", f"M{n}"))
+        self.assertEqual(len(self.page.records()), KEPT); self.assertEqual(self.page.records()[0]["title"], f"M{KEPT + 4}")
+
+
+class DownloadsIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        from gui import app as appmod
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "state"; self.folder = Path(self.tmp.name) / "downloads"; self.folder.mkdir()
+        self.fake = FakeHub({"acme/Tiny-GGUF": {"downloads": 1, "files": {"Tiny-Q4_K_M.gguf": model_bytes("Integration Tiny")}}}).start(); self.addCleanup(self.fake.stop)
+        self.appmod = appmod
+        for p in (patch("gui.app.latest_run", return_value=None), patch("gui.app.discover_gguf", return_value=[])):
+            p.start(); self.addCleanup(p.stop)
+
+    def window(self):
+        window = self.appmod.MainWindow(state_dir=self.state); window.timer.stop(); window.show(); self.addCleanup(lambda: dispose(window))
+        page = window.find_models_page; page.base = self.fake.base; page.set_download_folder(self.folder); window._set_download_folder(str(self.folder))
+        return window
+
+    def select(self, window):
+        page = window.find_models_page
+        page.query.setText("tiny"); page.run_search(); self.assertTrue(wait_for(lambda: page.results.count()))
+        page.results.setCurrentRow(0); self.assertTrue(wait_for(lambda: page.variants))
+        return page
+
+    def test_the_page_is_in_the_more_section_and_lists_a_download_from_start_to_finish(self):
+        w = self.window()
+        self.assertEqual([w.nav[i].text() for i in (5, 7, 8, 9, 6, 4)], ["Settings", "My models", "Find models", "Downloads", "Runtimes", "Documentation"])
+        w._show_page(9); self.assertEqual(w.section_stack.currentIndex(), 2); self.assertTrue(w.nav[9].isChecked())
+        page = self.select(w); page.rows["Tiny-Q4_K_M.gguf"].button.click()
+        self.assertTrue(wait_for(lambda: page.worker is None))
+        records = w.downloads_page.records(); self.assertEqual(len(records), 1)
+        self.assertEqual((records[0]["state"], records[0]["title"], records[0]["detail"], records[0]["repo_id"]), ("done", "Tiny", "Q4_K_M", "acme/Tiny-GGUF"))
+        self.assertTrue(records[0]["paths"][0].endswith("Tiny-Q4_K_M.gguf"))
+        self.assertEqual(read_json(self.state / "settings.json")["downloads"][0]["state"], "done", "kept in the settings file")
+        w.close(); again = self.window()
+        self.assertEqual([r["state"] for r in again.downloads_page.records()], ["done"], "and still there after a restart")
+
+    def test_a_failed_download_is_resumed_from_the_downloads_page(self):
+        w = self.window(); page = self.select(w); self.fake.cut_after["Tiny-Q4_K_M.gguf"] = 100_000
+        page.rows["Tiny-Q4_K_M.gguf"].button.click(); self.assertTrue(wait_for(lambda: page.worker is None))
+        record = w.downloads_page.records()[0]; self.assertEqual(record["state"], "failed"); self.assertGreater(record["done"], 0)
+        done = Spy(page.downloaded); w.downloads_page._rows[record["id"]].primary.click()          # Resume
+        self.assertTrue(wait_for(lambda: done.count() == 1)); self.assertEqual(w.downloads_page.records()[0]["state"], "done")
+
+    def test_a_download_cut_off_by_closing_is_offered_again_after_a_restart_and_resumes_without_the_network_lookup(self):
+        w = self.window(); self.select(w); self.fake.cut_after["Tiny-Q4_K_M.gguf"] = 100_000
+        w.find_models_page.rows["Tiny-Q4_K_M.gguf"].button.click(); self.assertTrue(wait_for(lambda: w.find_models_page.worker is None))
+        w.close(); saved = read_json(self.state / "settings.json"); saved["downloads"][0]["state"] = "downloading"      # as if the app had been killed mid-download
+        atomic_json(self.state / "settings.json", saved)
+        again = self.window(); record = again.downloads_page.records()[0]
+        self.assertEqual(record["state"], "paused"); self.assertIn("Interrupted", record["message"])
+        self.fake.log.clear(); done = Spy(again.find_models_page.downloaded)
+        again.downloads_page._rows[record["id"]].primary.click()
+        self.assertTrue(wait_for(lambda: done.count() == 1))
+        self.assertTrue((self.folder / "acme/Tiny-GGUF/Tiny-Q4_K_M.gguf").exists())
+        self.assertFalse(any("api/models" in str(entry) for entry in self.fake.log), "the saved file list was enough")
+
+    def test_closing_while_downloading_asks_first_and_keep_downloading_keeps_the_window(self):
+        w = self.window(); w.downloads_page.upsert(DownloadsPageTests.record())
+        with patch.object(w.find_models_page, "downloading", return_value=True):
+            w.close(); QTest.qWait(30)
+            self.assertTrue(w.isVisible(), "the close was held back"); self.assertTrue(w.close_prompt.isVisible())
+            self.assertIn("Tiny-GGUF", w.close_prompt.names.text()); self.assertIn("Resume", w.close_prompt.note.text())
+            self.assertTrue(w.close_prompt.keep_button.autoDefault()); self.assertFalse(w.close_prompt.close_button.autoDefault(), "Enter never stops them")
+            QTest.mouseClick(w.close_prompt.keep_button, Qt.MouseButton.LeftButton); QTest.qWait(30)
+            self.assertTrue(w.isVisible()); self.assertFalse(w.close_prompt.isVisible()); self.assertEqual(w.downloads_page.active()[0]["title"], "Tiny-GGUF")
+            w.close(); QTest.keyClick(w.close_prompt.keep_button, Qt.Key.Key_Return); QTest.qWait(30)                  # Enter on the default button
+            self.assertTrue(w.isVisible()); self.assertFalse(w.close_prompt.isVisible())
+
+    def test_escape_also_keeps_downloading(self):
+        w = self.window(); w.downloads_page.upsert(DownloadsPageTests.record())
+        with patch.object(w.find_models_page, "downloading", return_value=True):
+            w.close(); QTest.keyClick(w.close_prompt, Qt.Key.Key_Escape); QTest.qWait(30)
+            self.assertTrue(w.isVisible()); self.assertFalse(w.close_prompt.isVisible())
+
+    def test_stop_and_close_closes_and_leaves_the_download_resumable(self):
+        w = self.window(); w.downloads_page.upsert(DownloadsPageTests.record())
+        with patch.object(w.find_models_page, "downloading", return_value=True):
+            w.close(); QTest.mouseClick(w.close_prompt.close_button, Qt.MouseButton.LeftButton); QTest.qWait(30)
+        self.assertFalse(w.isVisible())
+        saved = read_json(self.state / "settings.json")["downloads"][0]
+        self.assertEqual(saved["state"], "paused"); self.assertIn("Resume", saved["message"])
+
+    def test_closing_with_nothing_downloading_does_not_ask(self):
+        w = self.window(); w.close(); self.assertFalse(w.isVisible()); self.assertFalse(w.close_prompt.isVisible())
+
+    def test_a_runtime_download_is_listed_and_settled_when_it_ends(self):
+        from PySide6.QtCore import QObject
+        from unittest.mock import PropertyMock
+        w = self.window(); runtimes = type(w.runtimes)
+        flavor = w.runtimes.flavors[0]
+        with patch.object(runtimes, "installing", new_callable=PropertyMock, return_value=True), \
+             patch.object(runtimes, "installing_flavor", new_callable=PropertyMock, return_value=flavor.id):
+            w._runtimes_changed_for_downloads(); w.runtimes.progress.emit(50, 100, "x")
+            record = w.downloads_page.records()[0]; self.assertEqual((record["kind"], record["state"]), ("runtime", "downloading"))
+            self.assertEqual(w.downloads_page._rows[record["id"]].progress.value(), 500)
+            self.assertEqual(len(w.downloads_page.active()), 1)
+        w._runtimes_changed_for_downloads()                                         # the install ended and nothing was installed: it failed or was cancelled
+        self.assertEqual(w.downloads_page.records()[0]["state"], "failed"); w._runtime_failed("Hash mismatch")
+        self.assertEqual(w.downloads_page.records()[0]["message"], "Hash mismatch")
+        self.assertEqual(w.downloads_page.records()[0]["kind"], "runtime")
 
 
 class RecommendationTests(unittest.TestCase):

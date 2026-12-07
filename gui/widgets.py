@@ -9,7 +9,7 @@ from urllib.parse import unquote
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPoint, QPointF, QRect, QRectF, QSize
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QIcon, QPainter, QPainterPath, QPen,
                            QPixmap, QTextCursor, QTextDocument, QTextOption)
-from PySide6.QtWidgets import (QSlider, QVBoxLayout, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+from PySide6.QtWidgets import (QSlider, QVBoxLayout, QComboBox, QDoubleSpinBox, QSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QToolTip, QWidget)
 
 from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
@@ -262,6 +262,10 @@ def line_icon(kind: str) -> QPainterPath:
         p.moveTo(3.8, 4.5); p.lineTo(4.6, 13); p.quadTo(4.7, 14.2, 5.9, 14.2); p.lineTo(10.1, 14.2)
         p.quadTo(11.3, 14.2, 11.4, 13); p.lineTo(12.2, 4.5)
         p.moveTo(6.8, 7); p.lineTo(6.8, 11.2); p.moveTo(9.2, 7); p.lineTo(9.2, 11.2)
+    elif kind == "regenerate":                                                           # a circle of arrow, open at the top right
+        circle = QRectF(2.5, 2.5, 11, 11)
+        p.arcMoveTo(circle, 40); p.arcTo(circle, 40, 285)
+        p.moveTo(10.2, 0.9); p.lineTo(12.6, 3.7); p.lineTo(9.1, 4.7)                     # the arrowhead, at the end of the arc's start
     elif kind == "arrow":                                                                # points right
         p.moveTo(2.5, 8); p.lineTo(13, 8); p.moveTo(8.6, 3.6); p.lineTo(13, 8); p.lineTo(8.6, 12.4)
     return p
@@ -562,6 +566,32 @@ class NoWheelComboBox(QComboBox):
         event.ignore()
 
 
+class NoWheelSpinBox(QSpinBox):
+    """A number box that changes only when it is typed into or its arrows are clicked, never from the mouse wheel.
+
+    Same reason as NoWheelComboBox: the generation panel scrolls, and a wheel that lands on a box while the person is
+    scrolling would quietly change temperature, top K or the context size. Ignoring the event hands it to the scroll area.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)      # the default (WheelFocus) lets the wheel take keyboard focus too
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class NoWheelDoubleSpinBox(QDoubleSpinBox):
+    """The decimal version of NoWheelSpinBox."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class Composer(QPlainTextEdit):
     submitted = Signal()
 
@@ -604,7 +634,9 @@ class Composer(QPlainTextEdit):
 
 FOOTER_MARK = "\u2063"                      # an invisible character: it marks the line a reply's footer is drawn on
 FOOTER_BUTTON = 28                           # the footer's icon buttons are this many pixels square
-FOOTER_ACTIONS = (("copy", "Copy"), ("edit", "Edit"), ("branch", "Branch"), ("delete", "Delete"))
+FOOTER_ACTIONS = (("copy", "Copy"), ("regenerate", "Regenerate"), ("edit", "Edit"), ("branch", "Branch"), ("delete", "Delete"))
+RESPOND_LABEL = "Generate response"          # the button under a message of yours that nothing has answered yet
+RESPOND_PAD = 10                             # its room at each side of the icon and the words
 FOOTER_GAP = 0                               # extra room between the buttons and the speed that follows them: none, the speed keeps the buttons' own rhythm
 BUBBLE_MARK = "\u2064"                      # an invisible character: it starts the paragraph of a message that is drawn in a bubble
 THINK_MARK = "\u2062"                       # an invisible character: it starts the header of a thinking box, whose outline is painted around the table that holds it
@@ -628,15 +660,17 @@ class Transcript(QTextBrowser):
     """The conversation view: plain text for you, rendered markdown for the model, and a collapsible thinking block.
 
     With ``actions=True`` each finished reply ends with a footer: its speed (hover for the tokens and seconds behind
-    it) and the Copy, Edit, Branch and Delete buttons. The footer is painted over a blank line that `render` leaves
-    for it, so it scrolls and wraps with the text; `message_action` reports Edit, Branch and Delete, and Copy is
-    handled here. Without ``actions`` a reply's note is shown as plain text instead (the comparison page does this).
+    it) and the Copy, Edit, Branch and Delete buttons, plus Regenerate on the newest reply. A message of yours that
+    nothing has answered (a branch ends on one, so does a chat whose reply was deleted) gets a Generate response button. The footer is painted over a blank line that `render` leaves
+    for it, so it scrolls and wraps with the text; `message_action` reports Edit, Branch, Delete, Regenerate and Generate
+    response, and Copy is handled here. Without ``actions`` a reply's note is shown as plain text instead (the comparison page does this).
     """
-    message_action = Signal(str, int)              # "edit" / "branch" / "delete", and the index of the reply in the list given to render
+    message_action = Signal(str, int)              # "edit" / "branch" / "delete" / "regenerate" / "respond", and the index of the message in the list given to render
 
     def __init__(self, parent=None, *, actions: bool = False):
         super().__init__(parent)
         self._actions, self._locked = actions, False
+        self._generation_blocked = ""              # why Regenerate and Generate response cannot be used right now (the engine is busy), or ""
         self._footers = []                         # (message index, document position of its footer line), in order
         self._bubbles = []                         # document positions of the paragraphs drawn in a bubble
         self._bubble_width = 0                     # the width the bubbles were laid out for
@@ -837,6 +871,13 @@ class Transcript(QTextBrowser):
 
     # ---- the footer under each finished reply ----------------------------------------------------------------------
 
+    def set_generation_blocked(self, reason: str):
+        """Regenerate and Generate response need the engine, so they wait (with `reason` as their tip) while it is busy,
+        whichever chat is open. Edit, Branch and Delete follow `set_actions_locked` instead."""
+        if reason == self._generation_blocked: return
+        self._generation_blocked = reason
+        self.viewport().update()
+
     def set_actions_locked(self, locked: bool):
         """While a reply is being written, Edit, Branch and Delete wait (Copy keeps working)."""
         if locked == self._locked: return
@@ -987,25 +1028,35 @@ class Transcript(QTextBrowser):
         yours = message.get("role") == "user"
         top = line.center().y() - FOOTER_BUTTON / 2
         has_text = bool(str(message.get("content", "")).strip())
+        newest = index == len(getattr(self, "_last", ([],))[0]) - 1                  # only the last message can be answered again
+        regenerate = not yours and newest and self._follows_user(index)
         buttons = []
         for name, title in FOOTER_ACTIONS:
-            enabled = has_text or name in ("branch", "delete")
+            if name == "regenerate" and not regenerate: continue
+            enabled = has_text or name in ("branch", "delete", "regenerate")
             tip = title
             if name == "copy" and self._reply_copied == index: tip = "Copied"
+            elif name == "regenerate": tip = "Regenerate: replace this reply with a new one"
             elif name == "delete" and self._armed == index: tip = "Click again to delete this message" if yours else "Click again to delete this reply"
             elif name == "delete": tip = "Delete this message (the reply stays)" if yours else "Delete this reply (the message it answers stays)"
             elif name == "branch": tip = "Branch: copy the chat up to and including this message into a new chat"
-            if self._locked and name != "copy": enabled, tip = False, f"{title} (available when the current reply has finished)"
+            if name == "regenerate" and self._generation_blocked: enabled, tip = False, f"{title} ({self._generation_blocked})"
+            elif self._locked and name != "copy": enabled, tip = False, f"{title} (available when the current reply has finished)"
             buttons.append((name, tip, enabled))
         width = len(buttons) * (FOOTER_BUTTON + 2)
+        respond = yours and newest and has_text                                       # nothing has answered this message of yours
+        respond_width = (self._respond_width(metrics) + 6) if respond else 0
         status = reply_status(message)
         if yours:
             shown = metrics.elidedText(status, Qt.TextElideMode.ElideRight, 160) if status else ""
-            used = width + ((metrics.horizontalAdvance(shown) + 12) if shown else 0)
+            used = width + respond_width + ((metrics.horizontalAdvance(shown) + 12) if shown else 0)
             x = self.viewport().width() - PAGE_SIDE - used + 2                         # flush with the bubble above
             parts = []
             if shown:
                 parts.append(("status", QRectF(x, top, metrics.horizontalAdvance(shown) + 2, FOOTER_BUTTON), status, False)); x += metrics.horizontalAdvance(shown) + 12
+            if respond:
+                tip = f"Generate a response ({self._generation_blocked})" if self._generation_blocked else "Generate a response to this message"
+                parts.append(("respond", QRectF(x, top, respond_width - 6, FOOTER_BUTTON), tip, not self._generation_blocked and not self._locked)); x += respond_width
         else:
             x, parts = line.left() - 6, []
         for name, tip, enabled in buttons:
@@ -1022,6 +1073,13 @@ class Transcript(QTextBrowser):
                 shown = metrics.elidedText(status, Qt.TextElideMode.ElideRight, int(room))
                 parts.append(("status", QRectF(x + 8, top, metrics.horizontalAdvance(shown) + 2, FOOTER_BUTTON), status, False))
         return parts
+
+    def _follows_user(self, index: int) -> bool:
+        """Whether the message before `index` is one of yours: a reply can only be written again to a message it answered."""
+        return index >= 1 and self._message(index - 1).get("role") == "user" and bool(str(self._message(index - 1).get("content", "")).strip())
+
+    def _respond_width(self, metrics: QFontMetrics) -> int:
+        return RESPOND_PAD + 14 + 6 + metrics.horizontalAdvance(RESPOND_LABEL) + RESPOND_PAD       # padding, icon, gap, words, padding
 
     def _visible_footers(self):
         """(message index, parts) for the footers that are on screen now, in viewport coordinates."""
@@ -1046,7 +1104,7 @@ class Transcript(QTextBrowser):
         if self._bubbles or self._thinks:                                              # behind the text, which Qt draws next
             back = QPainter(self.viewport()); back.setRenderHint(QPainter.RenderHint.Antialiasing); back.setClipRegion(event.region())
             if self._bubbles:
-                back.setPen(QPen(QColor(C["border_strong"]), 1)); back.setBrush(QColor(C["selected_bg"]))
+                back.setPen(QPen(QColor(C["bubble_border"]), 1)); back.setBrush(QColor(C["bubble"]))
                 for rect in self._bubble_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), BUBBLE_RADIUS, BUBBLE_RADIUS)
             if self._thinks:                                                           # an outline only: the reasoning stays quieter than the answer
                 back.setPen(QPen(QColor(C["border_strong"]), 1)); back.setBrush(Qt.BrushStyle.NoBrush)
@@ -1064,10 +1122,20 @@ class Transcript(QTextBrowser):
                 if name == "status":
                     painter.setPen(QColor(C["text_muted"])); painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, tip if rect.width() >= painter.fontMetrics().horizontalAdvance(tip) else painter.fontMetrics().elidedText(tip, Qt.TextElideMode.ElideRight, int(rect.width())))
                     continue
-                if hovered:
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor(C["pressed"] if self._pressed is not None and self._pressed[:2] == (index, name) else C["hover"]))
-                    painter.drawRoundedRect(rect, 6, 6)
+                fill = QColor(C["pressed"] if self._pressed is not None and self._pressed[:2] == (index, name) else C["hover"])
+                if hovered and name != "respond":
+                    painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(fill); painter.drawRoundedRect(rect, 6, 6)
+                if name == "respond":                                                  # a labelled button: it is the one thing to do here
+                    color = C["text"] if hovered else C["text_subtle"] if enabled else C["text_disabled"]
+                    pill = rect.adjusted(0.5, 3.5, -0.5, -3.5)
+                    painter.setPen(QPen(QColor(C["border_hover"] if hovered else C["border_strong"] if enabled else C["border"]), 1))
+                    painter.setBrush(fill if hovered else Qt.BrushStyle.NoBrush)
+                    painter.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
+                    draw_line_icon(painter, "regenerate", QPointF(rect.left() + RESPOND_PAD + 7, rect.center().y()), color, size=13)
+                    painter.setPen(QColor(color))
+                    painter.drawText(QRectF(rect.left() + RESPOND_PAD + 20, rect.top(), rect.width() - RESPOND_PAD - 20, rect.height()),
+                                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, RESPOND_LABEL)
+                    continue
                 if name == "speed":
                     painter.setPen(QColor(C["text"] if hovered else C["text_muted"]))
                     painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._speed_text(self._message(index))[0])

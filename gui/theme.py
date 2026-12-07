@@ -6,7 +6,8 @@ palette replaces all of them, so a palette can be dark or light and the whole ap
 COLORS at paint time, never from literals.
 
 Teal, Indigo and Amber share one near-black blue base and differ in their accents; Black and White are neutral,
-true dark and light modes.
+true dark and light modes. "System default" is not a palette of its own: it is whichever of Black and White matches
+the operating system's light or dark setting, and it follows that setting while the app is open (see `resolve`).
 """
 from __future__ import annotations
 
@@ -43,6 +44,10 @@ _NAVY = {
     "selection": "#2b4a7a",
     "selection_text": "#ffffff",
     "overlay": "rgba(3, 6, 12, 0.68)",
+    # The bubble behind your own messages. On the colored themes it is a quiet slate rather than a tint of the accent,
+    # so it sits back from the replies instead of competing with them; Black and White (see `_complete`) keep their gray.
+    "bubble": "#172135",
+    "bubble_border": "#25324b",
     # Which arrow icons (gui/assets/arrow_*<suffix>.svg) read well on this palette's controls
     "arrows": "",
 }
@@ -93,9 +98,12 @@ _WHITE = {
 
 
 def _complete(palette: dict) -> dict:
-    """Fill the tokens a palette leaves out: the status dots follow the accents unless the palette says otherwise."""
+    """Fill the tokens a palette leaves out: the status dots follow the accents unless the palette says otherwise, and
+    the bubble behind your messages is the palette's own selected gray."""
     return {**palette, "status_ok": palette.get("status_ok", palette["accent"]),
-            "status_busy": palette.get("status_busy", palette["accent_2"])}
+            "status_busy": palette.get("status_busy", palette["accent_2"]),
+            "bubble": palette.get("bubble", palette["selected_bg"]),
+            "bubble_border": palette.get("bubble_border", palette["border_strong"])}
 
 
 # Every palette is a full set of tokens. To add a theme, add an entry here and to PALETTE_INFO; a card for it
@@ -114,12 +122,36 @@ PALETTE_INFO = {
     "black": ("Black", "Dark mode. True black with white accents."),
     "white": ("White", "Light mode. Clean white with black accents."),
 }
+
+# The choices the Settings page offers: every palette, then "System default" last. Only the palettes hold colors;
+# "system" is resolved to one of them by `resolve`.
+SYSTEM = "system"
+THEMES = (*PALETTES, SYSTEM)
+THEME_INFO = {SYSTEM: ("System default", "Black or White, to match your system\u2019s light or dark setting."), **PALETTE_INFO}
 DEFAULT_PALETTE = "teal"
+
+
+def system_scheme() -> str:
+    """"white" when the operating system is in light mode, otherwise "black". A system that does not say (some Linux
+    setups, a headless run) gets Black, which is also how the app looked before this theme existed."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QGuiApplication
+    if QGuiApplication.instance() is None: return "black"
+    return "white" if QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Light else "black"
+
+
+def resolve(name: str) -> str:
+    """The palette a theme name stands for: itself, or for "system" the one that matches the system setting. An unknown
+    name falls back to the default theme."""
+    if name == SYSTEM: return system_scheme()
+    return name if name in PALETTES else resolve(DEFAULT_PALETTE)
+
+
 ASSETS = Path(__file__).resolve().parent / "assets"
 
 # The live colors. apply_palette() rewrites them in place, so `from .theme import COLORS as C` always sees the
 # current theme.
-COLORS = dict(PALETTES[DEFAULT_PALETTE])
+COLORS = dict(PALETTES[resolve(DEFAULT_PALETTE)])
 C = COLORS
 
 
@@ -357,8 +389,8 @@ def build_palette():
 
 
 def apply_palette(name: str) -> str:
-    """Switch the shared COLORS to a palette and return the matching stylesheet."""
-    COLORS.update(PALETTES[name if name in PALETTES else DEFAULT_PALETTE])
+    """Switch the shared COLORS to a theme (a palette name, or "system") and return the matching stylesheet."""
+    COLORS.update(PALETTES[resolve(name)])
     return build_stylesheet()
 
 

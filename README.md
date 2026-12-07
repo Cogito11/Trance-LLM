@@ -83,7 +83,7 @@ The sidebar has a **Chat / Train / More** switcher, and the list below it follow
 |---|---|
 | **Chat** | New chat, Temporary chat, a search box and the saved conversations |
 | **Train** | Train, Configs, Compare and Recent runs |
-| **More** | Settings, Runtimes, My models, Find models and Documentation |
+| **More** | Settings, My models, Find models, Downloads, Runtimes and Documentation |
 
 A status card at the bottom shows whether the engine is idle, ready, generating or training, with the GPU's name beneath it. Both side panels collapse; **Ctrl+B** toggles the sidebar and **Ctrl+Shift+B** the generation panel. The window can be narrowed enough to snap to half of a 1920 px screen, and if the generation panel would not fit it closes by itself.
 
@@ -91,11 +91,11 @@ A status card at the bottom shows whether the engine is idle, ready, generating 
 
 **Compare** runs the same prompt and settings through model A, then model B, and saves the results locally.
 
-**Models.** *My models* lists every Trance and GGUF model found in `models/`, LM Studio's folders and the Hugging Face cache, with details; *Find models* searches Hugging Face for GGUF models by words or pasted link, filters by publisher and size, suggests the file that suits this computer, and downloads with resume and hash checking.
+**Models.** *My models* lists every Trance and GGUF model found in `models/`, LM Studio's folders and the Hugging Face cache, with details; *Find models* searches Hugging Face for GGUF models by words or pasted link, filters by publisher and size, suggests the file that suits this computer, and downloads with resume and hash checking. *Downloads* keeps every model and runtime download in one list, with progress, Cancel and Resume. A download that is stopped, fails or is cut off by closing the app keeps what it fetched and can be resumed there, even after a restart, and closing the app while one is running asks first.
 
 **Runtimes.** GGUF models need `llama-server`. *Runtimes* lists the built-in Trance engine and every llama.cpp build this system can download, each with a version tag (the installed build, or the newest one available). Downloads are pinned to one llama.cpp release and checked against SHA-256 hashes built into the app before they are unpacked. A model picked before any runtime is installed offers the download on the spot.
 
-**Settings.** The *About* block at the top shows the version, how this copy was installed (AppImage, packaged app or source), the system and a link to the project. Below it, five themes (Teal, Indigo, Amber, Black, White), applied immediately and saved, and the default model to load at launch. Palettes live in `gui/theme.py`; add one to `PALETTES` and its card appears.
+**Settings.** The *About* block at the top shows the version, how this copy was installed (AppImage, packaged app or source), the system and a link to the project. Below it, six themes (Teal, Indigo, Amber, Black, White and System default), applied immediately and saved, and the default model to load at launch. Teal is the default. System default is Black or White to match the system's dark or light setting, and follows it while the app is open. Palettes live in `gui/theme.py`; add one to `PALETTES` and its card appears.
 
 **Documentation** bundles offline articles on tokens, attention, training, the engine and the app itself; see [Learning more](#learning-more).
 

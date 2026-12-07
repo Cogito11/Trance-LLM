@@ -312,6 +312,9 @@ class FindModelsPage(QWidget):
     downloaded = Signal(object)         # the list of paths written; the first is the one to load
     load_requested = Signal(str)
     folder_changed = Signal(str)
+    download_changed = Signal(object)   # a download started, finished, stopped or failed: its record, as the Downloads page keeps it
+    download_progress = Signal(str, object, object, float)    # the record's id, bytes done, bytes in all, bytes a second
+    downloads_requested = Signal()      # the bar's "All downloads" link
 
     def __init__(self, download_folder: Path, parent=None, *, base: str = hub.HUB):
         super().__init__(parent)
@@ -493,7 +496,8 @@ class FindModelsPage(QWidget):
         row.addLayout(text, 1)
         self.bar_button = _button(""); self.bar_button.clicked.connect(self._bar_clicked)
         self.bar_close = _button("Dismiss", "link"); self.bar_close.clicked.connect(lambda: self.download_bar.setVisible(False))
-        row.addWidget(self.bar_button); row.addWidget(self.bar_close)
+        self.bar_all = _button("All downloads", "link"); self.bar_all.clicked.connect(self.downloads_requested)
+        row.addWidget(self.bar_button); row.addWidget(self.bar_close); row.addWidget(self.bar_all)
         return self.download_bar
 
     def showEvent(self, event):
@@ -830,6 +834,33 @@ class FindModelsPage(QWidget):
         worker.finished.connect(worker.deleteLater); worker.start()
         self._show_bar("Downloading", "Cancel", "cancel")
         self._show_progress(have, variant.size, 0.0); self._render_variants()
+        self.download_changed.emit(self._record("downloading", done=have))
+
+    def _record(self, state: str, *, done: int = 0, message: str = "", paths=()) -> dict:
+        """The active download as the Downloads page keeps it: enough to show it, and to start it again after a restart
+        (the files and their sizes, so no network request is needed to know what Resume has to fetch)."""
+        variant = self.active_variant
+        return {"id": f"{self.active_repo}:{variant.key}", "kind": "model", "title": hub.Repo(self.active_repo).name,
+                "detail": variant.label, "repo_id": self.active_repo, "root": str(self.active_root), "state": state,
+                "files": [{"path": f.path, "size": f.size, "sha256": f.sha256} for f in variant.files],
+                "done": done, "total": variant.size, "message": message, "paths": [str(p) for p in paths]}
+
+    def resume_download(self, record: dict) -> bool:
+        """Start (or continue) the download a Downloads page record describes. False when another one is running."""
+        if self.worker: self._say("Wait for the current download to finish first.", error=True); return False
+        try:
+            variant = hub.Variant(record["detail"], [hub.RepoFile(f["path"], int(f["size"]), f.get("sha256", "")) for f in record["files"]])
+            if not variant.files or not hub.valid_repo_id(record["repo_id"]): return False
+        except (KeyError, TypeError, ValueError): return False
+        self._start_download(record["repo_id"], variant, Path(record["root"]))
+        return True
+
+    def cancel_download(self, record_id: str):
+        """Stop the running download if it is this one; what was fetched is kept."""
+        if self.worker and self.active_key == record_id: self.worker.cancel()
+
+    def downloading(self) -> bool:
+        return self.worker is not None
 
     def _download_name(self) -> str:
         return f"{hub.Repo(self.active_repo).name}  \u00b7  {self.active_variant.label}"
@@ -866,6 +897,7 @@ class FindModelsPage(QWidget):
         if now - mark_time > 2: self._speed_mark = (now, done)                  # a short rolling window
         self._last_progress = (done, total, speed)
         self._show_progress(done, total, speed)
+        self.download_progress.emit(self.active_key, done, total, speed)
         row = self.rows.get(self.active_variant.key) if self.active_repo == self.repo_id else None
         if row: row.set_progress(done, total)
 
@@ -875,6 +907,7 @@ class FindModelsPage(QWidget):
     def _download_done(self, paths):
         self._download_finished()
         self._show_bar("Downloaded", "Load now", "load", "It is now in My models.")
+        self.download_changed.emit(self._record("done", done=self.active_variant.size, paths=paths))
         self.downloaded.emit(paths)
 
     def _download_failed(self, text):
@@ -882,10 +915,17 @@ class FindModelsPage(QWidget):
         self._show_bar("Could not download", "Resume", "resume", "The part already fetched is kept."
                        if self._partial() else "")
         self._say(text, error=True)
+        self.download_changed.emit(self._record("failed", done=self._have(), message=text))
 
     def _download_stopped(self):
         self._download_finished()
         self._show_bar("Stopped", "Resume", "resume", "Resume continues from where it left off.")
+        self.download_changed.emit(self._record("paused", done=self._have(), message="Stopped. Resume continues from where it left off."))
+
+    def _have(self) -> int:
+        """Bytes of the active download already on disk, finished files and partial ones alike."""
+        try: return hub.local_state(self.active_repo, self.active_variant, self.active_root)[1]
+        except (hub.HubError, OSError): return 0
 
     def _partial(self) -> bool:
         try: return hub.local_state(self.active_repo, self.active_variant, self.active_root)[0] == "partial"
