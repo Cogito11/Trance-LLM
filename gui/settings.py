@@ -5,13 +5,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
 from .theme import DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
 from .version import install_format, system_description
-from .widgets import NoWheelComboBox, ShrinkableLabel
+from .widgets import NoWheelComboBox, ShrinkableLabel, discard
 
 
 class ThemePreview(QWidget):
@@ -122,7 +122,7 @@ class RuntimeRow(QFrame):
     update_requested = Signal(str)              # the key of an installed download
     cancel_requested = Signal()
 
-    def __init__(self, name, *, entry=None, flavor=None, recommended=False, version="", parent=None):
+    def __init__(self, name, *, entry=None, flavor=None, recommended=False, version="", update_tip="", parent=None):
         """`entry` is the InstalledRuntime when it is on disk; `flavor` is the downloadable catalog entry, if any.
         `version` is the build to show beside the name: the installed one for a runtime that is on disk, otherwise the
         newest one the Download button would fetch."""
@@ -159,9 +159,8 @@ class RuntimeRow(QFrame):
         self.download_button = QPushButton("Download"); self.download_button.setObjectName("primary")
         self.update_button = QPushButton("Update"); self.update_button.setObjectName("primary")
         if entry is not None and entry.update_tag:
-            self.update_badge.setToolTip(f"{entry.update_tag} is the build this version of Trance is set up for.")
-            self.update_button.setToolTip(f"Install llama.cpp {entry.update_tag} in place of this build. The download is checked against the hashes "
-                                          "built into the app, and this runtime is kept until the new one is ready.")
+            self.update_badge.setToolTip(f"llama.cpp {entry.update_tag} is newer than this runtime.")
+            self.update_button.setToolTip(update_tip or f"Install llama.cpp {entry.update_tag} in place of this build. This runtime is kept until the new one is ready.")
         self.use_button = QPushButton("Use"); self.open_button = QPushButton("Open folder")
         self.remove_button = QPushButton("Remove" if entry and entry.removable else "Stop using")
         for b in (self.download_button, self.update_button, self.use_button, self.open_button, self.remove_button):
@@ -319,15 +318,25 @@ class RuntimeCard(QFrame):
         self._last_progress = (0, 0, "")
         self.setObjectName("settingsCard")
         box = QVBoxLayout(self); box.setContentsMargins(18, 16, 18, 16); box.setSpacing(10)
-        title = QLabel("llama.cpp runtime"); title.setObjectName("themeName"); box.addWidget(title)
+        heading_row = QHBoxLayout(); heading_row.setSpacing(8)
+        title = QLabel("llama.cpp runtime"); title.setObjectName("themeName"); heading_row.addWidget(title); heading_row.addStretch(1)
+        self.check_button = QPushButton("Check for updates"); self.check_button.setProperty("compact", True)
+        self.check_button.setToolTip("Ask GitHub for the newest llama.cpp release. Nothing is downloaded until you choose Update or Download.")
+        heading_row.addWidget(self.check_button); box.addLayout(heading_row)
         blurb = QLabel("Runs GGUF models")
         blurb.setObjectName("muted"); blurb.setWordWrap(True); box.addWidget(blurb)
+        self.check_label = QLabel(); self.check_label.setObjectName("muted"); self.check_label.setWordWrap(True); box.addWidget(self.check_label)
+        self.channel_box = QCheckBox("Also offer the newest builds (less tested)"); self.channel_box.setObjectName("filterCheck")      # the theme's checkbox look
+        self.channel_box.setToolTip("Numbered releases (v1.1.1 and so on) are what Download and Update follow by default. The newest builds come "
+                                    "straight from development: they have the latest model support and fixes, and may also have new bugs.")
+        box.addWidget(self.channel_box)
         heading = QLabel("AVAILABLE RUNTIMES"); heading.setObjectName("eyebrow"); box.addSpacing(6); box.addWidget(heading)
         self.unavailable = QLabel("No prebuilt runtime is available for this system. Choose a llama-server you already have below.")
         self.unavailable.setObjectName("muted"); self.unavailable.setWordWrap(True); box.addWidget(self.unavailable)
         self.list_box = QVBoxLayout(); self.list_box.setSpacing(8); box.addLayout(self.list_box)
         self.error = QLabel(); self.error.setObjectName("configHint"); self.error.setProperty("bad", True); self.error.setWordWrap(True)
         self.error.setVisible(False); box.addWidget(self.error)
+        self.note = QLabel(); self.note.setObjectName("configHint"); self.note.setWordWrap(True); self.note.setVisible(False); box.addWidget(self.note)
         header = QHBoxLayout(); header.setSpacing(8)
         found = QLabel("ALREADY ON THIS COMPUTER"); found.setObjectName("eyebrow"); header.addWidget(found); header.addStretch(1)
         self.choose_button = QPushButton("Choose existing\u2026"); self.choose_button.setProperty("compact", True); header.addWidget(self.choose_button)
@@ -336,6 +345,8 @@ class RuntimeCard(QFrame):
         self.external_empty = QLabel("No existing runtime in use. If you already have llama.cpp, choose its llama-server file and the app will use it.")
         self.external_empty.setObjectName("muted"); self.external_empty.setWordWrap(True); box.addWidget(self.external_empty)
         self.choose_button.clicked.connect(self._choose)
+        self.check_button.clicked.connect(self._check)
+        self.channel_box.toggled.connect(lambda on: manager.set_channel("newest" if on else "release"))
         manager.changed.connect(self.refresh); manager.progress.connect(self._progress); manager.install_failed.connect(self._failed)
         self.refresh()
 
@@ -343,7 +354,7 @@ class RuntimeCard(QFrame):
     def _clear(layout):
         while layout.count():
             item = layout.takeAt(0)
-            if item.widget() is not None: item.widget().setParent(None)
+            if item.widget() is not None: discard(item.widget())
 
     def _connect(self, row):
         row.open_requested.connect(self._open); row.use_requested.connect(self.manager.use); row.remove_requested.connect(self._remove)
@@ -355,6 +366,7 @@ class RuntimeCard(QFrame):
         installing, flavor_id = manager.installing, manager.installing_flavor
         self.choose_button.setEnabled(not installing)
         if installing: self.error.setVisible(False)
+        self._show_check_state(installing)
         self._clear(self.list_box); self._clear(self.external_box)
         self.rows = {}
         entries = {entry.key: entry for entry in manager.installed()}
@@ -363,7 +375,8 @@ class RuntimeCard(QFrame):
         for flavor in manager.flavors:                              # every build on offer, whether or not it is installed
             key = manager.install_key(flavor.id); entry = entries.get(key); used.add(key)
             row = RuntimeRow(flavor.label, entry=entry, flavor=flavor, recommended=flavor.id == recommended,
-                             version=entry.version if entry is not None else manager.tag)   # what is installed, or the newest build on offer
+                             update_tip=manager.describe_update(entry.update_tag) if entry is not None and entry.update_tag else "",
+                             version=entry.version if entry is not None else manager.offered_tag())   # what is installed, or the build a download would fetch
             row.name_label.setToolTip(flavor.detail)
             self._connect(row)
             if entry is None:
@@ -375,7 +388,7 @@ class RuntimeCard(QFrame):
             self.list_box.addWidget(row); self.rows[key] = row
         for key, entry in entries.items():                          # other downloads (an older build, say) stay manageable
             if key in used or entry.source != "managed": continue
-            row = RuntimeRow(entry.name, entry=entry, version=entry.version); self._connect(row)
+            row = RuntimeRow(entry.name, entry=entry, version=entry.version, update_tip=manager.describe_update(entry.update_tag) if entry.update_tag else ""); self._connect(row)
             if entry.update_tag:
                 updating = installing and key == manager.updating_key
                 row.set_update_state(updating=updating, locked=installing)
@@ -389,6 +402,22 @@ class RuntimeCard(QFrame):
             self.external_box.addWidget(row); self.rows[key] = row
         self.unavailable.setVisible(not manager.flavors)
         self.external_empty.setVisible(not any(e.source != "managed" for e in entries.values()))
+
+    def _show_check_state(self, installing: bool):
+        """The Check for updates button, what the last check found, the channel choice and any note about the last install."""
+        manager = self.manager
+        for widget in (self.check_button, self.check_label, self.channel_box): widget.setVisible(manager.can_check)
+        checking = manager.checking
+        self.check_button.setText("Checking\u2026" if checking else "Check for updates"); self.check_button.setEnabled(not installing and not checking)
+        text, kind = manager.check_summary()
+        self.check_label.setText(text); self.check_label.setObjectName("muted" if kind == "info" else "configHint"); self.check_label.setProperty("bad", kind == "bad")   # accent when up to date, red on an error
+        self.check_label.style().unpolish(self.check_label); self.check_label.style().polish(self.check_label)
+        self.channel_box.setEnabled(not installing and not checking)
+        self.channel_box.blockSignals(True); self.channel_box.setChecked(manager.channel == "newest"); self.channel_box.blockSignals(False)
+        self.note.setText(manager.install_note); self.note.setVisible(bool(manager.install_note) and not installing)
+
+    def _check(self):
+        self.error.setVisible(False); self.manager.check_for_updates()
 
     def _download(self, flavor_id):
         self.error.setVisible(False); self._last_progress = (0, 0, "Starting\u2026")

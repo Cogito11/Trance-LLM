@@ -35,7 +35,7 @@ from .delete_prompt import DeletePrompt
 from .downloads import DownloadsPage
 from .export import chat_markdown
 from .runtime_prompt import RuntimePrompt
-from .runtimes import RuntimeManager
+from .runtimes import RuntimeManager, discover as discover_release
 from . import APP_NAME, hardware
 from .storage import ROOT, STATE, atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
@@ -158,7 +158,9 @@ class MainWindow(QMainWindow):
         self._runtime_model = ""        # the GGUF model waiting for a llama.cpp runtime to finish installing
         self.models = []
         self.runtimes = RuntimeManager(self.state_dir, lambda: self.preferences.get("llama_server_path", ""), self._set_llama_path, self,
-                                       get_active=lambda: self.preferences.get("llama_runtime", ""), set_active=self._set_llama_runtime)
+                                       get_active=lambda: self.preferences.get("llama_runtime", ""), set_active=self._set_llama_runtime,
+                                       discover=discover_release, get_latest=lambda: self.preferences.get("runtime_latest"), set_latest=self._set_runtime_latest,
+                                       get_channel=lambda: self.preferences.get("runtime_channel", "release"), set_channel=self._set_runtime_channel)
         self.engine = BackendRouter(self, binary=binary, resolver=self.runtimes.resolve)
         self.engine.delta.connect(self._delta)
         self.engine.started.connect(self._generation_started)
@@ -1063,6 +1065,15 @@ class MainWindow(QMainWindow):
 
     def _set_llama_runtime(self, value):
         self.preferences["llama_runtime"] = value; self._save_preferences()
+
+    def _set_runtime_latest(self, value):
+        """Keep the newest build a check found (or forget it), so the Runtimes page still knows it after a restart."""
+        if value: self.preferences["runtime_latest"] = value
+        else: self.preferences.pop("runtime_latest", None)
+        self._save_preferences()
+
+    def _set_runtime_channel(self, value):
+        self.preferences["runtime_channel"] = value; self._save_preferences()
 
     def _active_model_changed(self):
         """The loaded model changed (or there is none): refresh everything that depends on it."""
@@ -1980,7 +1991,7 @@ class MainWindow(QMainWindow):
             self.downloads_page.upsert(self._runtime_record)
         elif not self.runtimes.installing and self._runtime_record is not None:
             record, self._runtime_record = self._runtime_record, None
-            installed = any(r.key == self.runtimes.install_key(record["flavor"]) for r in self.runtimes.installed())
+            installed = bool(self.runtimes.last_install_key)
             self.downloads_page.upsert({**record, "state": "done" if installed else "failed", "message": "" if installed else "Cancelled."})
 
     def _runtime_failed(self, message):

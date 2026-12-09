@@ -566,6 +566,16 @@ class NoWheelComboBox(QComboBox):
         event.ignore()
 
 
+def discard(widget) -> None:
+    """Take a widget out of its window for good, so it cannot reappear as a window of its own.
+
+    hide() comes first on purpose. A layout that has just added a widget queues "show it" for the next turn of the event
+    loop; if the widget was detached (setParent(None)) before that turn, the queued show would open it as a separate
+    top-level window. Hidden explicitly, that show is skipped.
+    """
+    widget.hide(); widget.setParent(None); widget.deleteLater()
+
+
 class NoWheelSpinBox(QSpinBox):
     """A number box that changes only when it is typed into or its arrows are clicked, never from the mouse wheel.
 

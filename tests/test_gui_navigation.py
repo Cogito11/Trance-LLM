@@ -645,9 +645,13 @@ class ChatNavigationTests(unittest.TestCase):
 
     def test_every_available_runtime_shows_a_version_tag(self):
         card,manager=self.runtime_card()
-        for flavor in manager.flavors:                                       # nothing installed: the newest build on offer
+        for flavor in manager.flavors:                                       # nothing installed, nothing checked yet: no build is claimed
+            self.assertEqual(card.rows[manager.install_key(flavor.id)].version_tag.text(),"")
+        from gui.runtimes import Release
+        manager.latest=Release("b13000","v1.2.0",{"x":"0"*64});manager.refresh()      # a check found the latest release
+        for flavor in manager.flavors:                                       # nothing installed: the build a download would fetch
             row=card.rows[manager.install_key(flavor.id)]
-            self.assertEqual(row.version_tag.text(),manager.tag);self.assertTrue(row.version_tag.isVisibleTo(row))
+            self.assertEqual(row.version_tag.text(),"b13000");self.assertTrue(row.version_tag.isVisibleTo(row))
             self.assertIn("Latest version available",row.version_tag.toolTip())
         self.fake_download("cpu",tag="b1111");manager.refresh()              # installed: the build that is on disk, not the newest
         row=card.rows["managed:b1111-cpu"]

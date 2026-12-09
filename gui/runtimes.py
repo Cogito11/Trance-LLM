@@ -5,10 +5,15 @@ downloaded, a runtime bundled with the app (none today, but the slot exists so
 bundling later is a packaging change, not a code change), then ``llama-server``
 on PATH.
 
-Downloads use a *pinned* llama.cpp build tag and pinned SHA-256 hashes, fetched
-straight from the GitHub release download URLs. That avoids the rate-limited
-GitHub API and means a tampered or truncated file is rejected before it is
-unpacked. To move to a newer build, run ``tools/pin_llama_runtime.py``.
+Which build gets downloaded: the newest *numbered* llama.cpp release (v1.1.1 and so on), found with a plain web
+request rather than the rate-limited GitHub API. A numbered release is a changelog and a pointer (nightly-tag.txt) to
+the ``bNNNN`` build whose binaries it ships, so the download is that build. The person can also opt in to the newest
+``bNNNN`` build of all, which comes straight from development. Each file is checked against the SHA-256 GitHub lists
+for it before it is unpacked, so a damaged or truncated download is rejected.
+
+The app still carries one *pinned* build with hashes of its own (see ``tools/pin_llama_runtime.py``). It is the build
+this version of the app was tested with: the fallback when GitHub cannot be reached, and a floor, because a download or
+update never goes to anything older.
 """
 from __future__ import annotations
 
@@ -26,9 +31,10 @@ import tarfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal
@@ -289,6 +295,97 @@ def safe_extract(archive: Path, dest: Path) -> None:
         raise InstallError(f"Unsupported archive type: {archive.name}")
 
 
+# ---- finding the latest release ---------------------------------------------------------------------------------
+
+REPO_URL = "https://github.com/ggml-org/llama.cpp"
+CHANNELS = ("release", "newest")      # numbered releases only (the default), or the newest bNNNN build of all
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class DiscoveryError(Exception):
+    """Looking for a newer build failed; the message says why in words a person can act on."""
+
+
+@dataclass(eq=False)
+class Release:
+    """A llama.cpp build a download or update could install, with the checksums GitHub lists for its files."""
+    tag: str                                   # the build the files belong to: "b12977"
+    version: str = ""                          # the numbered release that points at it ("v1.1.1"), empty for a plain build
+    assets: dict = field(default_factory=dict)         # file name -> SHA-256
+    channel: str = "release"
+    checked: float = 0.0                       # when it was looked up (time.time())
+
+    def label(self) -> str:
+        return f"{self.version} \u00b7 {self.tag}" if self.version else self.tag
+
+    def to_json(self) -> dict:
+        return {"tag": self.tag, "version": self.version, "assets": dict(self.assets), "channel": self.channel, "checked": self.checked}
+
+    @staticmethod
+    def from_json(data) -> "Release | None":
+        """A saved release, or None when it is missing or not shaped as expected (the file is only trusted for what it passes)."""
+        try:
+            tag, version, assets, channel, checked = data["tag"], data.get("version", ""), data["assets"], data.get("channel", "release"), data.get("checked", 0.0)
+            if build_number(tag) is None or channel not in CHANNELS or not isinstance(version, str) or not isinstance(checked, (int, float)): return None
+            if version and not re.fullmatch(r"v\d+\.\d+\.\d+", version): return None
+            if not isinstance(assets, dict) or not assets or not all(isinstance(k, str) and isinstance(v, str) and _SHA256.fullmatch(v) for k, v in assets.items()): return None
+            return Release(tag, version, dict(assets), channel, float(checked))
+        except (KeyError, TypeError, AttributeError):
+            return None
+
+
+def _fetch(url: str, timeout: float = 12) -> tuple[str, bytes]:
+    """GET a page: its final address (after redirects) and up to 4 MB of its body."""
+    request = urllib.request.Request(url, headers={"User-Agent": "TranceLLM-runtime-installer"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.geturl(), response.read(4_000_000)
+    except urllib.error.HTTPError as error:
+        if error.code in (403, 429): raise DiscoveryError("GitHub is limiting requests right now. Try again in a few minutes.") from error
+        raise DiscoveryError(f"GitHub answered {error.code} for {urllib.parse.urlsplit(url).path}.") from error
+    except (urllib.error.URLError, OSError) as error:
+        raise DiscoveryError(f"Could not reach github.com ({getattr(error, 'reason', error)}). Check your connection.") from error
+
+
+def parse_assets(page: str, tag: str) -> dict:
+    """File name -> SHA-256 for a release's files, from the page GitHub shows beside it (one list entry per file)."""
+    assets = {}
+    for block in re.split(r"<li\b", page)[1:]:
+        name = re.search(rf'/releases/download/{re.escape(tag)}/([^"/?#]+)"', block)
+        digest = _SHA256.search(block[block.find("sha256:") + 7:]) if "sha256:" in block else None
+        if name and digest: assets.setdefault(urllib.parse.unquote(name.group(1)), digest.group(0))
+    return assets
+
+
+def discover(channel: str = "release", repo: str = REPO_URL, fetch=_fetch) -> Release:
+    """Find the newest build to offer. ``fetch`` is how a page is read (a test passes its own).
+
+    "release": the newest numbered release, then the build its nightly-tag.txt names. "newest": the newest bNNNN build
+    that has files. Either way the files and checksums come from that build's own page.
+    """
+    version, text = "", lambda body: body.decode("utf-8", "replace")
+    if channel == "release":
+        final, _ = fetch(f"{repo}/releases/latest")
+        match = re.search(r"/releases/tag/(v\d+\.\d+\.\d+)/?$", final)
+        if not match: raise DiscoveryError("GitHub did not point to a numbered release.")
+        version = match.group(1)
+        _, body = fetch(f"{repo}/releases/download/{version}/nightly-tag.txt")
+        tag = text(body).strip()
+        if build_number(tag) is None: raise DiscoveryError(f"Release {version} does not say which build it ships.")
+        candidates = [tag]
+    elif channel == "newest":
+        _, body = fetch(f"{repo}/releases.atom")
+        candidates = list(dict.fromkeys(re.findall(r'/releases/tag/(b\d+)"', text(body))))[:6]     # the newest may still be building
+        if not candidates: raise DiscoveryError("GitHub's list of builds was empty.")
+    else:
+        raise DiscoveryError(f"Unknown release channel {channel!r}.")
+    for tag in candidates:
+        _, page = fetch(f"{repo}/releases/expanded_assets/{tag}")
+        assets = parse_assets(text(page), tag)
+        if assets: return Release(tag, version, assets, channel, time.time())
+    raise DiscoveryError(f"Build {candidates[0]} has no downloads yet. Try again in a little while.")
+
+
 # ---- installer -------------------------------------------------------------------------------------------------
 
 class _Cancelled(Exception):
@@ -297,26 +394,35 @@ class _Cancelled(Exception):
 
 class _InstallThread(QThread):
     progress = Signal(int, int, str)
+    planned = Signal(object, str)         # the Release this install uses (None for the built-in build), and a note for the person
     done = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, flavor: Flavor, dest: Path, tag: str, base_url: str, parent=None):
+    def __init__(self, flavor: Flavor, root: Path, base_url: str, plan, parent=None):
+        """`plan(flavor)` decides what to install -> (tag, assets, release, note). It may look things up on the network,
+        so it runs here, not on the UI thread."""
         super().__init__(parent)
-        self.flavor, self.dest, self.tag, self.base_url = flavor, dest, tag, base_url
+        self.flavor, self.root, self.base_url, self.plan = flavor, root, base_url, plan
         self._cancel = threading.Event()
 
     def cancel(self):
         self._cancel.set()
 
     def run(self):
-        work = self.dest.parent / f".{self.dest.name}.partial"
+        work = None
         try:
+            self.progress.emit(0, 0, "Looking for the latest release\u2026")
+            tag, assets, release, note = self.plan(self.flavor)
+            if self._cancel.is_set(): raise _Cancelled
+            self.planned.emit(release, note)
+            dest = self.root / f"{tag}-{self.flavor.id}"
+            work = dest.parent / f".{dest.name}.partial"
             shutil.rmtree(work, ignore_errors=True)
             stage = work / "stage"; stage.mkdir(parents=True)
-            count = len(self.flavor.assets)
-            for index, asset in enumerate(self.flavor.assets, 1):
+            count = len(assets)
+            for index, asset in enumerate(assets, 1):
                 archive = work / asset.name
-                self._download(asset, archive, index, count)
+                self._download(asset, archive, tag, index, count)
                 self.progress.emit(0, 0, f"Unpacking {index}/{count}\u2026")
                 safe_extract(archive, stage)
                 archive.unlink()
@@ -324,12 +430,13 @@ class _InstallThread(QThread):
             if binary is None:
                 raise InstallError("The download did not contain llama-server.")
             binary.chmod(binary.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-            meta = {"tag": self.tag, "flavor": self.flavor.id, "binary": binary.relative_to(stage).as_posix(), "installed": time.time()}
+            meta = {"tag": tag, "flavor": self.flavor.id, "binary": binary.relative_to(stage).as_posix(), "installed": time.time(),
+                    "release": release.version if release is not None else ""}
             (stage / "runtime.json").write_text(json.dumps(meta), encoding="utf-8")
             if self._cancel.is_set(): raise _Cancelled
-            if self.dest.exists(): shutil.rmtree(self.dest)
-            os.replace(stage, self.dest)
-            self.done.emit(str(self.dest))
+            if dest.exists(): shutil.rmtree(dest)
+            os.replace(stage, dest)
+            self.done.emit(str(dest))
         except _Cancelled:
             self.failed.emit("")
         except urllib.error.HTTPError as error:
@@ -339,10 +446,10 @@ class _InstallThread(QThread):
         except (OSError, InstallError, tarfile.TarError, zipfile.BadZipFile) as error:
             self.failed.emit(str(error) or error.__class__.__name__)
         finally:
-            shutil.rmtree(work, ignore_errors=True)
+            if work is not None: shutil.rmtree(work, ignore_errors=True)
 
-    def _download(self, asset: Asset, archive: Path, index: int, count: int):
-        url = f"{self.base_url}/{self.tag}/{asset.name}"
+    def _download(self, asset: Asset, archive: Path, tag: str, index: int, count: int):
+        url = f"{self.base_url}/{tag}/{asset.name}"
         request = urllib.request.Request(url, headers={"User-Agent": "TranceLLM-runtime-installer"})
         digest, done = hashlib.sha256(), 0
         with urllib.request.urlopen(request, timeout=30) as response, open(archive, "wb") as out:
@@ -355,6 +462,20 @@ class _InstallThread(QThread):
                 self.progress.emit(done, total, f"Downloading {index}/{count}")
         if digest.hexdigest() != asset.sha256:
             raise InstallError(f"Checksum mismatch for {asset.name}; the file was discarded.")
+
+
+class _CheckThread(QThread):
+    found = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, discover, channel: str, parent=None):
+        super().__init__(parent); self.discover, self.channel = discover, channel
+
+    def run(self):
+        try: self.found.emit(self.discover(self.channel))
+        except DiscoveryError as error: self.failed.emit(str(error))
+        except Exception as error:                                   # a lookup must never take the app down
+            self.failed.emit(f"Unexpected problem while checking: {error}")
 
 
 class _VersionThread(QThread):
@@ -375,7 +496,13 @@ class RuntimeManager(QObject):
 
     def __init__(self, state_dir: Path, get_custom, set_custom, parent=None, *, flavors=None, tag=PINNED_TAG,
                  base_url=RELEASE_BASE, bundled_dir: Path | None = None, path_lookup=shutil.which,
-                 get_active=lambda: "", set_active=lambda value: None):
+                 get_active=lambda: "", set_active=lambda value: None,
+                 discover=None, get_latest=lambda: None, set_latest=lambda value: None,
+                 get_channel=lambda: "release", set_channel=lambda value: None):
+        """`tag` is the build this app was tested with (with its hashes in `flavors`). `discover(channel)` looks for a
+        newer one (see `discover`); without it the manager only ever offers `tag`, which is how a catalog of its own
+        (a test, a package) keeps to itself. `get_latest`/`set_latest` keep the last result between launches and
+        `get_channel`/`set_channel` the person's choice of channel."""
         super().__init__(parent)
         self.root = Path(state_dir) / "runtimes" / "llama.cpp"
         self._get_custom, self._set_custom = get_custom, set_custom
@@ -389,6 +516,12 @@ class RuntimeManager(QObject):
         self._installing_flavor = ""                    # the flavor id being downloaded right now, or ""
         self._replacing = ""                            # folder name of the download an update in progress will replace, or ""
         self._replacing_was_active, self._replacing_previous = False, ""
+        self._discover, self._set_latest, self._get_channel, self._set_channel = discover, set_latest, get_channel, set_channel
+        self.latest = self._saved_latest(get_latest())          # the newest build a check found (or None)
+        self._check: _CheckThread | None = None
+        self.check_error = ""                           # why the last check failed, or ""
+        self.install_note = ""                          # something to tell the person about the install that just ran
+        self.last_install_key = ""                      # the `installed()` key of the download that finished last (empty after a failure)
 
     # -- discovery
     def _downloads(self) -> list[tuple[Path, dict]]:
@@ -460,19 +593,146 @@ class RuntimeManager(QObject):
                                          path, path.parent, 0, False, bool(active and active.path == path), "", version))
         return rows
 
+    # -- which build to offer
+    def _saved_latest(self, data) -> "Release | None":
+        release = Release.from_json(data) if self._discover is not None else None
+        return release if release is not None and release.channel == self.channel else None
+
+    @property
+    def channel(self) -> str:
+        value = self._get_channel()
+        return value if value in CHANNELS else "release"
+
+    def set_channel(self, channel: str):
+        """Follow numbered releases ("release") or the newest build of all ("newest"). What was found for the other one is dropped."""
+        if channel not in CHANNELS or channel == self.channel: return
+        self._set_channel(channel)
+        self.latest, self.check_error = None, ""
+        self._set_latest(None)
+        self.changed.emit()
+
+    @property
+    def can_check(self) -> bool:
+        return self._discover is not None and bool(self.flavors)
+
+    @property
+    def offer_tag(self) -> str:
+        """The build a download or an update installs: the newest one a check found, but never older than the build this
+        app was tested with."""
+        latest = self.latest
+        if latest is not None and (build_number(latest.tag) or 0) >= (build_number(self.tag) or 0): return latest.tag
+        return self.tag
+
+    def offered_tag(self) -> str:
+        """What to show beside a runtime that is not installed yet: the build it would install, or "" when that is not
+        known (the latest release is only looked up when asked, or when a download starts)."""
+        if self._discover is not None and self.latest is None: return ""
+        return self.offer_tag
+
+    def _assets_for(self, flavor: Flavor, release: "Release | None") -> tuple | None:
+        """The files of `flavor` at `release`, each with the checksum to hold the download to; None when the release does not
+        have them all. The built-in build keeps the hashes the app carries."""
+        if release is None or release.tag == self.tag: return flavor.assets
+        assets = []
+        for asset in flavor.assets:
+            name = asset.name.replace(self.tag, release.tag)
+            if name not in release.assets: return None
+            assets.append(Asset(name, release.assets[name]))
+        return tuple(assets)
+
     def _update_for(self, folder: Path, meta: dict) -> str:
         """The build this download could be updated to, or "".
 
-        Updates only ever go to the build this app pins (its hashes are built in, so nothing unverified is installed and
-        no network is needed just to find out). It is offered when the download is an older build of a flavor still on
-        offer here, and the pinned build of that flavor is not already installed.
+        It is offered when the download is an older build of a flavor still on offer here, the build on offer (see
+        `offer_tag`) has the files for it, and that build of the flavor is not already installed.
         """
-        old, new = build_number(meta.get("tag", "")), build_number(self.tag)
+        old, new = build_number(meta.get("tag", "")), build_number(self.offer_tag)
         flavor = meta.get("flavor", "")
         if old is None or new is None or old >= new: return ""
-        if not any(f.id == flavor for f in self.flavors): return ""
-        if (self.root / f"{self.tag}-{flavor}").exists(): return ""
-        return self.tag
+        entry = next((f for f in self.flavors if f.id == flavor), None)
+        if entry is None: return ""
+        release = self.latest if self.offer_tag != self.tag else None
+        if self._assets_for(entry, release) is None: return ""
+        if (self.root / f"{self.offer_tag}-{flavor}").exists(): return ""
+        return self.offer_tag
+
+    def describe_update(self, tag: str) -> str:
+        """Tooltip words for an Update button: what is installed and how it is checked."""
+        if tag == self.tag: return (f"Install llama.cpp {tag}, the build this version of Trance was tested with. The download is checked "
+                                    "against hashes built into the app, and this runtime is kept until the new one is ready.")
+        label = self.latest.label() if self.latest is not None and self.latest.tag == tag else tag
+        return (f"Install llama.cpp {label} in place of this build. Each file is checked against the SHA-256 GitHub lists for that release, "
+                "and this runtime is kept until the new one is ready.")
+
+    # -- checking for updates
+    @property
+    def checking(self) -> bool:
+        """True from the moment a check starts until its answer has been applied (not merely until its thread ends)."""
+        return self._check is not None
+
+    def check_for_updates(self):
+        """Look up the newest build in the background; `changed` fires when there is an answer (or an error)."""
+        if not self.can_check or self.checking: return
+        self.check_error = ""
+        self._check = _CheckThread(self._discover, self.channel, self)
+        self._check.found.connect(self._check_found); self._check.failed.connect(self._check_failed)
+        self._check.start(); self.changed.emit()
+
+    def _remember(self, release: "Release | None"):
+        self.latest = release
+        self._set_latest(release.to_json() if release is not None else None)
+
+    def _check_found(self, release):
+        self._check.wait(); self._check = None
+        self._remember(release); self.changed.emit()
+
+    def _check_failed(self, message):
+        self._check.wait(); self._check = None
+        self.check_error = message; self.changed.emit()
+
+    def check_summary(self) -> tuple[str, str]:
+        """(a sentence for the Runtimes page, "info" | "ok" | "bad") about what the last check found."""
+        if self.checking: return "Checking GitHub for the latest release\u2026", "info"
+        if self.check_error: return f"Could not check for updates: {self.check_error}", "bad"
+        latest = self.latest
+        if latest is None:
+            return ("Downloads install the latest release. Check for updates to see which one it is and whether your runtime is behind.", "info")
+        name = f"llama.cpp {latest.label()}" if latest.version else f"llama.cpp build {latest.tag}"
+        ago = self._ago(latest.checked)
+        if any(r.update_tag for r in self.installed() if r.source == "managed"):
+            return f"{name} is available. Update the runtime below. {ago}", "info"
+        if any(r.source == "managed" for r in self.installed()):
+            return f"You have the latest: {name}. {ago}", "ok"
+        return f"Latest: {name}. Download installs it. {ago}", "info"
+
+    @staticmethod
+    def _ago(when: float) -> str:
+        if not when: return ""
+        seconds = max(0, time.time() - when)
+        if seconds < 90: return "Checked just now."
+        if seconds < 5400: return f"Checked {int(seconds // 60)} min ago."
+        if seconds < 129600: return f"Checked {int(seconds // 3600)} h ago."
+        return f"Checked {int(seconds // 86400)} days ago."
+
+    def _plan(self, flavor: Flavor, fresh: bool) -> tuple:
+        """Decide what to install: (tag, assets, release, note). Runs in the install thread (it may use the network).
+
+        A download that starts fresh looks up the latest release first, so it installs what is newest rather than what was
+        newest at the last check; an update installs what its button offered. Whatever cannot be used (no connection, a
+        release without this flavor's files, one older than the tested build) falls back to the tested build, with a note.
+        """
+        release, note = self.latest, ""
+        if fresh and self._discover is not None:
+            try: release = self._discover(self.channel)
+            except DiscoveryError as error:
+                note = f"Could not look up the latest release ({error}). "
+        if release is not None and (build_number(release.tag) or 0) < (build_number(self.tag) or 0): release = None
+        assets = self._assets_for(flavor, release) if release is not None else None
+        if assets is not None and release is not None:
+            return release.tag, assets, release, (note + f"Using the one found earlier: {release.label()}.").strip() if note else ""
+        if release is not None: note = f"Release {release.label()} has no {flavor.label} files. "
+        if self._discover is None: return self.tag, flavor.assets, None, ""
+        return self.tag, flavor.assets, None, (note + f"Installed the build this app was tested with ({self.tag}).").strip()
 
     def use(self, key: str):
         """Prefer a particular runtime: a download (also ends any custom-path override)."""
@@ -508,8 +768,8 @@ class RuntimeManager(QObject):
         return self._installing_flavor if self.installing else ""
 
     def install_key(self, flavor_id: str) -> str:
-        """The key `installed()` gives a download of this flavor at the pinned build."""
-        return f"managed:{self.tag}-{flavor_id}"
+        """The key `installed()` gives a download of this flavor at the build on offer."""
+        return f"managed:{self.offer_tag}-{flavor_id}"
 
     def recommended(self) -> str:
         return recommend(self.flavors, nvidia=detect_nvidia(), vulkan=detect_vulkan()) if self.flavors else ""
@@ -527,18 +787,27 @@ class RuntimeManager(QObject):
     def clear_custom(self):
         self._set_custom(""); self.refresh()
 
-    def start_install(self, flavor_id: str):
+    def start_install(self, flavor_id: str, *, fresh: bool = True):
+        """Download and install a flavor. `fresh` looks up the latest release first; an update passes False and installs
+        the build it offered."""
         if self.installing: return
         flavor = next((f for f in self.flavors if f.id == flavor_id), None)
         if flavor is None:
             self.install_failed.emit("That runtime is not available for this system."); return
         self.root.mkdir(parents=True, exist_ok=True)
-        self._installing_flavor = flavor.id
-        self._thread = _InstallThread(flavor, self.root / f"{self.tag}-{flavor.id}", self.tag, self.base_url, self)
+        self._installing_flavor = flavor.id; self.install_note = ""; self.last_install_key = ""
+        self._thread = _InstallThread(flavor, self.root, self.base_url, lambda f: self._plan(f, fresh), self)
         self._thread.progress.connect(self.progress)
+        self._thread.planned.connect(self._planned)
         self._thread.done.connect(self._installed)
         self._thread.failed.connect(self._install_failed)
         self._thread.start(); self.changed.emit()
+
+    def _planned(self, release, note):
+        """The install thread decided what to install: remember a newer release it found, and any note about the choice."""
+        self.install_note = note
+        if release is not None and (self.latest is None or release.tag != self.latest.tag): self._remember(release)
+        self.changed.emit()
 
     @property
     def updating_key(self) -> str:
@@ -546,9 +815,9 @@ class RuntimeManager(QObject):
         return f"managed:{self._replacing}" if self.installing and self._replacing else ""
 
     def update(self, key: str):
-        """Replace a downloaded runtime with this app's pinned build of the same flavor.
+        """Replace a downloaded runtime with the build on offer (see `offer_tag`) of the same flavor.
 
-        The new build is downloaded, checked against its built-in hash and unpacked beside the old one; only then is the
+        The new build is downloaded, checked against its hash and unpacked beside the old one; only then is the
         old folder deleted, and the new one takes over the old one's place (in use stays in use). If anything fails or
         the update is cancelled, the old runtime is left exactly as it was.
         """
@@ -557,14 +826,15 @@ class RuntimeManager(QObject):
         if row is None or not row.update_tag: return
         meta = next((m for f, m in self._downloads() if f.name == key[8:]), {})
         self._replacing, self._replacing_was_active, self._replacing_previous = key[8:], row.active, self._get_active()
-        self.start_install(meta.get("flavor", ""))
-        if not self.installing: self._replacing = ""
+        self.start_install(meta.get("flavor", ""), fresh=False)
+        if self._thread is None: self._replacing = ""         # it did not start (not "is it still running": a small download can already be done)
 
     def cancel_install(self):
         if self.installing: self._thread.cancel()
 
     def _installed(self, _dest):
         self._thread.wait(); self._thread = None; self._installing_flavor = ""
+        self.last_install_key = f"managed:{Path(_dest).name}"
         replacing, was_active, previous = self._replacing, self._replacing_was_active, self._replacing_previous
         self._replacing = ""
         if replacing:                                  # an update: the new build takes the old one's place
@@ -584,3 +854,6 @@ class RuntimeManager(QObject):
     def close(self):
         if self.installing:
             self._thread.cancel(); self._thread.wait(5000)
+        check = self._check
+        if check is not None and check.isRunning():            # a lookup is a few web requests: give it a moment, then stop waiting for it
+            if not check.wait(4000): check.terminate(); check.wait(1000)

@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Verify or update the pinned llama.cpp runtime builds used by gui/runtimes.py.
+"""Verify or update the pinned llama.cpp runtime build used by gui/runtimes.py.
+
+The pin is the build the app was tested with: the offline fallback for Download, and the oldest build Update will offer.
+Normally the app installs the latest numbered release instead (see gui/runtimes.py).
 
     python tools/pin_llama_runtime.py                 # re-check every pinned hash against the release (good for CI)
     python tools/pin_llama_runtime.py --tag b12400    # show the hashes a newer build would need

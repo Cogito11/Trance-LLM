@@ -666,6 +666,11 @@ class DownloadsIntegrationTests(unittest.TestCase):
         self.assertEqual(w.downloads_page.records()[0]["state"], "failed"); w._runtime_failed("Hash mismatch")
         self.assertEqual(w.downloads_page.records()[0]["message"], "Hash mismatch")
         self.assertEqual(w.downloads_page.records()[0]["kind"], "runtime")
+        with patch.object(runtimes, "installing", new_callable=PropertyMock, return_value=True), \
+             patch.object(runtimes, "installing_flavor", new_callable=PropertyMock, return_value=flavor.id):
+            w._runtimes_changed_for_downloads()                                     # a second install, which succeeds
+        w.runtimes.last_install_key = f"managed:b9-{flavor.id}"; w._runtimes_changed_for_downloads()
+        self.assertEqual(w.downloads_page.records()[0]["state"], "done")
 
 
 class RecommendationTests(unittest.TestCase):
