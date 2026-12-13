@@ -60,12 +60,14 @@ def _value(f, kind: int):
 
 
 def helper_kind(path: str | Path) -> str:
-    """What sort of companion file this is ("projector", "drafter" or "imatrix"), or "" for one that can be a model.
+    """What sort of companion file this is ("projector", "drafter", "imatrix" or "codec"), or "" for one that can be a model.
 
     Multimodal projectors are named ``mmproj-*``. MTP drafters (used beside a model for speculative decoding) are
     named ``mtp-*``, or ``*-MTP`` inside an ``MTP`` folder. Importance matrices (calibration data used to make quantized
     files) are named ``imatrix*`` or ``*-imatrix``. A full model that merely has "MTP" or "imatrix" in its name,
-    such as ``name-Q4_K_M-imatrix``, is none of these.
+    such as ``name-Q4_K_M-imatrix``, is none of these. A speech codec (``qwen-tokenizer-12hz-Q8_0.gguf``,
+    ``WavTokenizer-*``, ``*-codec-*``, ``*-vocoder-*``) turns a speech model's output into sound; it is loaded together
+    with a speech model by that model's own program and is never a model by itself.
     """
     path = Path(path)
     name = path.name.lower()
@@ -74,6 +76,7 @@ def helper_kind(path: str | Path) -> str:
     stem = name.removesuffix(".gguf")
     if (re.match(r"imatrix(?:[-_.]|$)", stem) or re.search(r"[-_.]imatrix$", stem)) and not re.search(r"(?:^|[-_.])(?:i?q\d|bf16|f16|f32)", stem):
         return "imatrix"
+    if re.search(r"(?:^|[-_.])(?:wav)?(?:tokenizer|codec|vocoder)(?:[-_.]|$)", stem): return "codec"
     return ""
 
 
@@ -82,6 +85,7 @@ def read_gguf_info(path: Path) -> dict:
     kind = helper_kind(path)                     # checked before resolving: a cache link points at a blob with no name
     if kind == "drafter": raise ValueError("MTP drafter files only work beside a full model, so they are not chat models")
     if kind == "imatrix": raise ValueError("Importance matrix files are calibration data, not chat models")
+    if kind == "codec": raise ValueError("Speech codec files are loaded together with a speech model, so they cannot be loaded as a model on their own")
     path = Path(path).resolve()
     meta = {}
     try:
@@ -166,6 +170,18 @@ def read_chat_template(path: Path) -> str:
         found.append(bytes(m[pos + 8:pos + 8 + size]).decode("utf-8", "replace")); return True
     _walk_metadata(path, visit)
     return found[0] if found else ""
+
+
+def read_projector_abilities(path: Path) -> dict:
+    """What a multimodal projector file says it can encode: ``{"vision": bool, "audio": bool}``. A file that says nothing
+    (the projector of a speech-only model, whose codec is not an encoder) gives both False. Raises ValueError for unreadable files."""
+    found = {"vision": False, "audio": False}
+    keys = {"clip.has_vision_encoder": "vision", "clip.has_audio_encoder": "audio"}
+    def visit(key, kind, m, pos):
+        if key in keys and kind == 7: found[keys[key]] = bool(struct.unpack_from("<?", m, pos)[0])
+        return False
+    _walk_metadata(Path(path), visit)
+    return found
 
 
 # ---- sampling defaults --------------------------------------------------------------------------------------------

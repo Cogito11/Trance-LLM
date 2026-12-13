@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import APP_VERSION
+from .capabilities import pick_projector
 from .gguf import SPLIT_PART, helper_kind
 
 HUB = "https://huggingface.co"
@@ -111,12 +112,19 @@ class RepoFile:
 
 @dataclass
 class Variant:
-    """One downloadable choice: usually a single .gguf file, or all the parts of a split model together."""
+    """One downloadable choice: usually a single .gguf file, or all the parts of a split model together.
+
+    ``companions`` is the multimodal projector (``mmproj-*.gguf``) that lets the model see pictures or speak. It is not
+    part of the model, so the row does not count it as a part, but it is downloaded, checked and resumed with it.
+    """
     label: str                      # the quantization ("Q4_K_M"), or the file name when there is none to read
     files: list[RepoFile]
+    companions: list[RepoFile] = field(default_factory=list)
 
     @property
-    def size(self) -> int: return sum(f.size for f in self.files)
+    def all_files(self) -> list[RepoFile]: return [*self.files, *self.companions]
+    @property
+    def size(self) -> int: return sum(f.size for f in self.all_files)
     @property
     def key(self) -> str: return self.files[0].path
 
@@ -337,11 +345,17 @@ def variants(files: list[RepoFile]) -> list[Variant]:
     """Group a repository's .gguf files into downloadable choices, smallest first.
 
     Split models (``name-00001-of-00003.gguf``) become one choice with all their parts. Companion files that are not
-    models by themselves (see ``gguf.helper_kind``: projectors, MTP drafters, importance matrices) are left out.
+    models by themselves (see ``gguf.helper_kind``: MTP drafters, importance matrices) are left out. A multimodal
+    projector is not a choice either, but the one that belongs to a model (see ``capabilities.pick_projector``) is
+    attached to its choice, because without it the model cannot see or speak.
     """
     groups: dict[tuple[str, str], list[RepoFile]] = {}
+    projectors: dict[str, dict[str, RepoFile]] = {}          # folder -> file name -> file
     for file in files:
         name = Path(file.path).name
+        if name.lower().endswith(".gguf") and helper_kind(file.path) == "projector":
+            projectors.setdefault(str(Path(file.path).parent), {})[name] = file
+            continue
         if not name.lower().endswith(".gguf") or helper_kind(file.path): continue
         shard = SPLIT_PART.match(name)
         base = shard["stem"] + shard["ext"] if shard else name
@@ -351,8 +365,10 @@ def variants(files: list[RepoFile]) -> list[Variant]:
         parts.sort(key=lambda f: f.path)
         shard = SPLIT_PART.match(Path(parts[0].path).name)
         if shard and len(parts) != int(shard["count"]): continue        # an incomplete set cannot be loaded
-        result.append(Variant(quantization(base) or Path(base).stem, parts))
-    return sorted(result, key=lambda v: (v.size, v.label))
+        beside = projectors.get(_folder, {})
+        chosen = pick_projector(parts[0].path.rsplit("/", 1)[-1], sorted(beside))
+        result.append(Variant(quantization(base) or Path(base).stem, parts, [beside[chosen]] if chosen else []))
+    return sorted(result, key=lambda v: (sum(f.size for f in v.files), v.label))       # by the model itself: a shared projector must not reorder the quantizations
 
 
 # --- downloading --------------------------------------------------------------------------------------------------
@@ -374,7 +390,7 @@ def _is_complete(target: Path, file: RepoFile) -> bool:
 def local_state(repo_id: str, variant: Variant, root: Path) -> tuple[str, int]:
     """("done" | "partial" | "none", bytes already on disk) for a variant, so the button can say Download, Resume or Downloaded."""
     have, complete = 0, True
-    for file in variant.files:
+    for file in variant.all_files:
         target = destination(root, repo_id, file)
         if _is_complete(target, file):
             have += target.stat().st_size; continue
@@ -391,7 +407,7 @@ def download(repo_id: str, variant: Variant, root: Path, progress: Callable[[int
 
     ``progress(done, total)`` is called as bytes arrive. Raises DownloadCancelled (partial files are kept) or HubError.
     """
-    targets = [(file, destination(root, repo_id, file)) for file in variant.files]
+    targets = [(file, destination(root, repo_id, file)) for file in variant.all_files]
     total = variant.size
     remaining = sum(f.size - (t.with_name(t.name + ".part").stat().st_size if t.with_name(t.name + ".part").is_file() else 0)
                     for f, t in targets if not _is_complete(t, f))

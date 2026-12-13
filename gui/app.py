@@ -15,13 +15,19 @@ import uuid
 import tempfile
 
 from PySide6.QtCore import Qt, QTimer, QLockFile, QPoint
-from PySide6.QtGui import QFont, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut, QTextCursor
+from PySide6.QtGui import QFont, QDesktopServices, QGuiApplication, QIcon, QImage, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame,
     QLabel, QPushButton, QComboBox, QListWidgetItem, QStackedWidget, QDoubleSpinBox,
     QSpinBox, QScrollArea, QFileDialog, QPlainTextEdit, QProgressBar, QSplitter, QMessageBox,
     QMenu, QLineEdit, QListWidget, QGridLayout, QSizePolicy, QLayout)
 
+import base64
+import shutil
+
+from . import capabilities, media
+from .attachments import MAX_PICTURES, load_picture
+from .audio import AudioPlayback
 from .backends.llama_server import NO_RUNTIME
 from .backends.router import BackendRouter, backend_kind
 from .gguf import (GENERIC_SAMPLING, default_context, default_model_folders, discover_gguf, model_sampling_defaults, read_chat_template, read_gguf_info,
@@ -39,7 +45,7 @@ from .runtimes import RuntimeManager, discover as discover_release
 from . import APP_NAME, hardware
 from .storage import ROOT, STATE, atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
-from .widgets import (Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
+from .widgets import (AttachmentStrip, IMAGE_EXTENSIONS, LineIconButton, rounded_thumbnail, Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
                       LinkedSlider, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
@@ -157,6 +163,10 @@ class MainWindow(QMainWindow):
         self._loading_model = ""        # the model being loaded right now, or ""
         self._runtime_model = ""        # the GGUF model waiting for a llama.cpp runtime to finish installing
         self.models = []
+        self.audio = AudioPlayback(self)          # plays the speech a model produced (see gui/audio.py)
+        self.audio.fell_back.connect(lambda why: self.statusBar().showMessage(f"{why}, so the clip opened in your default audio player instead"))
+        self.pending_images = []                  # pictures attached to the message being written: {"file", "name", "width", "height", "thumb"}
+        self._draft_images = {}                   # the same, put away for each chat that is not open
         self.runtimes = RuntimeManager(self.state_dir, lambda: self.preferences.get("llama_server_path", ""), self._set_llama_path, self,
                                        get_active=lambda: self.preferences.get("llama_runtime", ""), set_active=self._set_llama_runtime,
                                        discover=discover_release, get_latest=lambda: self.preferences.get("runtime_latest"), set_latest=self._set_runtime_latest,
@@ -166,7 +176,8 @@ class MainWindow(QMainWindow):
         self.engine.started.connect(self._generation_started)
         self.engine.finished.connect(self._finished)
         self.engine.failed.connect(self._failed)
-        self.engine.state_changed.connect(self.statusBar().showMessage)
+        self.engine.state_changed.connect(self._engine_state)
+        self.engine.audio.connect(self._audio_ready)
         self.engine.ready.connect(self._engine_ready)
         self.engine.loaded.connect(self._model_loaded)
         self.engine.thinking.connect(self._thinking_delta)
@@ -281,7 +292,7 @@ class MainWindow(QMainWindow):
         self.documentation=Documentation();self.pages.addWidget(self.documentation)
         self.settings_page = SettingsPage(self._theme_name); self.pages.addWidget(self.settings_page)
         self.settings_page.theme_selected.connect(self._set_theme)
-        self.settings_page.default_model_selected.connect(self._set_default_model)
+        self.settings_page.default_model_requested.connect(self._choose_default_model)
         self.runtimes_page = RuntimesPage(self.runtimes, self.engine.trance.binary, engine_bundled=FROZEN); self.pages.addWidget(self.runtimes_page)
         self.engine.trance.ready.connect(self.runtimes_page.engine_card.set_gpu)
         self.my_models_page = MyModelsPage(); self.pages.addWidget(self.my_models_page)                       # page 7
@@ -337,6 +348,15 @@ class MainWindow(QMainWindow):
         self.seed.valueChanged.connect(lambda _v: self._sampling_save.start(600))
         self.context_spin = NoWheelSpinBox(); self.context_spin.setSingleStep(256); self.context_spin.setGroupSeparatorShown(True); self.context_spin.setKeyboardTracking(False)
         self.think_combo = NoWheelComboBox(); self.think_combo.activated.connect(self._think_combo_picked)
+        self.voice_combo = NoWheelComboBox(); self.voice_combo.activated.connect(self._voice_picked)
+        # Speech options beyond the voice. Each model keeps its own; a model that lacks one rejects it with a message that is shown on the reply.
+        self.reference_button = DropdownButton(); self.reference_button.clicked.connect(self._reference_menu)
+        self.reference_text = QLineEdit(); self.reference_text.setPlaceholderText("What the clip says"); self.reference_text.editingFinished.connect(self._speech_edited)
+        self.language_combo = NoWheelComboBox(); self.language_combo.setEditable(True); self.language_combo.lineEdit().setPlaceholderText("Auto")
+        for code in ("", "en", "zh", "de", "es", "fr", "it", "ja", "ko", "pt", "ru"): self.language_combo.addItem(code or "Auto", code)
+        self.language_combo.activated.connect(self._speech_edited); self.language_combo.lineEdit().editingFinished.connect(self._speech_edited)
+        self.speed_spin = NoWheelDoubleSpinBox(); self.speed_spin.setRange(.25, 4.0); self.speed_spin.setSingleStep(.05); self.speed_spin.setDecimals(2); self.speed_spin.setValue(1.0)
+        self.speed_spin.valueChanged.connect(lambda _v: self._speech_edited())
         self.top_k_slider = LinkedSlider.scaled(self.top_k, 0, 200, 1)
         self.temperature_slider = LinkedSlider.scaled(self.temperature, .05, 2, 100); self.top_p_slider = LinkedSlider.scaled(self.top_p, .01, 1, 100)
         self.context_slider = LinkedSlider(self.context_spin, to_pos=lambda v: 0, to_value=lambda p: 0, maximum=1)
@@ -360,6 +380,13 @@ class MainWindow(QMainWindow):
         heading("OUTPUT")
         row("Max tokens", self.max_tokens, "Caps the reply length. No limit lets the model finish its answer, up to what its context window holds.")
         row("Thinking", self.think_combo, "Lets a model that supports it reason before it answers. The reasoning is shown in a fold above the reply.")
+        # The speech section is only there for a model that can speak, so the panel stays as short as it was for every other model.
+        self.speech_heading = QWidget(); line = QHBoxLayout(self.speech_heading); line.setContentsMargins(0,6,0,0); line.addWidget(label("SPEECH","eyebrow")); settings.addWidget(self.speech_heading)
+        row("Voice", self.voice_combo, "The voice a model that can speak uses for its audio replies, from the voices that model offers. Each model remembers its own.")
+        row("Reference voice", self.reference_button, "A short recording (wav or mp3) of a voice to copy. Only models that can clone a voice use it, and some need one. It replaces the predefined voice.")
+        row("Reference text", self.reference_text, "What is said in the reference clip. Some models (such as Qwen3-TTS) clone more closely with it.")
+        row("Language", self.language_combo, "The language of the text, as a code such as en, de or zh. Auto leaves it to the model. Not every model uses it.")
+        row("Speed", self.speed_spin, "How fast the voice speaks, relative to the model's own pace (1 is normal). Only some models can change it; the others say so.")
         heading("MODEL")
         row("Context", self.context_spin, "How much the model can keep in mind at once, conversation and reply together. Larger windows use more memory. Takes effect when the model reloads.", self.context_slider)
         self.context_note = label("","parameterDescription"); self.context_note.setWordWrap(True); settings.addWidget(self.context_note)
@@ -378,6 +405,7 @@ class MainWindow(QMainWindow):
     # context window, which only takes effect when the model is reloaded.
 
     DEFAULT_HELP = "Hover or select a setting to see what it does."
+    SPEECH_ROWS = ("Voice", "Reference voice", "Reference text", "Language", "Speed")
     CONTEXT_MIN = 2048
 
     def _show_setting_help(self, text):
@@ -396,7 +424,9 @@ class MainWindow(QMainWindow):
         """Tell the llama.cpp backend which context window to start this model with."""
         key, info = self._gguf_info(path)
         llama = getattr(self.engine, "llama", None)
-        if llama is not None: llama.contexts[key] = self._chosen_context(key, (info or {}).get("context_length") or 0)
+        if llama is not None:
+            llama.contexts[key] = self._chosen_context(key, (info or {}).get("context_length") or 0)
+            llama.projectors[key] = (info or {}).get("projector", "")          # the file that lets the model see pictures or speak, if one sits beside it
 
     def _sampling_widgets(self):
         return {"temperature": self.temperature, "top_p": self.top_p, "top_k": self.top_k}
@@ -516,12 +546,21 @@ class MainWindow(QMainWindow):
         kind = getattr(self, "_model_kind", "")
         button = getattr(self, "think_button", None)
         thinking = bool(button is not None and button.isEnabled())
+        speaks = bool(self.abilities["audio_out"]) if hasattr(self, "engine") else False
         reasons = {"Context": "Trance models have a fixed context window." if kind == "trance" else "Load a model to set its context window.",
-                   "Thinking": (button.toolTip() if button is not None else "")}
-        applies = {"Context": kind == "gguf", "Thinking": thinking}
+                   "Thinking": (button.toolTip() if button is not None else ""),
+                   "Voice": "Load a model that can speak to choose its voice." if not self.active_model else "This model does not produce speech."}
+        cloning = bool(speaks and self._speech_settings().get("ref_file"))
+        for title in ("Reference voice", "Language", "Speed"): reasons[title] = reasons["Voice"]
+        reasons["Reference text"] = reasons["Voice"] if not speaks else "Choose a reference voice clip first."
+        if cloning: reasons["Voice"] = "A reference voice clip is in use. Remove it to pick a predefined voice."
+        applies = {"Context": kind == "gguf", "Thinking": thinking, "Voice": speaks and not cloning, "Reference voice": speaks, "Reference text": cloning,
+                   "Language": speaks, "Speed": speaks}
         for title, widget in self.setting_rows.items():
             fits = applies.get(title, True)
             widget.set_available(fits and idle, "" if fits else reasons.get(title, ""))
+        self.speech_heading.setVisible(speaks)
+        for title in self.SPEECH_ROWS: self.setting_rows[title].setVisible(speaks)
         self.reset_sampling.setEnabled(self.reset_sampling.isEnabled() and idle)
 
     # -- thinking, mirrored from the Think button under the message box
@@ -543,6 +582,239 @@ class MainWindow(QMainWindow):
         if not data: return
         if button.has_levels(): button.set_level(data); self._save_preferences()
         else: button.setChecked(data == "on")             # toggled saves the preference itself
+
+    # ---- pictures and speech ---------------------------------------------------------------------------------------
+    # What the loaded model can take in and put out decides which controls work: the attach button needs a model that reads
+    # pictures, the Voice switch and row need one that speaks. The answer comes from the running llama.cpp server (see
+    # gui/capabilities.py), so these controls follow the model that is actually loaded, not a guess from its file name.
+
+    @property
+    def abilities(self) -> dict:
+        """What the loaded model can do; a text-only record when none is loaded."""
+        return dict(self.engine.capabilities) if self.active_model else dict(capabilities.TEXT_ONLY)
+
+    def _abilities_of(self, info: dict) -> dict:
+        """What a listed model can do: the server's answer for the loaded model, the files' hints for the others."""
+        if info["path"] == self.active_model: return self.abilities
+        return capabilities.file_hints(info)
+
+    def _voice_key(self) -> str:
+        return str(Path(self.active_model).resolve()) if self.active_model else ""
+
+    def _update_media_controls(self):
+        """Bring the attach button, the Voice switch and the Voice setting in line with the loaded model."""
+        caps, model = self.abilities, self.active_model
+        if not model: attach, tip = False, "Attach pictures. Load a model that can read pictures first."
+        elif not caps["vision"]: attach, tip = False, "This model can\u2019t read pictures. Load a vision model (one with an mmproj file beside it) to attach them."
+        else: attach, tip = True, "Attach pictures (or paste or drop them into the message box)"
+        self.attach_button.setEnabled(attach); self.attach_button.setToolTip(tip)
+        if not attach and self.pending_images: self._clear_pictures()
+        # Voice: a model that writes and speaks gets a switch; a speech-only model always speaks; any other has nothing to switch
+        self.voice_button.blockSignals(True)
+        if not model: on, enabled, tip = False, False, "Have replies read out loud, for models that can speak. Load a model first."
+        elif not caps["audio_out"]: on, enabled, tip = False, False, "This model does not produce speech."
+        elif not caps["text_out"]: on, enabled, tip = True, False, "This model turns every message you send into speech."
+        else: on, enabled, tip = self.preferences.get("voice_reply", True) is not False, True, "Read replies out loud: the reply is written first, then spoken. The audio can be played or downloaded."
+        self.voice_button.setChecked(on); self.voice_button.setEnabled(enabled); self.voice_button.setToolTip(tip)
+        self.voice_button.setVisible(bool(model and caps["audio_out"]))      # only a model that can speak has anything to switch
+        self.voice_button.blockSignals(False)
+        self._fill_voices()
+        self._fill_speech_controls()
+        self._update_composer_hint()
+        self._update_settings_enabled()
+
+    def _fill_voices(self):
+        caps, combo = self.abilities, self.voice_combo
+        combo.blockSignals(True); combo.clear()
+        if not self.active_model or not caps["audio_out"]: combo.addItem("N/A", "")
+        elif caps["voices"]:
+            for voice in caps["voices"]: combo.addItem(voice.replace("_", " ").title(), voice)
+            saved = self._model_sampling.get(self._voice_key(), {}).get("voice")
+            combo.setCurrentIndex(max(0, combo.findData(saved)))
+        else: combo.addItem("Model default", "")
+        combo.blockSignals(False)
+
+    def _voice_picked(self, _index):
+        key = self._voice_key()
+        if key and self.voice_combo.currentData():
+            self._model_sampling.setdefault(key, {})["voice"] = self.voice_combo.currentData(); self._save_preferences()
+
+    def _voice_toggled(self, on):
+        if self.abilities["audio_out"] and self.abilities["text_out"]:
+            self.preferences = {**self.preferences, "voice_reply": bool(on)}; self._save_preferences()
+
+    # -- the speech options of the loaded model
+    MAX_REFERENCE_BYTES = 20 << 20
+
+    def _speech_settings(self) -> dict:
+        """The speech options saved for the loaded model: ``lang``, ``speed``, ``ref_file`` and ``ref_text`` (any may be missing)."""
+        saved = self._model_sampling.get(self._voice_key(), {}).get("speech") if self.active_model else None
+        return dict(saved) if isinstance(saved, dict) else {}
+
+    def _store_speech(self, **changes):
+        key = self._voice_key()
+        if not key: return
+        saved = self._speech_settings(); saved.update(changes)
+        saved = {k: v for k, v in saved.items() if v not in ("", None) and not (k == "speed" and abs(v - 1.0) < 1e-9)}      # only what differs from the default is kept
+        entry = self._model_sampling.setdefault(key, {})
+        if saved: entry["speech"] = saved
+        else: entry.pop("speech", None)
+        self._sampling_save.start(300)
+
+    def _fill_speech_controls(self):
+        """Show the saved speech options of the loaded model (or the defaults when none is loaded)."""
+        saved = self._speech_settings()
+        for widget in (self.reference_text, self.language_combo, self.speed_spin): widget.blockSignals(True)
+        self.reference_text.setText(saved.get("ref_text", "")); self.reference_text.setCursorPosition(0)      # show the start of a long transcript, not its end
+        index = self.language_combo.findData(saved.get("lang", ""))
+        if index >= 0: self.language_combo.setCurrentIndex(index)
+        else: self.language_combo.setEditText(saved["lang"])                     # a code that is not in the list is kept as typed
+        self.speed_spin.setValue(float(saved.get("speed", 1.0)))
+        for widget in (self.reference_text, self.language_combo, self.speed_spin): widget.blockSignals(False)
+        ref = saved.get("ref_file", "")
+        if not ref: self.reference_button.set_label("None", placeholder=True)
+        else: self.reference_button.set_label(Path(ref).name if Path(ref).is_file() else f"{Path(ref).name} (missing)")
+        self.reference_button.setToolTip(ref or "Choose a short recording of a voice to copy")
+
+    def _speech_edited(self, *_):
+        if not self.active_model or not self.abilities["audio_out"]: return
+        text = self.language_combo.currentText().strip()
+        self._store_speech(lang="" if text.lower() == "auto" else text, speed=round(self.speed_spin.value(), 2), ref_text=self.reference_text.text().strip())
+
+    def _reference_menu(self):
+        if not self.reference_button.isEnabled(): return
+        menu = QMenu(self)
+        menu.addAction("Choose a clip\u2026", self._choose_reference)
+        if self._speech_settings().get("ref_file"): menu.addAction("Remove the reference clip", self._clear_reference)
+        menu.exec(self.reference_button.mapToGlobal(self.reference_button.rect().bottomLeft()))
+
+    def _choose_reference(self):
+        start = self._speech_settings().get("ref_file") or str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a reference voice clip", start, "Audio (*.wav *.mp3);;All files (*)")
+        if not path: return
+        try: size = Path(path).stat().st_size
+        except OSError as error: self.statusBar().showMessage(f"Could not read that file: {error}"); return
+        if size > self.MAX_REFERENCE_BYTES: self.statusBar().showMessage("That clip is too large. Use a recording of 30 seconds or less"); return
+        self._store_speech(ref_file=str(Path(path).resolve()))
+        self._fill_speech_controls(); self._update_settings_enabled()
+
+    def _clear_reference(self):
+        self._store_speech(ref_file="", ref_text="")
+        self._fill_speech_controls(); self._update_settings_enabled()
+
+    def _speech_plan(self, caps: dict):
+        """How the next reply is spoken, for the backend: None for a plain text reply, else a dict with ``mode`` ("speak" | "reply"),
+        ``voice``, and whichever of ``lang``, ``speed``, ``speaker_ref_b64`` and ``speaker_ref_text`` are set for this model.
+        Raises ValueError (in words for the status bar) when the reference clip cannot be read."""
+        if not caps["audio_out"]: return None
+        if not caps["text_out"]: mode = "speak"                    # a speech-only model: the message itself is what it says
+        elif self.voice_button.isChecked(): mode = "reply"         # write the reply, then speak it
+        else: return None
+        saved = self._speech_settings()
+        plan = {"mode": mode, "voice": self.voice_combo.currentData() or ""}
+        if saved.get("lang"): plan["lang"] = saved["lang"]
+        if saved.get("speed"): plan["speed"] = saved["speed"]
+        if saved.get("ref_file"):
+            try: clip = Path(saved["ref_file"]).read_bytes()
+            except OSError as error: raise ValueError(f"Could not read the reference voice clip ({Path(saved['ref_file']).name}): {error.strerror or error}") from error
+            plan.update(speaker_ref_b64=base64.b64encode(clip).decode("ascii"), voice="", voice_label="cloned voice")      # a predefined voice cannot go with a reference
+            if saved.get("ref_text"): plan["speaker_ref_text"] = saved["ref_text"]
+        return plan
+
+    # -- pictures waiting in the message box
+    def _choose_pictures(self):
+        start = str(Path.home() / "Pictures") if (Path.home() / "Pictures").is_dir() else str(Path.home())
+        patterns = " ".join("*" + e for e in IMAGE_EXTENSIONS)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Attach pictures", start, f"Pictures ({patterns});;All files (*)")
+        if paths: self._attach_pictures(paths)
+
+    def _attach_pictures(self, sources):
+        """Add pictures (file paths, or images pasted from the clipboard) to the message being written."""
+        caps = self.abilities
+        if not self.active_model: self.statusBar().showMessage("Load a model that can read pictures first"); return
+        if not caps["vision"]:
+            self.statusBar().showMessage(f"{self._model_name(self.active_model)} can\u2019t read pictures. Load a vision model (one with an mmproj file beside it) to attach them"); return
+        for source in sources:
+            if len(self.pending_images) >= MAX_PICTURES:
+                self.statusBar().showMessage(f"At most {MAX_PICTURES} pictures can go with one message"); break
+            try:
+                picture = load_picture(source)
+                name = media.store(self.state_dir, picture["data"], picture["extension"])
+            except (ValueError, OSError) as error:
+                self.statusBar().showMessage(str(error)); continue
+            self.pending_images.append({"file": name, "name": picture["name"], "width": picture["width"], "height": picture["height"], "thumb": picture["image"]})
+        self._refresh_strip()
+        self.composer.setFocus()
+
+    def _remove_picture(self, index):
+        if 0 <= index < len(self.pending_images):
+            self.pending_images.pop(index); self._refresh_strip(); self._collect_media()
+
+    def _clear_pictures(self):
+        self.pending_images = []; self._refresh_strip()
+
+    def _refresh_strip(self):
+        self.attachment_strip.set_items([{"name": i["name"], "thumb": i["thumb"]} for i in self.pending_images])
+
+    def _expand_pictures(self, prompt: list, vision: bool):
+        """Turn the stored picture names in a prompt into what the model reads: ``image_url`` parts with the picture inline.
+        A model that cannot see gets the words only (a turn of just pictures reads "[picture]"). Returns (prompt, pictures left out)."""
+        out, left_out = [], 0
+        for turn in prompt:
+            names = turn.get("images")
+            if not names: out.append(turn); continue
+            if not vision:
+                left_out += len(names)
+                out.append({"role": turn["role"], "content": turn["content"] or "[picture]"}); continue
+            parts = [{"type": "image_url", "image_url": {"url": url}} for url in (media.data_url(self.state_dir, n) for n in names) if url]
+            if turn["content"]: parts.append({"type": "text", "text": turn["content"]})
+            out.append({"role": turn["role"], "content": parts or turn["content"]})
+        return out, left_out
+
+    def _media_in_use(self):
+        keep = {i["file"] for i in self.pending_images}
+        for images in self._draft_images.values(): keep |= {i["file"] for i in images}
+        chats = list(self.chats)
+        for extra in (self.current_chat, self.reply_chat):
+            if extra is not None and not any(extra is c for c in chats): chats.append(extra)
+        return chats, keep
+
+    def _collect_media(self):
+        """Delete pictures and speech files that no chat refers to any more (a deleted chat or message, a discarded temporary chat)."""
+        chats, keep = self._media_in_use()
+        media.collect_garbage(self.state_dir, chats, keep=keep)
+
+    def _engine_state(self, text):
+        self.statusBar().showMessage(text)
+        if text.startswith("Speaking\u2026") and self.operation == "chat":          # the reply's text is written: its audio is what is still coming
+            message = self._active_message()
+            if message is not None and not message.get("audio"): message["audio_pending"] = True; self._render_active()
+
+    def _audio_ready(self, payload):
+        """A spoken reply arrived: keep it as a file and attach it to the reply that is being written."""
+        message = self._active_message() if self.operation == "chat" else None
+        if message is None: return
+        data = payload.get("data") or b""
+        info = media.wav_info(data) or {}
+        try: name = media.store(self.state_dir, data, "wav")
+        except OSError as error:
+            message["speech_error"] = f"could not save the audio: {error}"; return
+        message["audio"] = {"file": name, "seconds": round(info.get("seconds", 0.0), 2), "voice": message.get("speech_voice", "")}
+        message.pop("audio_pending", None)
+
+    def _save_audio(self, index):
+        """Download: copy a reply's audio file to where the person chooses."""
+        chat = self.current_chat
+        if not chat or not 0 <= index < len(chat["messages"]): return
+        audio = chat["messages"][index].get("audio") or {}
+        source = media.path_of(self.state_dir, audio.get("file"))
+        if source is None: self.statusBar().showMessage("That audio file is no longer on disk"); return
+        stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", chat.get("title", "")).strip(" .-") or "speech"
+        path, _ = QFileDialog.getSaveFileName(self, "Save audio", f"{stem[:40]}.wav", "WAV audio (*.wav)")
+        if not path: return
+        try: shutil.copyfile(source, path)
+        except OSError as error: self.statusBar().showMessage(f"Could not save the audio: {error}"); return
+        self.statusBar().showMessage(f"Saved audio to {path}")
 
     def _apply_context(self):
         path = self.active_model; size = self.context_spin.value()
@@ -585,6 +857,8 @@ class MainWindow(QMainWindow):
         self.model_picker.picked.connect(self._load_model)
         self.model_picker.eject_requested.connect(self._eject_model)
         self.model_picker.browse_requested.connect(self._browse_model)
+        self.model_picker.default_picked.connect(self._set_default_model)
+        self.model_picker.browse_default_requested.connect(lambda: self._browse_model(load=False, make_default=True))
         self.model_picker.refresh_requested.connect(self.refresh_models)
         self.model_picker.closed.connect(self._picker_closed)
         self.runtime_prompt = RuntimePrompt(self); self.runtime_prompt.setGeometry(self.rect())
@@ -609,6 +883,7 @@ class MainWindow(QMainWindow):
         self.close_prompt.confirmed.connect(self._close_anyway)
         self.chat_content = QStackedWidget()
         self.transcript = Transcript(actions=True); self.chat_content.addWidget(self.transcript)
+        self.transcript.set_media(self.state_dir, self.audio)
         self.transcript.message_action.connect(self._message_action)
         temporary_empty = QWidget(); center = QVBoxLayout(temporary_empty); center.setContentsMargins(20,20,20,20)
         self.temporary_notice = label("Chat Not Saved to History. Cleared when you switch chats or close the app.","temporaryNotice")
@@ -627,7 +902,10 @@ class MainWindow(QMainWindow):
         self.composer_panel = QFrame(); self.composer_panel.setObjectName("composerPanel")
         panel = QVBoxLayout(self.composer_panel); panel.setContentsMargins(12,10,12,10); panel.setSpacing(6)
         self.composer = Composer(auto_size=True); self.composer.setObjectName("messageInput"); self.composer.setPlaceholderText("Enter a Message…")
-        self.composer.submitted.connect(self._send_chat); panel.addWidget(self.composer)
+        self.composer.submitted.connect(self._send_chat)
+        self.attachment_strip = AttachmentStrip(); self.attachment_strip.removed.connect(self._remove_picture)
+        self.composer.pictures_added.connect(self._attach_pictures)
+        panel.addWidget(self.attachment_strip); panel.addWidget(self.composer)
         self.response_controls = QWidget(); self.response_controls.setObjectName("responseControls")
         actions = QHBoxLayout(self.response_controls); actions.setContentsMargins(0,0,0,0); actions.setSpacing(6)
         self.send_button = SendStopButton(); self.send_button.clicked.connect(self._send_or_stop); actions.addWidget(self.send_button)   # "Send" until a reply is being written, then "Stop"
@@ -642,7 +920,15 @@ class MainWindow(QMainWindow):
         self.think_button.toggled.connect(lambda _on: self._sync_thinking_combo())      # Medium -> High does not toggle the button
         # Always on screen: the share of the model's context window the chat uses, with the exact count on hover.
         self.context_label = ShrinkableLabel("Context 0% Used"); self.context_label.setObjectName("composerHint"); self._engine_context = {}   # gives up width before the buttons do in a narrow window
-        footer.addWidget(self.think_button); footer.addWidget(self.context_label); footer.addStretch(1); footer.addWidget(self.model_button); footer.addWidget(self.response_controls); panel.addLayout(footer)
+        self.attach_button = LineIconButton("attach", 28); self.attach_button.setAccessibleName("Attach pictures"); self.attach_button.clicked.connect(self._choose_pictures)
+        self.voice_button = LineIconButton("speaker", 28); self.voice_button.setCheckable(True); self.voice_button.setAccessibleName("Read replies out loud")
+        self.voice_button.toggled.connect(self._voice_toggled)
+        # The three choices about the next reply sit together on the left. They cost the message box no minimum width: the buttons are
+        # small icons, the speaker is only there for a model that speaks, and the context counter gives way completely in a very narrow window.
+        self.context_label.MIN_WIDTH = 0
+        choices = QHBoxLayout(); choices.setSpacing(4); choices.setContentsMargins(0,0,0,0)
+        choices.addWidget(self.attach_button); choices.addWidget(self.think_button); choices.addWidget(self.voice_button)
+        footer.addLayout(choices); footer.addWidget(self.context_label); footer.addStretch(1); footer.addWidget(self.model_button); footer.addWidget(self.response_controls); panel.addLayout(footer)
         self.suggestion_row = QWidget(); self.suggestion_row.setObjectName("sidebarPanel"); self.suggestion_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row = QHBoxLayout(self.suggestion_row); row.setContentsMargins(0,0,0,0); row.setSpacing(8)
         box.addWidget(self.suggestion_row); box.addWidget(self.composer_panel)
@@ -814,6 +1100,10 @@ class MainWindow(QMainWindow):
             if "listed_path" not in kept and Path(saved) != Path(info["path"]): kept["listed_path"] = saved   # added through a link: the link is what is listed
             existing[info["path"]] = {**kept, **info}
         self.models = [m for m in existing.values() if Path(m["path"]).is_file()]
+        for info in self.models:
+            if info.get("kind") == "gguf":                     # the projector beside a model is what lets it see pictures or speak
+                found = capabilities.find_projector(info.get("listed_path") or info["path"])
+                info["projector"] = str(found) if found else ""
         for combo in (self.compare_a,self.compare_b):
             previous = combo.currentData(); combo.blockSignals(True); combo.clear(); combo.addItem("Choose a model…","")
             for info in self.models:
@@ -822,7 +1112,7 @@ class MainWindow(QMainWindow):
             if index < 1 and combo is not self.compare_b and self.models: index = 1
             combo.setCurrentIndex(max(0,index)); combo.blockSignals(False)
             combo.view().setMinimumWidth(combo.view().sizeHintForColumn(0) + 84)   # the closed box is narrow; the list shows full names
-        self.settings_page.set_models([(m["path"],model_label(m)) for m in self.models], self.preferences.get("default_model",""))
+        self._refresh_default_card()
         self._active_model_changed()
 
     @property
@@ -865,6 +1155,8 @@ class MainWindow(QMainWindow):
             if info.get("kind") == "gguf":
                 quant = f" {info['quantization']}" if info.get("quantization") else ""
                 details = f"GGUF{quant}  \u00b7  {human_size(info['size_bytes'])}  \u00b7  {info['context_length']:,} token context"
+                words = capabilities.describe(self._abilities_of(info))
+                if words: details += "  \u00b7  " + ", ".join(words)
                 entries.append({"path":info["path"],"title":info["title"],"details":details,"needs_runtime":missing})
             else:
                 details = f"Trance  \u00b7  {info['parameters']/1e6:.1f}M parameters  \u00b7  {info['context_length']:,} token context"
@@ -944,11 +1236,21 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Default model not found: {Path(path).name}"); return
         self._load_model(path, offer_runtime=False)
 
+    def _refresh_default_card(self):
+        self.settings_page.set_models([(m["path"],model_label(m)) for m in self.models], self.preferences.get("default_model",""))
+
+    def _choose_default_model(self):
+        """Settings asked to choose the launch default: show the model picker in its "choose a default" form."""
+        self._refresh_model_ui()
+        self.model_picker.open(mode="default", default=self.preferences.get("default_model",""))
+
     def _set_default_model(self, path):
         self.preferences["default_model"] = path
         self._save_preferences()
+        self._refresh_default_card()
+        self.statusBar().showMessage(f"Default model: {self._model_name(path)}" if path else "No default model: the app will start with nothing loaded")
 
-    def _browse_model(self, load=True):
+    def _browse_model(self, load=True, make_default=False):
         path, _ = QFileDialog.getOpenFileName(self,"Choose a model",str(ROOT/"models"),"Models (*.bin *.gguf);;Trance models (*.bin);;GGUF models (*.gguf)")
         if not path: return
         try:
@@ -959,6 +1261,7 @@ class MainWindow(QMainWindow):
                 self._save_preferences()
             else: info = model_info(Path(path))
             self.models.append(info); self.refresh_models()
+            if make_default: self._set_default_model(info["path"])      # choosing a file while picking the launch default makes it the default
             if load: self._load_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
         except (OSError,ValueError) as error: self.statusBar().showMessage(str(error))
 
@@ -1093,6 +1396,7 @@ class MainWindow(QMainWindow):
             context = (self._engine_context.get(path) if kind == "gguf" else 0) or (info["context_length"] if info else 0)
             self._apply_max_tokens(kind, context-1 if context else (131071 if kind=="gguf" else 1023))
         if hasattr(self,"think_button"): self._update_think_button()
+        if hasattr(self,"attach_button"): self._update_media_controls()
         if hasattr(self,"context_label"): self._update_context()
         self._refresh_model_ui()
         if hasattr(self,"my_models_page"): self._refresh_library()
@@ -1275,7 +1579,11 @@ class MainWindow(QMainWindow):
         if previous is not None:
             if text.strip(): self._drafts[previous] = text
             else: self._drafts.pop(previous, None)
+            if self.pending_images: self._draft_images[previous] = self.pending_images
+            else: self._draft_images.pop(previous, None)
         self._draft_chat_id = self.current_chat["id"] if self.current_chat else None
+        self.pending_images = self._draft_images.pop(self._draft_chat_id, []) if self._draft_chat_id else []
+        self._refresh_strip()
         self.composer.setPlainText(self._drafts.pop(self._draft_chat_id, "") if self._draft_chat_id else "")
         self.composer.moveCursor(QTextCursor.MoveOperation.End)
 
@@ -1287,7 +1595,8 @@ class MainWindow(QMainWindow):
 
     def _update_composer_hint(self):
         generating = self._busy and self.operation == "chat" and self.reply_chat is not None
-        if not generating: text = "Enter a Message\u2026"
+        caps = self.abilities
+        if not generating: text = "Enter the text to be spoken\u2026" if self.active_model and caps["audio_out"] and not caps["text_out"] else "Enter a Message\u2026"
         elif self._viewing_reply(): text = "Stop the response to send a message\u2026"
         else: text = f"Stop the response in \u201c{self._reply_title()}\u201d to send a message\u2026"
         self.composer.setPlaceholderText(text)
@@ -1314,6 +1623,7 @@ class MainWindow(QMainWindow):
         self._show_chat_content()
         self._update_context()
         self._show_page(0)
+        self._collect_media()
 
     # ---- the context counter -----------------------------------------------------------------------------------------
     # "Context 12% Used" sits under the message box at all times; hovering it gives the exact count.
@@ -1499,17 +1809,19 @@ class MainWindow(QMainWindow):
         if not self._save_chats():
             self.chats.insert(index,deleted)
             return
-        self._drafts.pop(chat_id, None)
+        self._drafts.pop(chat_id, None); self._draft_images.pop(chat_id, None)
         if self._draft_chat_id == chat_id: self._draft_chat_id = None
         if self.current_chat and self.current_chat["id"] == chat_id:
             if self.chats: self._select_chat(min(index,len(self.chats)-1),force=True)
             else: self._new_chat(force=True)
         else: self._refresh_chats()
+        self._collect_media()
 
     # ---- the buttons under a message: Edit, Branch, Delete, Regenerate and Generate response (Copy is handled by the transcript itself) --
 
     def _message_action(self, action, index):
         chat = self.current_chat
+        if action == "save_audio": self._save_audio(index); return           # copying a file out changes nothing, so it works while a reply is written
         if not chat or self._actions_locked(): return                   # in the chat a reply is being written into, these wait until it has finished
         messages = chat["messages"]
         if not 0 <= index < len(messages) or messages[index].get("role") not in ("user", "assistant"): return
@@ -1583,6 +1895,7 @@ class MainWindow(QMainWindow):
             messages.insert(index, removed); return
         self._update_context()
         self.transcript.render(messages); self._show_chat_content(); self._update_chat_actions()
+        self._collect_media()
 
     def _save_temporary_chat(self):
         """Turn the open temporary chat into a normal chat: it joins the history and the sidebar."""
@@ -1667,17 +1980,36 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(note)
             return
         text = self.composer.toPlainText().strip(); model = self.active_model
-        if not text: return
+        pictures = list(self.pending_images)
+        if not text and not pictures: return
         if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
-        prompt = prompt_messages(self.current_chat["messages"], text)
+        caps = self.abilities
+        if pictures and not caps["vision"]:
+            self.statusBar().showMessage(f"{self._model_name(model)} can\u2019t read pictures. Remove them or load a vision model"); return
+        if not text and not caps["text_out"]:
+            self.statusBar().showMessage("Type the text you want this model to speak"); return
+        prompt, left_out = self._expand_pictures(prompt_messages(self.current_chat["messages"], text, [i["file"] for i in pictures]), caps["vision"])
         self.current_chat["model"]=model
         settings = self._generation_settings(model)
-        self.current_chat["messages"].extend([{"role":"user","content":text}, {"role":"assistant","content":"","status":"generating","token_limit":settings["max_new_tokens"],"model_name":self._model_name(model)}])
-        if self.current_chat["title"]=="New conversation": self.current_chat["title"]=" ".join(text.split())[:45]
+        try: plan = self._speech_plan(caps)
+        except ValueError as error: self.statusBar().showMessage(str(error)); self._fill_speech_controls(); return        # the button then shows the clip as missing
+        if plan: settings["speech"] = plan
+        user = {"role":"user","content":text}
+        if pictures: user["images"] = [{k: i[k] for k in ("file", "name", "width", "height")} for i in pictures]
+        reply = self._new_reply(model, settings, plan)
+        if left_out: reply["pictures_left_out"] = left_out
+        self.current_chat["messages"].extend([user, reply])
+        if self.current_chat["title"]=="New conversation": self.current_chat["title"]=" ".join(text.split())[:45] or "Picture chat"
         if not self.current_chat.get("temporary") and not any(c["id"]==self.current_chat["id"] for c in self.chats):
             self.chats.insert(0,self.current_chat)
-        self.composer.clear(); self._drafts.pop(self.current_chat["id"], None)
+        self.composer.clear(); self._drafts.pop(self.current_chat["id"], None); self._clear_pictures()
         self._run_reply(model, prompt, settings)
+
+    def _new_reply(self, model, settings, plan):
+        """The empty reply that is written into while the model works."""
+        reply = {"role":"assistant","content":"","status":"generating","token_limit":settings["max_new_tokens"],"model_name":self._model_name(model)}
+        if plan: reply["speech_mode"], reply["speech_voice"] = plan["mode"], plan.get("voice_label") or plan["voice"]
+        return reply
 
     def _run_reply(self, model, prompt, settings):
         """Start the reply that was just added (as the last, \"generating\" message) to the open chat."""
@@ -1701,15 +2033,23 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage({"chat": "Stop the current response first", "load": "Wait for the model to finish loading"}.get(self.operation, "Wait for the current task to finish")); return
         if not messages or index != len(messages) - 1: return                          # only the end of the chat can be answered again
         asked = index - 1 if messages[index].get("role") == "assistant" else index
-        if asked < 0 or messages[asked].get("role") != "user" or not str(messages[asked].get("content", "")).strip(): return
+        if asked < 0 or messages[asked].get("role") != "user" or not (str(messages[asked].get("content", "")).strip() or messages[asked].get("images")): return
         model = self.active_model
         if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
-        text = messages[asked]["content"]
-        prompt = prompt_messages(messages[:asked], text)
+        text, caps = messages[asked].get("content", ""), self.abilities
+        names = [i["file"] for i in messages[asked].get("images") or [] if isinstance(i, dict) and "file" in i]
+        if not text.strip() and not caps["text_out"]: self.statusBar().showMessage("This model needs text to speak"); return
+        prompt, left_out = self._expand_pictures(prompt_messages(messages[:asked], text, names), caps["vision"])
         chat["model"] = model
         settings = self._generation_settings(model)
+        try: plan = self._speech_plan(caps)
+        except ValueError as error: self.statusBar().showMessage(str(error)); self._fill_speech_controls(); return        # the button then shows the clip as missing
+        if plan: settings["speech"] = plan
         del messages[asked + 1:]                                                       # the reply being replaced, if there is one
-        messages.append({"role":"assistant","content":"","status":"generating","token_limit":settings["max_new_tokens"],"model_name":self._model_name(model)})
+        reply = self._new_reply(model, settings, plan)
+        if left_out: reply["pictures_left_out"] = left_out
+        messages.append(reply)
+        self._collect_media()                                                          # the audio of the reply that was thrown away
         self._run_reply(model, prompt, settings)
 
     def _start_compare(self):
@@ -1791,6 +2131,16 @@ class MainWindow(QMainWindow):
             self._note_context_window(event)
             if self.operation=="chat": self._update_context()
         message["note"]=(f"{speed:,.1f} tok/s · " if speed else "")+f"{tokens:,} tokens · {elapsed:.1f}s" + (" · stopped" if reason=="cancelled" else (" · response limit reached" if message.get("token_limit") else " · context window full") if reason=="length" else "")
+        message.pop("audio_pending", None)
+        if message.get("speech_mode")=="speak":                 # a speech-only model: there are no tokens to count, only audio
+            audio=message.get("audio")
+            message["note"]=(f"{audio['seconds']:.1f}s of audio · generated in {event.get('speech_seconds',0):.1f}s" if audio else "") + (" · stopped" if reason=="cancelled" else "")
+            message["note"]=message["note"].lstrip(" ·")
+        elif message.get("audio"): message["note"]+=f" · {message['audio']['seconds']:.1f}s of audio"
+        if message.get("pictures_left_out"):
+            n=message["pictures_left_out"]; message["note"]+=f" · {n} picture{'s' if n!=1 else ''} left out (this model can\u2019t read pictures)"
+        speech_error=event.get("speech_error") or message.get("speech_error")
+        if speech_error: message["speech_error"]=speech_error; message["note"]+=f" · could not speak this reply: {speech_error}"
         self._render_active()
         away = self.reply_chat if self.operation=="chat" and not self._viewing_reply() else None      # the reply was for a chat that is not the open one
         if self.operation=="chat": self._save_chats()
@@ -1805,7 +2155,7 @@ class MainWindow(QMainWindow):
     def _failed(self,error):
         message=self._active_message()
         if message is not None:
-            message.update(status="failed",note=error); self._render_active()
+            message.pop("audio_pending", None); message.update(status="failed",note=error); self._render_active()
             if self.operation=="chat": self._save_chats()
             else: self._save_comparison()
         self.operation=None; self._loading_model=""; self._set_busy(False); self._engine_error=True; self._update_status(); self.statusBar().showMessage(error)

@@ -70,22 +70,25 @@ class SidebarTests(WindowCase):
         """Which rows are usable right now."""
         return {title: row.field.isEnabled() for title, row in w.setting_rows.items()}
 
-    def test_every_setting_is_always_shown_and_only_the_ones_that_do_not_apply_are_dimmed(self):
+    def test_every_setting_is_shown_and_only_the_ones_that_do_not_apply_are_dimmed(self):   # the speech section is shown only for a model that can speak
         w = self.window()
-        every = ["Temperature", "Top P", "Top K", "Seed", "Max tokens", "Thinking", "Context"]
+        SPEECH = ["Voice", "Reference voice", "Reference text", "Language", "Speed"]
+        every = ["Temperature", "Top P", "Top K", "Seed", "Max tokens", "Thinking", *SPEECH, "Context"]
         self.assertEqual(list(w.setting_rows), every)
+        self.assertFalse(w.speech_heading.isVisibleTo(w) or any(w.setting_rows[t].isVisibleTo(w) for t in SPEECH))      # a model that cannot speak is not shown speech options
         for state in ("none", "trance", "gguf"):
             if state == "trance": self.load(w, self.trance[0]["path"])
             if state == "gguf": self.load(w, self.oss["path"])
-            self.assertTrue(all(row.isVisibleTo(w.settings) for row in w.setting_rows.values()), state)
+            self.assertEqual({t for t, row in w.setting_rows.items() if row.isVisibleTo(w.settings)}, set(every) - set(SPEECH), state)      # all shown but the speech section, which only a model that speaks gets
             self.assertTrue(w.apply_context.isVisibleTo(w.settings))
-            if state == "gguf": self.assertTrue(all(self.enabled(w).values()))
-            else: self.assertEqual({t for t, on in self.enabled(w).items() if not on}, {"Thinking", "Context"})
+            if state == "gguf": self.assertEqual({t for t, on in self.enabled(w).items() if not on}, set(SPEECH))          # none of these models speaks
+            else: self.assertEqual({t for t, on in self.enabled(w).items() if not on}, {"Thinking", *SPEECH, "Context"})
             if state == "trance": self.assertIn("fixed context window", w.setting_rows["Context"].toolTip())
             if state == "none": self.assertIn("Load a model", w.setting_rows["Context"].toolTip())
         self.load(w, self.gguf[0]["path"])                                         # a model with no thinking mode dims only Thinking
-        self.assertEqual({t for t, on in self.enabled(w).items() if not on}, {"Thinking"})
+        self.assertEqual({t for t, on in self.enabled(w).items() if not on}, {"Thinking", "Voice", "Reference voice", "Reference text", "Language", "Speed"})
         self.assertIn("does not have a thinking mode", w.setting_rows["Thinking"].toolTip())
+        self.assertIn("does not produce speech", w.setting_rows["Voice"].toolTip())
 
     def test_the_panel_names_the_model_its_values_belong_to(self):
         w = self.window()
@@ -176,7 +179,8 @@ class SidebarTests(WindowCase):
         w._set_busy(True)
         self.assertFalse(w.apply_context.isEnabled() or any(self.enabled(w).values()) or w.reset_sampling.isEnabled())
         self.assertNotIn("Not available", w.setting_rows["Temperature"].toolTip())     # busy is not "does not apply"
-        w._set_busy(False); self.assertTrue(w.apply_context.isEnabled() and all(self.enabled(w).values()))
+        w._set_busy(False); self.assertTrue(w.apply_context.isEnabled())
+        self.assertEqual({t for t, on in self.enabled(w).items() if not on}, {"Voice", "Reference voice", "Reference text", "Language", "Speed"})   # unlocked again; speech never applied to this model
 
     def test_thinking_in_the_panel_and_under_the_message_box_are_one_setting(self):
         w = self.window(); self.load(w, self.oss["path"])

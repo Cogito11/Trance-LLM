@@ -1,15 +1,36 @@
 """A tiny OpenAI-compatible chat server for tests (streams chunked SSE like llama-server)."""
 from __future__ import annotations
 
+import io
 import json
+import os
+import math
+import struct
 import threading
 import time
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def make_wav(seconds: float, rate: int = 24000, tone: float = 440.0) -> bytes:
+    """A short 16-bit mono WAV of a quiet sine tone, standing in for what a speech model returns."""
+    frames = b"".join(struct.pack("<h", int(6000 * math.sin(2 * math.pi * tone * n / rate))) for n in range(int(seconds * rate)))
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(frames)
+    return out.getvalue()
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     token = None
+    inputs = None              # e.g. ["text", "image"]; None = an older server that does not report modalities
+    outputs = None             # e.g. ["text", "audio"], or ["audio"] for a speech-only model
+    voices: list = []
+    speech_delay = 0.0
+    needs_ref = False          # like Pocket TTS: produces nothing useful without a speaker reference clip
+    speed_ok = True            # models that cannot change pace reject a speed other than 1
+    frame_chars = 400          # a model stops after a fixed number of audio frames, silently: here, after this many characters
     pieces = ["Hello", " from", " the", " fake", " server", "."]
     delay = 0.0
     seen: list = []
@@ -23,6 +44,30 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body)))
         self.end_headers(); self.wfile.write(body)
 
+    def _speech(self, body):
+        if "audio" not in (self.outputs or []):
+            return self._json(400, {"error": {"message": "this model cannot generate audio"}})
+        if self.voices and body.get("voice") and body["voice"] not in self.voices:
+            return self._json(400, {"error": {"message": f"unknown voice '{body['voice']}'"}})
+        if body.get("voice") and body.get("speaker_ref_b64"):
+            return self._json(400, {"error": {"message": "a predefined voice cannot be combined with speaker_ref"}})
+        if self.needs_ref and not body.get("speaker_ref_b64"):
+            return self._json(400, {"error": {"message": "this model needs a speaker reference clip"}})
+        if body.get("speed") not in (None, 1, 1.0) and not self.speed_ok:
+            return self._json(400, {"error": {"message": "this model does not support speed"}})
+        log = os.environ.get("FAKE_SPEECH_LOG")
+        if log:                                                      # one JSON line per request, for tests that run the server in another process
+            with open(log, "a") as out:
+                out.write(json.dumps({"input": body.get("input"), "voice": body.get("voice"), "lang": body.get("lang"), "speed": body.get("speed"),
+                                      "ref": bool(body.get("speaker_ref_b64")), "ref_len": len(body.get("speaker_ref_b64") or ""), "ref_text": body.get("speaker_ref_text")}) + "\n")
+        time.sleep(self.speech_delay)
+        wav = make_wav(max(0.6, 0.06 * len(str(body.get("input", ""))[:self.frame_chars])))
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/wav"); self.send_header("Content-Length", str(len(wav)))
+        self.end_headers()
+        try: self.wfile.write(wav)
+        except (BrokenPipeError, ConnectionResetError): pass
+
     def _chunk(self, text: str):
         data = text.encode()
         self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n"); self.wfile.flush()
@@ -30,15 +75,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self._json(200, {"status": "ok"})
+        if self.path in ("/v1/models", "/props") and self.token and self.headers.get("Authorization") != f"Bearer {self.token}":
+            return self._json(401, {"error": {"message": "Invalid API Key"}})
         if self.path == "/v1/models":
-            return self._json(200, {"data": [{"id": "fake-model"}]})
+            entry = {"id": "fake-model"}
+            if self.inputs is not None: entry["architecture"] = {"input_modalities": self.inputs, "output_modalities": self.outputs or ["text"]}
+            return self._json(200, {"data": [entry]})
+        if self.path == "/props":
+            props = {"total_slots": 1, "modalities": {"vision": "image" in (self.inputs or [])}}
+            if self.voices: props["voices"] = self.voices
+            return self._json(200, props)
         self._json(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        type(self).seen.append({"headers": dict(self.headers), "body": body})
+        type(self).seen.append({"headers": dict(self.headers), "body": body, "path": self.path})
         if self.token and self.headers.get("Authorization") != f"Bearer {self.token}":
             return self._json(401, {"error": {"message": "Invalid API Key"}})
+        if self.path == "/v1/audio/speech":
+            return self._speech(body)
         if body.get("model") == "boom":
             return self._json(400, {"error": {"message": "context too long"}})
         self.send_response(200)
@@ -63,9 +118,11 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
-def start(token=None, delay=0.0, port=0):
+def start(token=None, delay=0.0, port=0, inputs=None, outputs=None, voices=(), speech_delay=0.0, needs_ref=False, speed_ok=True, frame_chars=400):
     """Start a server on a background thread; returns (server, port). Call server.shutdown() when done."""
-    handler = type("H", (Handler,), {"token": token, "delay": delay, "seen": []})
+    handler = type("H", (Handler,), {"token": token, "delay": delay, "seen": [], "inputs": inputs, "outputs": outputs,
+                                     "voices": list(voices), "speech_delay": speech_delay,
+                                     "needs_ref": needs_ref, "speed_ok": speed_ok, "frame_chars": frame_chars})
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

@@ -62,8 +62,12 @@ def chat_markdown(chat: dict) -> str:
         if thinking:
             quoted = "\n".join(f"> {line}".rstrip() for line in _close_fences(_demote_headings(thinking)).split("\n"))
             blocks.append(f"> **Reasoning**\n>\n{quoted}")
+        pictures = [str(i.get("name") or "picture") for i in message.get("images") or [] if isinstance(i, dict)]
+        if pictures: blocks.append("*" + (f"Picture: {pictures[0]}" if len(pictures) == 1 else f"{len(pictures)} pictures: " + ", ".join(pictures)) + "*")
         content = str(message.get("content") or "").strip("\n")
         if content.strip(): blocks.append(_close_fences(_demote_headings(content)))
+        audio = message.get("audio")
+        if isinstance(audio, dict): blocks.append(f"*Spoken reply, {float(audio.get('seconds') or 0):.1f} s of audio" + (f", voice: {audio['voice']}" if audio.get("voice") else "") + "*")
         outcome = "" if user else _outcome(message)
         if outcome: blocks.append(f"*{outcome}*")
     return "\n\n".join(blocks) + "\n"

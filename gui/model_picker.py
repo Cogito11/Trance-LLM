@@ -3,6 +3,11 @@
 It is drawn inside the main window (a dimmed backdrop and a centered card) rather than as a separate operating
 system dialog. The window owns the model list and does the loading; this widget only shows the choices and reports
 what was chosen.
+
+The same card is used twice. Opened from the message box it loads the model you pick ("load" mode). Opened from Settings
+it only chooses the model that loads at launch ("default" mode): there is a "None" row, the chosen model carries a
+"Default" badge instead of "Loaded", Eject is hidden (nothing is loaded or unloaded by choosing a default) and the list
+stays usable while a model is loading.
 """
 from __future__ import annotations
 
@@ -20,6 +25,8 @@ PATH_ROLE = Qt.ItemDataRole.UserRole
 DETAIL_ROLE = Qt.ItemDataRole.UserRole + 1
 LOADED_ROLE = Qt.ItemDataRole.UserRole + 2
 NEEDS_ROLE = Qt.ItemDataRole.UserRole + 3
+BADGE_ROLE = Qt.ItemDataRole.UserRole + 4          # the word on a badge other than "Loaded" ("Default" while choosing the default model)
+NONE_ENTRY = {"path": "", "title": "None", "details": "Start with no model loaded"}
 
 
 class ModelRowDelegate(QStyledItemDelegate):
@@ -39,14 +46,15 @@ class ModelRowDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         right = rect.right()
-        if index.data(LOADED_ROLE):
+        badge_text = "Loaded" if index.data(LOADED_ROLE) else (index.data(BADGE_ROLE) or "")
+        if badge_text:
             font = QFont(opt.font); font.setPixelSize(11); font.setWeight(QFont.Weight.DemiBold)
-            width = QFontMetrics(font).horizontalAdvance("Loaded") + 20
+            width = QFontMetrics(font).horizontalAdvance(badge_text) + 20
             badge = QRect(rect.right() - width + 1, rect.center().y() - 10, width, 20)
             wash = QColor(C["accent"]); wash.setAlphaF(0.16)
             painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(wash); painter.drawRoundedRect(badge, 10, 10)
             painter.setFont(font); painter.setPen(QColor(C["accent"]))
-            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, "Loaded")
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, badge_text)
             right = badge.left() - 12
         elif index.data(NEEDS_ROLE):                            # a GGUF model while no llama.cpp runtime is installed
             font = QFont(opt.font); font.setPixelSize(11); font.setWeight(QFont.Weight.DemiBold)
@@ -81,22 +89,28 @@ class _SearchField(QLineEdit):
 
 
 class ModelPicker(ModalOverlay):
-    picked = Signal(str)             # the path of the chosen model
+    picked = Signal(str)             # the path of the chosen model (load mode)
+    default_picked = Signal(str)     # the path of the model chosen to load at launch, "" for none (default mode)
     eject_requested = Signal()
     browse_requested = Signal()
+    browse_default_requested = Signal()
     refresh_requested = Signal()
 
     def __init__(self, parent):
         super().__init__(parent)
         self._entries: list[dict] = []
         self._loaded = ""
+        self._mode, self._default = "load", ""
+        self._can_eject, self._loading = False, False
         box = QVBoxLayout(self.card); box.setContentsMargins(22, 18, 22, 18); box.setSpacing(12)
         head = QHBoxLayout(); head.setSpacing(8)
         self.title = QLabel("Select a model"); self.title.setObjectName("modalTitle"); head.addWidget(self.title); head.addStretch(1)
+        self.subtitle = QLabel("Loaded by itself each time the app starts, so it is ready to chat straight away.")
+        self.subtitle.setObjectName("muted"); self.subtitle.setWordWrap(True); self.subtitle.hide()
         self.close_button = QPushButton("\u2715"); self.close_button.setObjectName("iconButton")
         self.close_button.setFixedSize(30, 30); self.close_button.setToolTip("Close"); self.close_button.setAccessibleName("Close")
         self.close_button.setCursor(Qt.CursorShape.PointingHandCursor); self.close_button.clicked.connect(self.dismiss)
-        head.addWidget(self.close_button); box.addLayout(head)
+        head.addWidget(self.close_button); box.addLayout(head); box.addWidget(self.subtitle)
         self.search = _SearchField(); self.search.setPlaceholderText("Search models"); self.search.setClearButtonEnabled(True)
         self.search.setAccessibleName("Search models")
         self.search.textChanged.connect(lambda _text: self._populate())
@@ -128,26 +142,44 @@ class ModelPicker(ModalOverlay):
 
         While a model is `loading` the list waits and the footer button offers to cancel the load instead of ejecting."""
         self._entries, self._loaded = list(entries), loaded
-        self.eject_button.setText("Cancel loading" if loading else "Eject")
-        self.eject_button.setToolTip("Stop loading this model" if loading else "Unload the loaded model and free its memory")
-        self.eject_button.setEnabled(loading or (bool(loaded) and can_eject))
+        self._can_eject, self._loading = can_eject, loading
+        self._sync_state()
+
+    def _sync_state(self):
+        """Draw the card for the current mode and the last state it was given (what is loaded, whether a load is running)."""
+        default = self._mode == "default"
+        loading = self._loading and not default      # choosing the launch default has nothing to do with the model that is loading
+        self.eject_button.setText("Cancel loading" if self._loading else "Eject")
+        self.eject_button.setToolTip("Stop loading this model" if self._loading else "Unload the loaded model and free its memory")
+        self.eject_button.setEnabled(self._loading or (bool(self._loaded) and self._can_eject))
+        self.eject_button.setVisible(not default)                # there is nothing to eject while choosing a default
+        self.subtitle.setVisible(default)
         self.list.setEnabled(not loading); self.search.setEnabled(not loading)
         if loading:                                  # the rows are custom-painted, so they would not look unavailable by themselves
             dim = QGraphicsOpacityEffect(self.list); dim.setOpacity(0.4); self.list.setGraphicsEffect(dim)
         else: self.list.setGraphicsEffect(None)
-        self.title.setText("Loading a model\u2026" if loading else "Select a model")
+        self.title.setText("Choose a default model" if default else "Loading a model\u2026" if loading else "Select a model")
         self._populate()
 
     def _populate(self):
         terms = self.search.text().casefold().split()
         self.list.clear()
-        for entry in sorted(self._entries, key=lambda e: e["path"] != self._loaded):          # stable: loaded first
+        default = self._mode == "default"
+        # Loading: the loaded model first. Choosing a default: "None", then the current default, then the rest.
+        first = self._default if default else self._loaded
+        entries = list(self._entries)
+        if default and self._default and not any(e["path"] == self._default for e in entries):      # a default whose file has gone stays visible, and replaceable
+            entries.append({"path": self._default, "title": Path(self._default).name, "details": "File not found. Choose another model, or None."})
+        rows = ([NONE_ENTRY] if default else []) + sorted(entries, key=lambda e: e["path"] != first)
+        for entry in rows:
             haystack = f"{entry['title']} {entry['details']} {Path(entry['path']).name}".casefold()
+            if entry is NONE_ENTRY: haystack += " no model empty nothing"
             if not all(term in haystack for term in terms): continue
             item = QListWidgetItem(entry["title"])
             item.setData(PATH_ROLE, entry["path"]); item.setData(DETAIL_ROLE, entry["details"])
-            item.setData(LOADED_ROLE, entry["path"] == self._loaded); item.setToolTip(entry["path"])
-            item.setData(NEEDS_ROLE, bool(entry.get("needs_runtime")))
+            item.setData(LOADED_ROLE, not default and entry["path"] == self._loaded); item.setToolTip(entry["path"] or "Start the app with no model loaded")
+            item.setData(BADGE_ROLE, "Default" if default and entry["path"] == self._default else "")
+            item.setData(NEEDS_ROLE, bool(entry.get("needs_runtime")) and not (default and entry["path"] == self._default))
             self.list.addItem(item)
         if self.list.count(): self.list.setCurrentRow(0)
         shown = self.list.count() > 0
@@ -169,16 +201,21 @@ class ModelPicker(ModalOverlay):
 
     def _pick(self, item):
         path = item.data(PATH_ROLE)
+        default = self._mode == "default"
         self.dismiss()
-        self.picked.emit(path)
+        (self.default_picked if default else self.picked).emit(path)
 
     def _browse(self):
+        default = self._mode == "default"
         self.dismiss()
-        self.browse_requested.emit()
+        (self.browse_default_requested if default else self.browse_requested).emit()
 
     # ---- showing and hiding
-    def open(self):
+    def open(self, mode: str = "load", default: str = ""):
+        """Show the card. ``mode="default"`` is for choosing the model that loads at launch; ``default`` is the current choice."""
+        assert mode in ("load", "default")
+        self._mode, self._default = mode, default
         self.search.clear()
-        self._populate()
+        self._sync_state()
         super().open()
         self.search.setFocus()

@@ -15,9 +15,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, QTimer, Signal
 
+import json
+
+from .. import capabilities, media
 from ..gguf import read_gguf_info
 from ..runtime import external_environment
+from ..speech_text import plain_speech_text, split_for_speech
 from .openai_stream import ChatStream, build_payload
+from .speech import SpeechRequest, build_speech_payload
 
 NO_RUNTIME = ("GGUF models need the llama.cpp runtime. Install it in More \u2192 Runtimes, "
               "or choose an existing llama-server there.")
@@ -29,13 +34,26 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def _get_json(port: int, path: str, token: str):
+    """GET a JSON document from the local server, or None if it is not there or not JSON (older servers lack some routes)."""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+        response = conn.getresponse()
+        body = response.read(1 << 20)
+        conn.close()
+        return json.loads(body) if response.status == 200 else None
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+
+
 class _HealthWaiter(QThread):
-    ready = Signal()
+    ready = Signal(object)          # what the model can do (see gui.capabilities)
     failed = Signal(str)
 
-    def __init__(self, port: int, timeout: float, parent=None):
+    def __init__(self, port: int, timeout: float, parent=None, *, token: str = "", projector: str = ""):
         super().__init__(parent)
-        self.port, self.timeout = port, timeout
+        self.port, self.timeout, self.token, self.projector = port, timeout, token, projector
         self._cancel = threading.Event()
 
     def cancel(self):
@@ -50,7 +68,10 @@ class _HealthWaiter(QThread):
                 status = conn.getresponse().status
                 conn.close()
                 if status == 200:
-                    self.ready.emit(); return
+                    # Ask the server what the model can do while we are off the window's thread. A server that does not
+                    # know these routes just gives a text-only model.
+                    found = capabilities.from_server(_get_json(self.port, "/v1/models", self.token), _get_json(self.port, "/props", self.token), self.projector)
+                    self.ready.emit(found); return
             except (OSError, http.client.HTTPException):
                 pass   # not listening yet, or still loading (503)
             self._cancel.wait(0.25)
@@ -68,12 +89,14 @@ class LlamaServerBackend(QObject):
     ready = Signal(str)
     loaded = Signal(dict)
     unloaded = Signal()
+    audio = Signal(dict)         # speech the model produced: {"data": WAV bytes, "content_type": str}
 
     def __init__(self, resolver, parent=None, *, context_cap: int = 8192, load_timeout: float = 900):
         super().__init__(parent)
         self._resolver = resolver            # () -> RuntimeInfo | None
         self.context_cap, self.load_timeout = context_cap, load_timeout
         self.contexts: dict[str, int] = {}   # the window each model should be started with (resolved path -> tokens); others get the cap
+        self.projectors: dict[str, str] = {} # the multimodal projector file to start each model with (resolved path -> file), for models that see or speak
         self.process: QProcess | None = None
         self._port = 0
         self._token = ""
@@ -87,6 +110,14 @@ class LlamaServerBackend(QObject):
         self._waiter: _HealthWaiter | None = None
         self._runtime_label = ""
         self._context = 0
+        self._caps = dict(capabilities.TEXT_ONLY)
+        self._speech: SpeechRequest | None = None
+        self._reply_text = ""
+        self._reply_info: dict = {}
+        self._speech_plan_now: dict = {}
+        self._speech_chunks: list[str] = []         # the text of an utterance, cut into pieces the model can say in one request
+        self._speech_clips: list[bytes] = []        # the audio of the pieces said so far
+        self._speech_elapsed = 0.0
 
     @property
     def busy(self) -> bool:
@@ -124,7 +155,7 @@ class LlamaServerBackend(QObject):
             QTimer.singleShot(0, lambda: self._fail(NO_RUNTIME)); return
         if self.running and self._model == model and self._phase == "idle" and not force:
             self._pending = None
-            self.loaded.emit({"model": model, "parameters": 0, "context_length": self._context})      # already in memory
+            self.loaded.emit({"model": model, "parameters": 0, "context_length": self._context, "capabilities": self._caps})      # already in memory
         else:
             self._start_server(info, model)
 
@@ -134,6 +165,9 @@ class LlamaServerBackend(QObject):
         if self._stream is not None and self._phase == "generating":
             self.state_changed.emit("Stopping response\u2026")
             self._stream.cancel()
+        elif self._speech is not None and self._phase == "speaking":
+            self.state_changed.emit("Stopping\u2026")
+            self._speech.cancel()
         else:                                   # still loading: abandon the server
             self._stop_process()
             self._finish({"reason": "cancelled", "generated_tokens": 0, "elapsed_seconds": 0})
@@ -148,6 +182,8 @@ class LlamaServerBackend(QObject):
         self._pending = None
         if self._stream is not None:
             self._stream.cancel(); self._stream.wait(2000)
+        if self._speech is not None:
+            self._speech.cancel(); self._speech.wait(2000)
         self._stop_process()
 
     # ---- server lifecycle
@@ -163,6 +199,9 @@ class LlamaServerBackend(QObject):
         self._context = self._context_for(model)
         args = ["-m", model, "--host", "127.0.0.1", "--port", str(self._port), "--api-key", self._token,
                 "-c", str(self._context), "-np", "1", "--no-webui"]
+        projector = self.projectors.get(model, "")
+        if projector and Path(projector).is_file(): args += ["--mmproj", projector]       # lets the model read pictures or speak
+        else: projector = ""
         proc = QProcess(self)
         proc.setProgram(str(info.path)); proc.setArguments(args); proc.setWorkingDirectory(str(info.path.parent))
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -176,23 +215,38 @@ class LlamaServerBackend(QObject):
         self._runtime_label = "llama.cpp " + " \u00b7 ".join(p for p in (info.version, info.flavor) if p)
         self.state_changed.emit("Loading model\u2026")
         proc.start()
-        self._waiter = _HealthWaiter(self._port, self.load_timeout, self)
-        self._waiter.ready.connect(lambda m=model: self._server_ready(m))
+        self._waiter = _HealthWaiter(self._port, self.load_timeout, self, token=self._token, projector=projector)
+        self._waiter.ready.connect(lambda caps, m=model: self._server_ready(m, caps))
         self._waiter.failed.connect(self._load_failed)
         self._waiter.start()
 
-    def _server_ready(self, model: str):
+    def _server_ready(self, model: str, caps: dict | None = None):
         if not self.busy or self._phase != "loading": return
         load_only = bool(self._pending.get("load_only"))
         self._model, self._phase = model, "idle"
+        self._caps = dict(caps or capabilities.TEXT_ONLY)
         if load_only: self._pending = None      # cleared first: listeners of `loaded` check `busy` to decide whether to allow eject
-        self.loaded.emit({"model": model, "parameters": 0, "context_length": self._context})
+        self.loaded.emit({"model": model, "parameters": 0, "context_length": self._context, "capabilities": self._caps})
         self.ready.emit(self._runtime_label.strip())
         if not load_only: self._request()
+
+    def _speech_plan(self) -> tuple[str, dict]:
+        """("speak" | "reply" | "", the voice settings): speak the message itself (a speech-only model), write a reply and then
+        speak it (a model that does both, with Voice reply on), or just write."""
+        plan = (self._pending or {}).get("settings", {}).get("speech")
+        if not isinstance(plan, dict) or plan.get("mode") not in ("speak", "reply"): return "", {}
+        return plan["mode"], plan
 
     def _request(self):
         pending = self._pending
         if pending is None: return
+        self._reply_text, self._reply_info = "", {}
+        mode, plan = self._speech_plan()
+        if mode == "speak":                       # a text-to-speech model: the last message is what it should say
+            last = next((m for m in reversed(pending["messages"]) if m.get("role") == "user"), {})
+            content = last.get("content")
+            text = content if isinstance(content, str) else " ".join(part.get("text", "") for part in content or [] if isinstance(part, dict))
+            self.started.emit({}); self._speak(text.strip(), plan); return
         self._phase = "preparing"
         self.state_changed.emit("Preparing context\u2026")
         payload = build_payload(Path(pending["model"]).name, pending["messages"], pending["settings"])
@@ -200,6 +254,7 @@ class LlamaServerBackend(QObject):
                             {"Authorization": f"Bearer {self._token}"}, parent=self)
         stream.started_stream.connect(self._stream_started)
         stream.delta.connect(self.delta)
+        stream.delta.connect(self._remember_delta)
         stream.thinking.connect(self.thinking)
         stream.done.connect(self._stream_done)
         stream.failed.connect(self._stream_failed)
@@ -211,9 +266,66 @@ class LlamaServerBackend(QObject):
         self.state_changed.emit("Generating\u2026")
         self.started.emit({})
 
+    def _remember_delta(self, text: str):
+        self._reply_text += text
+
     def _stream_done(self, info: dict):
         self._reap_stream()
-        self._finish({**info, "context_length": self._context})
+        info = {**info, "context_length": self._context}
+        mode, plan = self._speech_plan()
+        if mode == "reply" and info.get("reason") != "cancelled" and self._reply_text.strip():
+            self._reply_info = info                # the text is written; now it is spoken, and the reply finishes when the audio is ready
+            self._speak(self._reply_text, plan, written=True)
+        else:
+            self._finish(info)
+
+    # ---- speech
+    def _speak(self, text: str, plan: dict, *, written: bool = False):
+        """Say ``text``. A model's written reply (``written``) is first made plain, because Markdown marks are noise when
+        spoken; text typed for a speech model is said as typed. Long text goes out in pieces, because a speech model stops
+        after a fixed number of audio frames, and the pieces' audio is joined when the last one is back."""
+        chunks = split_for_speech(plain_speech_text(text) if written else text.strip())
+        self._speech_plan_now, self._speech_chunks, self._speech_clips, self._speech_elapsed = plan, chunks, [], 0.0
+        if not chunks:
+            self._speech_failed("There is nothing to say: the message has no text."); return
+        self._phase = "speaking"
+        self._speak_next()
+
+    def _speak_next(self):
+        index, total = len(self._speech_clips), len(self._speech_chunks)
+        self.state_changed.emit("Speaking\u2026" if total == 1 else f"Speaking\u2026 ({index + 1} of {total})")
+        payload = build_speech_payload(Path(self._pending["model"]).name, self._speech_chunks[index], self._speech_plan_now)
+        request = SpeechRequest(f"http://127.0.0.1:{self._port}/v1/audio/speech", payload, {"Authorization": f"Bearer {self._token}"}, parent=self)
+        request.done.connect(self._speech_done)
+        request.failed.connect(self._speech_failed)
+        self._speech = request
+        request.start()
+
+    def _reap_speech(self):
+        if self._speech is not None:
+            self._speech.wait(2000); self._speech = None
+
+    def _speech_done(self, result: dict):
+        self._reap_speech()
+        info = dict(self._reply_info)
+        if result.get("cancelled"):
+            self._finish({**info, "reason": "cancelled", "generated_tokens": info.get("generated_tokens", 0), "elapsed_seconds": info.get("elapsed_seconds", 0)}); return
+        self._speech_clips.append(result["data"]); self._speech_elapsed += result.get("elapsed_seconds", 0)
+        if len(self._speech_clips) < len(self._speech_chunks):
+            self._speak_next(); return
+        try: audio = media.join_wavs(self._speech_clips)
+        except ValueError as error:
+            self._speech_failed(str(error)); return
+        self.audio.emit({"data": audio, "content_type": result.get("content_type", "audio/wav")})
+        self._finish({"reason": "stop", "generated_tokens": 0, "elapsed_seconds": 0, **info, "speech_seconds": self._speech_elapsed})
+
+    def _speech_failed(self, message: str):
+        self._reap_speech()
+        if not self.running: message = self._server_message("The llama.cpp server stopped unexpectedly.")
+        if self._reply_info:                       # the reply was written; only its voice is missing, so the text is kept
+            self._finish({**self._reply_info, "speech_error": message})
+        else:
+            self._fail(message)
 
     def _stream_failed(self, message: str):
         self._reap_stream()

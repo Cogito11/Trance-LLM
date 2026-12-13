@@ -29,6 +29,7 @@ from gui.engine import EngineClient  # noqa: E402
 from gui.runtimes import SERVER_NAME, Asset, Flavor  # noqa: E402
 from test_runtimes import FileServer, make_tar  # noqa: E402
 from gui.gguf import read_gguf_info  # noqa: E402
+from gui.model_picker import BADGE_ROLE, DETAIL_ROLE  # noqa: E402
 from gui.runtimes import RuntimeInfo  # noqa: E402
 from gui.storage import atomic_json, new_chat, read_json  # noqa: E402
 from gui.widgets import STYLE  # noqa: E402
@@ -478,16 +479,74 @@ class WithFakeProcessesTests(WindowCase):
 
 
 class DefaultModelTests(WindowCase):
-    def test_settings_offers_every_model_and_remembers_the_choice(self):
+    def open_default_picker(self, w):
+        QTest.mouseClick(w.settings_page.default_model_card.button, Qt.MouseButton.LeftButton)
+        self.assertTrue(w.model_picker.isVisible())
+        return w.model_picker
+
+    def test_the_settings_card_opens_the_same_searchable_picker_in_default_mode(self):
         w = self.window()
         card = w.settings_page.default_model_card
-        self.assertTrue(card.combo.itemText(0).startswith("None"))
-        self.assertEqual(card.combo.count(), 1 + len(w.models))
-        self.assertEqual(card.combo.currentData(), "")
-        index = card.combo.findData(self.trance[1]["path"]); card.combo.setCurrentIndex(index); card.combo.activated.emit(index)
+        self.assertTrue(card.button.label().startswith("None"))                    # nothing chosen yet
+        picker = self.open_default_picker(w)
+        self.assertEqual(picker.title.text(), "Choose a default model")
+        self.assertTrue(picker.search.isVisibleTo(picker) and picker.search.isEnabled())
+        self.assertFalse(picker.eject_button.isVisibleTo(picker))                  # nothing is ejected by choosing a default
+        self.assertTrue(picker.subtitle.isVisibleTo(picker))
+        paths = picker.visible_paths()
+        self.assertEqual(paths[0], "")                                              # "None" comes first
+        self.assertEqual(sorted(paths[1:]), sorted(m["path"] for m in w.models))
+
+    def test_the_picker_search_narrows_the_default_choices(self):
+        w = self.window(); picker = self.open_default_picker(w)
+        picker.search.setText("llama")
+        self.assertEqual(picker.visible_paths(), [self.gguf[1]["path"]])
+        picker.search.setText("no model")
+        self.assertEqual(picker.visible_paths(), [""])                              # "None" is findable too
+        picker.search.setText("zzz"); self.assertEqual(picker.visible_paths(), [])
+
+    def test_choosing_a_model_sets_the_default_without_loading_it(self):
+        w = self.window()
+        picker = self.open_default_picker(w)
+        QTest.mouseClick(picker.list.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.row(w, self.trance[1]["path"]))
+        self.assertFalse(picker.isVisible())
         self.assertEqual(read_json(self.state / "settings.json")["default_model"], self.trance[1]["path"])
-        card.combo.setCurrentIndex(0); card.combo.activated.emit(0)
+        self.assertEqual(w.settings_page.default_model_card.value(), self.trance[1]["path"])
+        self.assertTrue(w.settings_page.default_model_card.button.label().startswith("Trance 1.2"))
+        self.assertEqual((w.active_model, w.engine.busy), ("", False))              # choosing a default must not load anything now
+        picker = self.open_default_picker(w)                                        # reopened: the default carries the badge and leads the list
+        self.assertEqual(picker.visible_paths()[:2], ["", self.trance[1]["path"]])
+        self.assertEqual(picker.list.item(1).data(BADGE_ROLE), "Default")
+
+    def test_none_clears_the_default(self):
+        w = self.window({"default_model": self.trance[0]["path"]})
+        picker = self.open_default_picker(w)
+        QTest.mouseClick(picker.list.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.row(w, ""))
         self.assertEqual(read_json(self.state / "settings.json")["default_model"], "")
+        self.assertTrue(w.settings_page.default_model_card.button.label().startswith("None"))
+
+    def test_the_load_picker_is_unchanged_and_the_modes_do_not_leak(self):
+        w = self.window(); self.open_default_picker(w); w.model_picker.dismiss()
+        w._open_model_picker()
+        picker = w.model_picker
+        self.assertEqual(picker.title.text(), "Select a model"); self.assertTrue(picker.eject_button.isVisibleTo(picker))
+        self.assertNotIn("", picker.visible_paths())                                 # no "None" row when loading
+        QTest.mouseClick(picker.list.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, self.row(w, self.trance[0]["path"]))
+        self.assertEqual((read_json(self.state / "settings.json") or {}).get("default_model", ""), "")   # picking here never touches the default
+
+    def test_the_default_can_be_chosen_while_a_model_is_loading(self):
+        w = self.window(); w._load_model(self.trance[0]["path"]); self.assertTrue(w._loading_model)
+        picker = self.open_default_picker(w)
+        self.assertTrue(picker.list.isEnabled() and picker.search.isEnabled())       # the load picker would be dimmed and offer Cancel
+        picker.dismiss(); w._open_model_picker()
+        self.assertFalse(picker.list.isEnabled()); self.assertEqual(picker.eject_button.text(), "Cancel loading")
+        self.idle(w)
+
+    def test_a_default_whose_file_has_gone_is_listed_so_it_can_be_replaced(self):
+        gone = str(Path(self.temp.name) / "models" / "deleted.bin")
+        w = self.window({"default_model": gone}); picker = self.open_default_picker(w)
+        self.assertEqual(picker.visible_paths()[:2], ["", gone])
+        self.assertIn("not found", picker.list.item(1).data(DETAIL_ROLE).lower())
 
     def test_the_default_model_loads_by_itself_once_the_window_is_up(self):
         with patch("gui.engine.EngineClient.load") as load:
@@ -495,7 +554,7 @@ class DefaultModelTests(WindowCase):
             self.assertEqual(w.active_model, "")                      # the window appears first
             QTest.qWait(50)
             load.assert_called_once_with(self.trance[1]["path"])
-        self.assertEqual(w.settings_page.default_model_card.combo.currentData(), self.trance[1]["path"])
+        self.assertEqual(w.settings_page.default_model_card.value(), self.trance[1]["path"])
 
     def test_no_default_means_nothing_loads_at_launch(self):
         with patch("gui.engine.EngineClient.load") as load, patch("gui.backends.llama_server.LlamaServerBackend.load") as llama:
@@ -509,7 +568,7 @@ class DefaultModelTests(WindowCase):
             w = self.window({"default_model": gone}); QTest.qWait(50)
             load.assert_not_called()
         self.assertIn("Default model not found: deleted.bin", w.statusBar().currentMessage())
-        self.assertIn("not found", w.settings_page.default_model_card.combo.currentText())
+        self.assertIn("not found", w.settings_page.default_model_card.button.label())
         self.assertEqual(read_json(self.state / "settings.json").get("default_model"), gone)
 
     def test_a_default_gguf_without_the_runtime_explains_instead_of_failing_silently(self):

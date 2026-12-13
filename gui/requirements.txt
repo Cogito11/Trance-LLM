@@ -1,1 +1,3 @@
 PySide6-Essentials==6.12.0
+# QtMultimedia plays spoken replies inside the app. Without it, Play opens the audio in the system's default player.
+PySide6-Addons==6.12.0

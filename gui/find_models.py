@@ -275,10 +275,11 @@ class VariantRow(QFrame):
         about = QHBoxLayout(); about.setSpacing(8)
         if state == "done": about.addWidget(_label("Downloaded", "badge"))
         elif tag: about.addWidget(_label(tag, "badge"))
-        self.setToolTip("\n".join(f.path for f in variant.files))
+        self.setToolTip("\n".join(f.path for f in variant.all_files))
         facts = [quality_hint(variant.label)] if quality_hint(variant.label) else []
         if show_file: facts = [variant.key]                      # another file has the same format: tell them apart
         if len(variant.files) > 1: facts.append(f"{len(variant.files)} parts")
+        if variant.companions: facts.append("with projector")          # the mmproj file the model needs to see pictures or speak
         self.detail = ShrinkableLabel("  \u00b7  ".join(facts)); self.detail.setObjectName("muted")
         self.detail.setMinimumWidth(1); about.addWidget(self.detail, 1); text.addLayout(about)      # the hint gives way first
         top.addLayout(text, 1)
@@ -852,13 +853,15 @@ class FindModelsPage(QWidget):
         return {"id": f"{self.active_repo}:{variant.key}", "kind": "model", "title": hub.Repo(self.active_repo).name,
                 "detail": variant.label, "repo_id": self.active_repo, "root": str(self.active_root), "state": state,
                 "files": [{"path": f.path, "size": f.size, "sha256": f.sha256} for f in variant.files],
+                "companions": [{"path": f.path, "size": f.size, "sha256": f.sha256} for f in variant.companions],
                 "done": done, "total": variant.size, "message": message, "paths": [str(p) for p in paths]}
 
     def resume_download(self, record: dict) -> bool:
         """Start (or continue) the download a Downloads page record describes. False when another one is running."""
         if self.worker: self._say("Wait for the current download to finish first.", error=True); return False
         try:
-            variant = hub.Variant(record["detail"], [hub.RepoFile(f["path"], int(f["size"]), f.get("sha256", "")) for f in record["files"]])
+            variant = hub.Variant(record["detail"], [hub.RepoFile(f["path"], int(f["size"]), f.get("sha256", "")) for f in record["files"]],
+                                  [hub.RepoFile(f["path"], int(f["size"]), f.get("sha256", "")) for f in record.get("companions", [])])
             if not variant.files or not hub.valid_repo_id(record["repo_id"]): return False
         except (KeyError, TypeError, ValueError): return False
         self._start_download(record["repo_id"], variant, Path(record["root"]))

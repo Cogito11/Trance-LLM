@@ -27,6 +27,19 @@ def atomic_text(path: Path, text: str) -> None:
         temp.unlink(missing_ok=True)
 
 
+def atomic_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def atomic_json(path: Path, value) -> None:
     atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
@@ -74,6 +87,10 @@ def new_chat(model: str = "") -> dict:
     return {"id": uuid.uuid4().hex, "title": "New conversation", "model": model, "messages": []}
 
 
+def _image_names(message: dict) -> list[str]:
+    return [i["file"] for i in message.get("images") or [] if isinstance(i, dict) and isinstance(i.get("file"), str)]
+
+
 def completed_context(messages: list[dict]) -> list[dict]:
     """The history later prompts carry: successful messages only, as strictly alternating user and assistant turns.
 
@@ -82,22 +99,31 @@ def completed_context(messages: list[dict]) -> list[dict]:
     question-and-answer pairs; the native engine insists on alternation and models' chat templates expect it, so
     neighbouring messages from the same side are joined into one turn (a question whose reply was deleted is asked
     together with the next question) and a reply left at the very start, whose question is gone, is not sent.
-    The result may end with a question that has no reply yet; `prompt_messages` joins that to the new message."""
-    turns: list[list] = []                       # [role, [parts]]; roles alternate
+    The result may end with a question that has no reply yet; `prompt_messages` joins that to the new message.
+
+    A message of yours may carry pictures. A turn that has any gets an ``images`` list of the stored file names, in
+    order; the window turns those into what the model reads (or leaves them out for a model that cannot see). A
+    reply that is only speech (a text-to-speech model's) has no text to carry forward, so it is left out like a failed one."""
+    turns: list[list] = []                       # [role, [parts]]; roles alternate; a part is (message index, text, image names)
     for i, message in enumerate(messages):
-        role, text = message.get("role"), message.get("content")
+        role, text, images = message.get("role"), message.get("content"), _image_names(message)
         if role == "user":
-            if not text: continue
-            if turns and turns[-1][0] == "user": turns[-1][1].append((i, text))
-            else: turns.append(["user", [(i, text)]])
+            if not text and not images: continue
+            if turns and turns[-1][0] == "user": turns[-1][1].append((i, text or "", images))
+            else: turns.append(["user", [(i, text or "", images)]])
         elif role == "assistant":
             if message.get("status") == "complete" and text:
-                if turns and turns[-1][0] == "assistant": turns[-1][1].append((i, text))
-                elif turns: turns.append(["assistant", [(i, text)]])
+                if turns and turns[-1][0] == "assistant": turns[-1][1].append((i, text, []))
+                elif turns: turns.append(["assistant", [(i, text, [])]])
             elif turns and turns[-1][0] == "user" and turns[-1][1][-1][0] == i - 1:
                 turns[-1][1].pop()               # the message this reply was for goes with it
                 if not turns[-1][1]: turns.pop()
-    context = [{"role": role, "content": "\n\n".join(text for _, text in parts)} for role, parts in turns]
+    context = []
+    for role, parts in turns:
+        turn = {"role": role, "content": "\n\n".join(text for _, text, _ in parts if text)}
+        images = [name for _, _, names in parts for name in names]
+        if images: turn["images"] = images
+        context.append(turn)
     # Native protocol accepts at most 200 historic exchanges plus the current user.
     # Token-aware pruning happens in the engine, using the actual selected tokenizer.
     context = context[-400:]
@@ -105,13 +131,20 @@ def completed_context(messages: list[dict]) -> list[dict]:
     return context
 
 
-def prompt_messages(messages: list[dict], text: str) -> list[dict]:
-    """What is sent to the model for a new message: the history, then `text`, still alternating and ending on a user turn."""
+def prompt_messages(messages: list[dict], text: str, images: list[str] = ()) -> list[dict]:
+    """What is sent to the model for a new message: the history, then `text` (and any `images`, as stored file names),
+    still alternating and ending on a user turn."""
     context = completed_context(messages)
     if context and context[-1]["role"] == "user":    # a question still waiting for its reply joins the new one
-        context[-1] = {"role": "user", "content": context[-1]["content"] + "\n\n" + text}
+        last = context[-1]
+        joined = {"role": "user", "content": "\n\n".join(t for t in (last["content"], text) if t)}
+        pictures = [*last.get("images", []), *images]
+        if pictures: joined["images"] = pictures
+        context[-1] = joined
         return context
-    return context + [{"role": "user", "content": text}]
+    turn = {"role": "user", "content": text}
+    if images: turn["images"] = list(images)
+    return context + [turn]
 
 
 CONFIG_KEYS = {"vocab_size", "context_length", "embedding_dim", "layers", "attention_heads",

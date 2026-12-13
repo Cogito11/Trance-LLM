@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFrame, QGr
 from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
 from .theme import DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
 from .version import install_format, system_description
-from .widgets import NoWheelComboBox, ShrinkableLabel, discard
+from .widgets import DropdownButton, NoWheelComboBox, ShrinkableLabel, discard
 
 
 class ThemePreview(QWidget):
@@ -450,8 +450,12 @@ class RuntimeCard(QFrame):
 
 
 class DefaultModelCard(QFrame):
-    """Choose the model that loads by itself when the app starts."""
-    selected = Signal(str)                      # a model path, or "" for none
+    """Choose the model that loads by itself when the app starts.
+
+    The card only shows the choice. Pressing the button asks the window (``choose_requested``) to open the same searchable
+    model picker that the message box uses, in its "choose a default" form, so a long list of models can be searched.
+    """
+    choose_requested = Signal()
     NONE = "None  \u00b7  start with no model loaded"
 
     def __init__(self, parent=None):
@@ -462,19 +466,24 @@ class DefaultModelCard(QFrame):
         blurb = QLabel("Loaded automatically each time the app starts, so it is ready to chat straight away. "
                        "A loaded model uses memory (GPU memory for most models); choose None to start empty and pick one yourself.")
         blurb.setObjectName("muted"); blurb.setWordWrap(True); box.addWidget(blurb)
-        self.combo = NoWheelComboBox(); self.combo.setAccessibleName("Default model"); box.addWidget(self.combo)
-        self.combo.activated.connect(lambda _index: self.selected.emit(self.combo.currentData() or ""))
+        self.button = DropdownButton(); self.button.setAccessibleName("Default model"); self.button.setToolTip("Choose the model that loads when the app starts")
+        self.button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.button.clicked.connect(self.choose_requested)
+        box.addWidget(self.button)
+        self._selected = ""
+
+    def value(self) -> str:
+        """The path of the chosen default model, or "" for none."""
+        return self._selected
 
     def set_models(self, models: list[tuple[str, str]], selected: str = ""):
         """`models` is a list of (path, label). A saved default whose file has gone is still shown, so merely opening
         Settings never forgets it."""
-        self.combo.blockSignals(True); self.combo.clear()
-        self.combo.addItem(self.NONE, "")
-        for path, text in models: self.combo.addItem(text, path)
-        if selected and self.combo.findData(selected) < 0:
-            self.combo.addItem(f"{Path(selected).name}  \u00b7  not found", selected)
-        self.combo.setCurrentIndex(max(0, self.combo.findData(selected)))
-        self.combo.blockSignals(False)
+        self._selected = selected
+        label = next((text for path, text in models if path == selected), None)
+        if not selected: self.button.set_label(self.NONE, placeholder=True)
+        elif label is None: self.button.set_label(f"{Path(selected).name}  \u00b7  not found")
+        else: self.button.set_label(label)
 
 
 class AboutCard(QFrame):
@@ -531,7 +540,7 @@ def _scrolling_page(page: QWidget, title: str, trailing: QWidget | None = None) 
 class SettingsPage(QWidget):
     """About, the color theme and the model that loads at launch."""
     theme_selected = Signal(str)
-    default_model_selected = Signal(str)
+    default_model_requested = Signal()          # the person pressed the default model button: the window opens the model picker
 
     def __init__(self, current: str = DEFAULT_PALETTE, parent=None):
         super().__init__(parent)
@@ -548,7 +557,7 @@ class SettingsPage(QWidget):
         self.theme_grid = ThemeGrid(self.cards.values()); layout.addWidget(self.theme_grid)
         heading = QLabel("MODELS"); heading.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(heading)
         self.default_model_card = DefaultModelCard(); layout.addWidget(self.default_model_card)
-        self.default_model_card.selected.connect(self.default_model_selected)
+        self.default_model_card.choose_requested.connect(self.default_model_requested)
         layout.addStretch(1)
         self.select(current)
 

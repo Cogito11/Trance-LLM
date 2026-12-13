@@ -5,11 +5,12 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from .. import capabilities
 from ..engine import EngineClient
 from .llama_server import LlamaServerBackend
 
-_SIGNALS = ("delta", "thinking", "started", "finished", "failed", "state_changed", "ready", "loaded")
-GGUF_ONLY_SETTINGS = ("thinking", "thinking_level")
+_SIGNALS = ("delta", "thinking", "started", "finished", "failed", "state_changed", "ready", "loaded", "audio")
+GGUF_ONLY_SETTINGS = ("thinking", "thinking_level", "speech")
 
 
 def backend_kind(model: str) -> str:
@@ -27,6 +28,7 @@ class BackendRouter(QObject):
     ready = Signal(str)
     loaded = Signal(dict)
     unloaded = Signal()
+    audio = Signal(dict)
 
     def __init__(self, parent=None, *, binary: Path | None = None, resolver=lambda: None):
         super().__init__(parent)
@@ -34,6 +36,7 @@ class BackendRouter(QObject):
         self.llama = LlamaServerBackend(resolver, self)
         self._active = self.trance
         self.loaded_model = ""          # path of the model currently held in memory, or ""
+        self.capabilities = dict(capabilities.TEXT_ONLY)      # what the loaded model can do (see gui.capabilities)
         self._loaded_backend = None
         for backend in (self.trance, self.llama):
             backend.loaded.connect(self._note_loaded)   # connected first, so listeners of `loaded` already see loaded_model
@@ -45,11 +48,13 @@ class BackendRouter(QObject):
 
     def _note_loaded(self, info: dict):
         self.loaded_model = info["model"]
+        self.capabilities = dict(info.get("capabilities") or capabilities.TEXT_ONLY)
         self._loaded_backend = self.llama if backend_kind(info["model"]) == "gguf" else self.trance
 
     def _clear_loaded(self, backend=None):
         if self.loaded_model and (backend is None or backend is self._loaded_backend):
             self.loaded_model, self._loaded_backend = "", None
+            self.capabilities = dict(capabilities.TEXT_ONLY)
             self.unloaded.emit()
 
     @property

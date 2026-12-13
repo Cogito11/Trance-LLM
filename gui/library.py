@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from . import capabilities
 from .gguf import SPLIT_PART, default_model_folders, helper_kind
 
 
@@ -131,9 +132,12 @@ def record(info: dict, *, project_models: Path, download_folder: Path, saved: li
         for label, key in (("License", "license"), ("Fine-tune", "finetune"), ("Organization", "organization"), ("Quantized by", "quantized_by")):
             if info.get(key): facts.append((label, info[key]))
         facts += [("Files", f"{len(parts)} parts" if len(parts) > 1 else "1 file"), ("Tensors", f"{info['tensor_count']:,}") if info.get("tensor_count") else ("Tensors", "Not stated")]
+        abilities = capabilities.describe(capabilities.file_hints(info))       # what the projector beside it suggests; the loaded model's own answer is shown in the picker
+        if info.get("projector"): facts.append(("Multimodal projector", Path(info["projector"]).name))
+        if abilities: facts.append(("Abilities", ", ".join(abilities)))
         return {"kind": "gguf", "path": info["path"], "title": title or info["title"], "format": "GGUF" + (f" {quant}" if quant else ""),
                 "size": size, "location": str(listed), "folder": str(listed.parent), "source": source, "removable": source == "Added manually",
-                "summary": [p for p in (info.get("size_label"), f"{info['context_length']:,} token context" if info["context_length"] else "") if p], "facts": facts}
+                "summary": [p for p in (info.get("size_label"), f"{info['context_length']:,} token context" if info["context_length"] else "", *abilities) if p], "facts": facts}
     tok = Path(str(path) + ".tok")
     size = path.stat().st_size + (tok.stat().st_size if tok.is_file() else 0)
     contents = "Training checkpoint (weights and optimizer state)" if info.get("optimizer") else "Inference model (weights only)"

@@ -4,6 +4,7 @@
 A model file starting with b"BAD" makes it exit with an error like a real load failure.
 """
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("-m"); parser.add_argument("--host"); parser.add_argument("--port", type=int)
 parser.add_argument("--api-key"); parser.add_argument("-c"); parser.add_argument("-np"); parser.add_argument("--no-webui", action="store_true")
+parser.add_argument("--mmproj")
 parser.add_argument("--version", action="store_true")
 args = parser.parse_args()
 if args.version:
@@ -21,9 +23,19 @@ if Path(args.m).read_bytes()[:3] == b"BAD":
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fake_openai  # noqa: E402  (imported late so --version works from an installed copy)
 
-print("loading", args.m, "ctx", args.c, flush=True)
+print("loading", args.m, "ctx", args.c, "mmproj", args.mmproj, flush=True)
 time.sleep(0.4)   # a model takes a moment to load
-server, port = fake_openai.start(token=args.api_key, delay=0.01, port=args.port)
+# Like the real server, what the model can do follows from its projector: a file with "vl" in its name sees, "audio" hears and
+# speaks (voices female and male), "tts" only speaks. Without a projector the server reports a plain text model.
+name, caps = Path(args.m).name.lower(), {}
+if args.mmproj:
+    inputs, outputs, voices = ["text"], ["text"], []
+    if "vl" in name: inputs.append("image")
+    if "audio" in name: inputs.append("audio"); outputs.append("audio"); voices = ["female", "male"]
+    if "tts" in name: outputs, voices = ["audio"], ["alice", "bob"]
+    if "pocket" in name: outputs, voices = ["audio"], []                  # needs a reference clip and has no predefined voices
+    caps = {"inputs": inputs, "outputs": outputs, "voices": voices, "needs_ref": "pocket" in name, "speed_ok": "audio" not in name}   # LFM3-Audio cannot change pace
+server, port = fake_openai.start(token=args.api_key, delay=0.01, port=args.port, speech_delay=float(os.environ.get("FAKE_SPEECH_DELAY", "0")), **caps)
 print("listening on", port, flush=True)
 while True:
     time.sleep(1)

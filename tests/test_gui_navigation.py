@@ -124,8 +124,8 @@ class ChatNavigationTests(unittest.TestCase):
         for combo in combos:
             self.assertIsInstance(combo,NoWheelComboBox,combo.accessibleName() or combo.objectName())
             self.assertEqual(combo.focusPolicy(),Qt.FocusPolicy.StrongFocus)
-        default=w.settings_page.default_model_card.combo;self.assertEqual(default.count(),3)
-        for combo in (default,w.compare_a,w.compare_b,w.config_combo,w.config_builder.preset):
+        card=w.settings_page.default_model_card;self.assertEqual(card.button.label(),"Model A");self.assertEqual(card.value(),"/m/a.bin")   # a button that opens the searchable picker, not a combo
+        for combo in (w.compare_a,w.compare_b,w.config_combo,w.config_builder.preset):
             if combo.count()<2: combo.addItem("another","x")
             before=combo.currentIndex()
             for delta in (-120,120):
@@ -468,7 +468,7 @@ class ChatNavigationTests(unittest.TestCase):
         w=self.window;info=self.gguf_info()
         with patch("gui.app.discover_gguf",return_value=[info]):
             w.refresh_models()
-        for combo in (w.compare_a,w.compare_b,w.settings_page.default_model_card.combo):
+        for combo in (w.compare_a,w.compare_b):
             index=combo.findData(info["path"])
             self.assertGreater(index,0)
             self.assertEqual(combo.itemText(index).split("  ·  ")[:2],["Tiny Chat","GGUF Q4_K_M"])

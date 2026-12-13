@@ -6,12 +6,15 @@ import math
 import re
 from urllib.parse import unquote
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QPoint, QPointF, QRect, QRectF, QSize
-from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QIcon, QPainter, QPainterPath, QPen,
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal, QPoint, QPointF, QRect, QRectF, QSize
+from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QIcon, QImage, QImageReader, QPainter, QPainterPath, QPen,
                            QPixmap, QTextCursor, QTextDocument, QTextOption)
 from PySide6.QtWidgets import (QSlider, QVBoxLayout, QComboBox, QDoubleSpinBox, QSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QToolTip, QWidget)
 
+from . import media
 from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
 from .theme import STYLE, COLORS as C  # STYLE re-exported for existing imports
 
@@ -268,6 +271,18 @@ def line_icon(kind: str) -> QPainterPath:
         p.moveTo(10.2, 0.9); p.lineTo(12.6, 3.7); p.lineTo(9.1, 4.7)                     # the arrowhead, at the end of the arc's start
     elif kind == "arrow":                                                                # points right
         p.moveTo(2.5, 8); p.lineTo(13, 8); p.moveTo(8.6, 3.6); p.lineTo(13, 8); p.lineTo(8.6, 12.4)
+    elif kind == "download":                                                             # an arrow into a tray
+        p.moveTo(8, 2); p.lineTo(8, 10.2); p.moveTo(4.8, 7.2); p.lineTo(8, 10.4); p.lineTo(11.2, 7.2)
+        p.moveTo(2.5, 11.5); p.lineTo(2.5, 13.5); p.lineTo(13.5, 13.5); p.lineTo(13.5, 11.5)
+    elif kind == "attach":                                                               # a paperclip
+        p.moveTo(10.6, 4.2); p.lineTo(5.0, 9.8); p.quadTo(3.9, 10.9, 5.0, 12.0); p.quadTo(6.1, 13.1, 7.2, 12.0)
+        p.lineTo(12.6, 6.6); p.quadTo(14.4, 4.8, 12.6, 3.0); p.quadTo(10.8, 1.2, 9.0, 3.0); p.lineTo(3.6, 8.4)
+        p.quadTo(1.2, 10.8, 3.6, 13.2)
+    elif kind == "close":
+        p.moveTo(3.5, 3.5); p.lineTo(12.5, 12.5); p.moveTo(12.5, 3.5); p.lineTo(3.5, 12.5)
+    elif kind == "speaker":                                                              # a cone and two sound waves
+        p.moveTo(2, 6); p.lineTo(4.6, 6); p.lineTo(8, 3.2); p.lineTo(8, 12.8); p.lineTo(4.6, 10); p.lineTo(2, 10); p.closeSubpath()
+        p.moveTo(10.2, 5.8); p.quadTo(11.8, 8, 10.2, 10.2); p.moveTo(12.1, 4); p.quadTo(15, 8, 12.1, 12)
     return p
 
 
@@ -280,6 +295,113 @@ def draw_line_icon(painter: QPainter, kind: str, center: QPointF, color, size: f
     painter.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     painter.drawPath(line_icon(kind))
     painter.restore()
+
+
+class LineIconButton(QPushButton):
+    """A small square button that shows one of the `line_icon` drawings (the attach button beside the message box)."""
+    def __init__(self, kind: str, size: int = 30, parent=None):
+        super().__init__(parent)
+        self.setObjectName("iconButton"); self._kind = kind
+        self.setFixedSize(size, size); self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)                                   # the style draws the hover background
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on = self.isCheckable() and self.isChecked()                # a switch that is on: an accent wash and an accent icon, like the Think button
+        if on:
+            wash = QColor(C["accent"]); wash.setAlphaF(0.16 if self.isEnabled() else 0.08)
+            painter.setPen(QPen(QColor(C["accent"]) if self.isEnabled() else QColor(C["border"]), 1)); painter.setBrush(wash)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        color = C["accent"] if on and self.isEnabled() else C["text_disabled"] if not self.isEnabled() else C["text"] if self.underMouse() else C["text_muted"]
+        draw_line_icon(painter, self._kind, QPointF(self.width() / 2, self.height() / 2), color, size=16, width=1.6)
+        painter.end()
+
+
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+THUMB = 56                                         # a picture waiting in the message box, in pixels square
+
+
+def rounded_thumbnail(image: QImage, height: int, radius: int = 10, max_width: int = 0) -> QImage:
+    """A picture scaled to `height` (and no wider than `max_width`, if given) with rounded corners, for a bubble or the message box."""
+    scaled = image.scaledToHeight(height, Qt.TransformationMode.SmoothTransformation)
+    if max_width and scaled.width() > max_width:
+        scaled = image.scaledToWidth(max_width, Qt.TransformationMode.SmoothTransformation)
+    out = QImage(scaled.size(), QImage.Format.Format_ARGB32_Premultiplied); out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    clip = QPainterPath(); clip.addRoundedRect(QRectF(out.rect()), radius, radius)
+    painter.setClipPath(clip); painter.drawImage(0, 0, scaled); painter.end()
+    return out
+
+
+class AttachmentStrip(QWidget):
+    """The pictures attached to the message being written: small rounded thumbnails above the box, each with a close button.
+
+    Hidden while there are none. ``set_items`` takes dicts with ``name`` and a ``thumb`` QImage; ``removed`` reports the
+    position of the one whose button was pressed.
+    """
+    removed = Signal(int)
+    GAP, CLOSE = 8, 18
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._items: list[dict] = []
+        self._hover = -1
+        self.setFixedHeight(THUMB + 8); self.setMouseTracking(True); self.setVisible(False)
+
+    @staticmethod
+    def _tile(image) -> QImage | None:
+        """A picture as the square, rounded tile shown here: scaled to cover the square, then cut from its middle."""
+        if not isinstance(image, QImage) or image.isNull(): return None
+        cover = image.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+        return rounded_thumbnail(cover.copy((cover.width() - THUMB) // 2, (cover.height() - THUMB) // 2, THUMB, THUMB), THUMB, 9)
+
+    def set_items(self, items: list[dict]):
+        self._items = [{**item, "tile": self._tile(item.get("thumb"))} for item in items]       # cut once here, not on every repaint
+        self.setVisible(bool(items)); self.update()
+
+    def _rect(self, i: int) -> QRectF:
+        return QRectF(2 + i * (THUMB + self.GAP), 6, THUMB, THUMB)
+
+    def _close_rect(self, i: int) -> QRectF:
+        r = self._rect(i)
+        return QRectF(r.right() - self.CLOSE / 2 - 2, r.top() - self.CLOSE / 2 + 2, self.CLOSE, self.CLOSE)
+
+    def _at(self, point) -> int:
+        for i in range(len(self._items)):
+            if self._close_rect(i).contains(QPointF(point)): return i
+        return -1
+
+    def paintEvent(self, event):
+        painter = QPainter(self); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for i, item in enumerate(self._items):
+            rect = self._rect(i)
+            if item.get("tile") is not None: painter.drawImage(rect.topLeft(), item["tile"])
+            painter.setPen(QPen(QColor(C["border_strong"]), 1)); painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
+            close = self._close_rect(i)
+            painter.setPen(QPen(QColor(C["border_strong"]), 1)); painter.setBrush(QColor(C["hover"] if self._hover == i else C["surface"]))
+            painter.drawEllipse(close)
+            draw_line_icon(painter, "close", close.center(), C["text"] if self._hover == i else C["text_muted"], size=10, width=1.5)
+        painter.end()
+
+    def mouseMoveEvent(self, event):
+        hover = self._at(event.position().toPoint())
+        if hover != self._hover: self._hover = hover; self.update()
+        self.setCursor(Qt.CursorShape.PointingHandCursor if hover >= 0 else Qt.CursorShape.ArrowCursor)
+
+    def leaveEvent(self, event):
+        self._hover = -1; self.update()
+
+    def mouseReleaseEvent(self, event):
+        i = self._at(event.position().toPoint())
+        if i >= 0 and event.button() == Qt.MouseButton.LeftButton: self.removed.emit(i)
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip:
+            i = self._at(event.pos())
+            if i >= 0: QToolTip.showText(event.globalPos(), "Remove " + self._items[i].get("name", "picture"), self); return True
+        return super().event(event)
 
 
 class SendStopButton(QPushButton):
@@ -604,6 +726,7 @@ class NoWheelDoubleSpinBox(QDoubleSpinBox):
 
 class Composer(QPlainTextEdit):
     submitted = Signal()
+    pictures_added = Signal(list)          # pictures pasted or dropped into the box: image file paths (str) and QImages
 
     def __init__(self, parent=None, *, auto_size=False):
         super().__init__(parent)
@@ -634,6 +757,24 @@ class Composer(QPlainTextEdit):
         super().resizeEvent(event)
         if getattr(self,"_auto_size",False): self._fit_content()
 
+    @staticmethod
+    def _pictures(source) -> list:
+        """The pictures a clipboard or drop holds: files with a picture extension, else the image itself (a screenshot)."""
+        files = [u.toLocalFile() for u in source.urls() if u.isLocalFile() and u.toLocalFile().lower().endswith(IMAGE_EXTENSIONS)] if source.hasUrls() else []
+        if files: return files
+        if source.hasImage():
+            image = source.imageData()
+            if isinstance(image, QImage) and not image.isNull(): return [image]
+        return []
+
+    def canInsertFromMimeData(self, source):
+        return bool(self._pictures(source)) or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source):
+        pictures = self._pictures(source)
+        if pictures: self.pictures_added.emit(pictures); return
+        super().insertFromMimeData(source)
+
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
             self.submitted.emit()
@@ -653,6 +794,10 @@ THINK_MARK = "\u2062"                       # an invisible character: it starts 
 THINK_PAD, THINK_PAD_FONT, THINK_RADIUS = 12, 9, 10      # a thinking box's side padding, the font size (px) of the blank lines that pad it above and below, and its corner radius
 BUBBLE_PAD_X, BUBBLE_PAD_V, BUBBLE_RADIUS = 16, 15, 16     # the space between a bubble's edge and the text's ink: at the sides, and above and below
 BUBBLE_SHARE = 0.8                           # a bubble is at most this share of the width, so it reads as yours rather than as a full-width block
+AUDIO_MARK = "\u2060"                       # an invisible character: it marks the line a reply's audio player is drawn on
+PLAYER_HEIGHT, PLAYER_WIDTH, PLAYER_BUTTON = 44, 440, 30     # the audio player's row: its height, its widest, and the round play button
+IMAGE_HEIGHT = 120                           # a picture in your message, in pixels tall
+MARKS = (FOOTER_MARK, BUBBLE_MARK, THINK_MARK, AUDIO_MARK)
 PAGE_SIDE = 28                               # the text's distance from the viewport's edge: the page's margin plus the document's
 
 
@@ -688,6 +833,11 @@ class Transcript(QTextBrowser):
         self._think_width = 0                      # the width the thinking boxes were laid out for, or 0 when there are none
         self._rendering = False                    # true while `render` is replacing the document: the viewport resizes itself then, and that is not the reader resizing it
         self._reflow = QTimer(self); self._reflow.setSingleShot(True); self._reflow.setInterval(60); self._reflow.timeout.connect(self.restyle)
+        self._players = []                         # (message index, document position of its audio player line), in order
+        self._audio = None                         # the window's AudioPlayback; without one a reply's audio is not drawn (the comparison view has none)
+        self._media_state: Path | None = None      # the folder that holds pictures and audio (see gui.media)
+        self._thumbs: dict[str, QImage] = {}       # pictures shown in your messages, rounded and sized, by stored name
+        self._scrub = None                         # (message index, part) while the pointer drags a player's position bar
         self._hover = self._pressed = None         # (message index, part) under the pointer / being pressed
         self._reply_copied = -1                    # index of the reply whose text was just copied
         self._armed = -1                           # index of the reply whose Delete button has been clicked once
@@ -705,6 +855,48 @@ class Transcript(QTextBrowser):
         bar = self.verticalScrollBar()
         bar.valueChanged.connect(self._value_changed)
         bar.rangeChanged.connect(self._range_changed)
+
+    def set_media(self, state: Path, audio):
+        """Say where pictures and speech are kept and which player plays them, so messages that hold some can show them."""
+        self._media_state, self._audio = Path(state), audio
+        if audio is not None: audio.changed.connect(self.viewport().update)
+
+    def _thumb(self, name: str):
+        """A stored picture as the thumbnail shown in a bubble, or None when the file is gone."""
+        if name not in self._thumbs:
+            path = media.path_of(self._media_state, name) if self._media_state else None
+            reader = QImageReader(str(path)) if path else None
+            if reader is not None: reader.setAutoTransform(True)
+            image = reader.read() if reader is not None else QImage()
+            self._thumbs[name] = rounded_thumbnail(image, IMAGE_HEIGHT, 12, max_width=320) if not image.isNull() else QImage()
+        return self._thumbs[name] if not self._thumbs[name].isNull() else None
+
+    def loadResource(self, kind, name):
+        if name.scheme() == "media":
+            image = self._thumb(name.path())
+            if image is not None: return image
+        return super().loadResource(kind, name)
+
+    def _images_html(self, message: dict) -> str:
+        """The pictures of one of your messages, right-aligned above its bubble; a click opens one in the system's viewer."""
+        cells = []
+        for item in message.get("images") or []:
+            name = item.get("file") if isinstance(item, dict) else None
+            if not isinstance(name, str): continue
+            if self._thumb(name) is not None: cells.append(f'<a href="image:{name}"><img src="media:{name}"></a>')
+            else: cells.append(f'<span style="color:{C["text_muted"]};font-size:12px">[picture no longer available]</span>')
+        if not cells: return ""
+        return f'<p align="right" style="margin-top:0px;margin-bottom:8px;margin-right:0px;line-height:100%">' + "&nbsp;&nbsp;".join(cells) + "</p>"
+
+    @staticmethod
+    def _strip(text: str) -> str:
+        for mark in MARKS: text = text.replace(mark, "")
+        return text
+
+    @staticmethod
+    def _has_input(message: dict) -> bool:
+        """Whether a message of yours has anything to answer: some text, or a picture."""
+        return bool(str(message.get("content", "")).strip()) or bool(message.get("images"))
 
     def follow_end(self):
         """Resume following the newest text (a new chat was opened, or a message was just sent)."""
@@ -738,6 +930,9 @@ class Transcript(QTextBrowser):
             except (ValueError, IndexError): return
             message["thinking_open"] = not self.thinking_opened(message)      # from what is showing now, so the first click on a block that opened by itself closes it
             self.restyle()
+        elif url.scheme() == "image":
+            path = media.path_of(self._media_state, url.path()) if self._media_state else None
+            if path is not None: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))      # your own picture, in the system's viewer
         elif url.scheme() in ("http", "https"):
             QDesktopServices.openUrl(url)        # only when the reader clicks; nothing is ever fetched automatically
         elif url.scheme() == COPY_SCHEME.rstrip(":"):
@@ -783,7 +978,7 @@ class Transcript(QTextBrowser):
         folded away is just its header line, with room under it."""
         thinking = message.get("thinking", "")
         if not thinking: return ""
-        thinking = thinking.replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "").replace(THINK_MARK, "")
+        thinking = self._strip(thinking)
         waiting = message.get("status") == "generating" and not message.get("content")
         opened = self.thinking_opened(message)
         seconds = message.get("thinking_seconds")
@@ -810,7 +1005,7 @@ class Transcript(QTextBrowser):
 
     def render(self, messages: list[dict], empty_title="", empty_text=""):
         self._last = (messages, empty_title, empty_text)
-        order = []                                             # the replies that get a footer
+        order, players = [], []                                # the replies that get a footer; the replies that get an audio player
         self._think_width = 0                                  # set again below if a thinking box is drawn
         bar = self.verticalScrollBar()
         target = self._restore if self._restore is not None else bar.value()      # where the reader was, before this redraw
@@ -822,9 +1017,11 @@ class Transcript(QTextBrowser):
                 user = m["role"] == "user"
                 role = "You" if user else (m.get("model_name") or "Trance")
                 color = C["text_subtle"] if user else C["accent"]
-                content = m.get("content", "").replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "").replace(THINK_MARK, "")
+                content = self._strip(m.get("content", ""))
                 bubble = user and self._actions                                                # your messages sit in a bubble beside the replies
-                if bubble:
+                pictures = self._images_html(m) if bubble else ""
+                if bubble and not content.strip(): text = ""                                   # pictures with no words: no empty bubble
+                elif bubble:
                     left, right = self._bubble_margins(content)
                     above, below = self._bubble_spacers()
                     spacer = lambda size: f'<p style="margin-top:0px;margin-bottom:0px;font-size:{size}px">&nbsp;</p>'
@@ -832,7 +1029,8 @@ class Transcript(QTextBrowser):
                             f'{BUBBLE_MARK}{html.escape(content).replace(chr(10), "<br>")}</p>' + spacer(below))
                 elif user: text = f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px">{html.escape(content).replace(chr(10), "<br>")}</p>'
                 elif content.strip(): text = to_markdown_html(content)
-                elif m.get("status") == "generating": text = "" if m.get("thinking") else f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">Generating\u2026</p>'
+                elif m.get("status") == "generating": text = "" if m.get("thinking") else f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">{"Generating speech" if m.get("speech_mode") == "speak" else "Generating"}\u2026</p>'
+                elif m.get("audio") and self._audio is not None: text = ""                     # a spoken reply: the player below is the reply
                 else: text = f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">No response text.</p>'
                 answering = user and index + 1 < len(messages) and messages[index + 1].get("status") == "generating"      # its reply is still being written
                 footer = self._actions and m.get("status") != "generating" and not answering
@@ -841,8 +1039,16 @@ class Transcript(QTextBrowser):
                 note_html = f'<p style="color:{muted};font-size:11px;margin-top:2px;margin-bottom:0px">{note}</p>' if note else ""
                 footer_html = f'<p style="margin-top:6px;margin-bottom:0px;font-size:20px">{FOOTER_MARK}</p>' if footer else ""
                 if footer: order.append(index)
+                audio_html = ""
+                if not user and self._audio is not None and isinstance(m.get("audio"), dict):
+                    audio_html = f'<p style="margin-top:{8 if content.strip() else 0}px;margin-bottom:0px;font-size:{self._player_font_size()}px">{AUDIO_MARK}</p>'
+                    players.append(index)
+                elif not user and self._audio is not None and m.get("audio_pending") and m.get("status") == "generating":
+                    audio_html = f'<p style="color:{muted};margin-top:8px;margin-bottom:0px">Generating audio\u2026</p>'
+                elif not user and self._audio is not None and m.get("speech_error"):          # the text was written but could not be spoken: say so where the player would be
+                    audio_html = f'<p style="color:{C["warning"]};font-size:12px;margin-top:8px;margin-bottom:0px">Couldn\u2019t turn this reply into speech: {html.escape(str(m["speech_error"]))}</p>'
                 blocks.append(("" if bubble else f'<p style="color:{color};font-size:12px;margin-top:0px;margin-bottom:8px"><b>{html.escape(role.upper())}</b></p>')
-                              + ("" if user else self._thinking_html(index, m)) + text + note_html + footer_html
+                              + ("" if user else self._thinking_html(index, m)) + pictures + text + audio_html + note_html + footer_html
                               + f'<p style="margin-top:0px;margin-bottom:0px;font-size:{14 if footer else 26}px">&nbsp;</p>')     # the gap between messages
             body = "".join(blocks)
             if self._copied: body = mark_copied(body, self._copied)
@@ -865,7 +1071,7 @@ class Transcript(QTextBrowser):
         try:
             self.setHtml('<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>')
             self.document().idealWidth()                       # lay the whole document out now instead of lazily
-            self._find_footers(order); self._find_bubbles(); self._find_thinks()
+            self._find_footers(order); self._find_bubbles(); self._find_thinks(); self._find_players(players)
             bar.setRange(0, max(0, round(self.document().size().height()) - viewport.height()))
             if self._stick:
                 bar.setValue(bar.maximum()); self._restore = None
@@ -1003,6 +1209,121 @@ class Transcript(QTextBrowser):
         # transcript redrew itself about sixteen times a second, which is the jitter seen when scrolled to the bottom.
         if not self._rendering: self._queue_reflow()
 
+    # ---- the audio player under a spoken reply ---------------------------------------------------------------------
+
+    def _player_font_size(self) -> int:
+        """Font size (px) of the blank line the player is drawn on, so that the line is as tall as the player."""
+        per_px = QFontMetricsF(self._bubble_font()).height() / 14.0
+        return max(1, math.ceil(PLAYER_HEIGHT / per_px))
+
+    def _find_players(self, order):
+        """Remember where each player's line landed, as document positions that stay valid until the next render."""
+        self._players = []
+        if not order: return
+        document, cursor = self.document(), QTextCursor(self.document())
+        for index in order:
+            cursor = document.find(AUDIO_MARK, cursor)
+            if cursor.isNull(): break
+            self._players.append((index, cursor.selectionStart()))
+
+    def _audio_info(self, index: int):
+        """(file, seconds) of a reply's audio; the file is None when it has been removed from disk."""
+        audio = self._message(index).get("audio") or {}
+        path = media.path_of(self._media_state, audio.get("file")) if self._media_state else None
+        return (str(path) if path else None), float(audio.get("seconds") or 0)
+
+    def _player_layout(self, index: int, line: QRectF):
+        """The player's row and its pieces, as (row rectangle, [(name, rectangle, tip, enabled)]). The pieces are the round play
+        button, the position bar, the time (not clickable) and the download button."""
+        path, _seconds = self._audio_info(index)
+        row = QRectF(line.left() - 2, line.center().y() - PLAYER_HEIGHT / 2 + 4, min(PLAYER_WIDTH, max(220.0, line.width() - 4)), PLAYER_HEIGHT - 8)
+        mid = row.center().y()
+        play = QRectF(row.left() + 6, mid - PLAYER_BUTTON / 2, PLAYER_BUTTON, PLAYER_BUTTON)
+        download = QRectF(row.right() - 6 - FOOTER_BUTTON, mid - FOOTER_BUTTON / 2, FOOTER_BUTTON, FOOTER_BUTTON)
+        clock_width = QFontMetrics(self._footer_font()).horizontalAdvance("00:00 / 00:00") + 4
+        time = QRectF(download.left() - 6 - clock_width, mid - 10, clock_width, 20)
+        track = QRectF(play.right() + 12, mid - 3, max(30.0, time.left() - 10 - (play.right() + 12)), 6)
+        playing = bool(path) and self._audio is not None and self._audio.playing(path)
+        missing = "This audio file is no longer on disk"
+        parts = [("play", play, ("Pause" if playing else "Play") if path else missing, bool(path)),
+                 ("seek", track.adjusted(-2, -9, 2, 9), "Click or drag to move through the clip" if path else missing, bool(path)),
+                 ("time", time, "", False),
+                 ("download", download, "Download this audio as a WAV file" if path else missing, bool(path))]
+        return row, parts
+
+    def _visible_players(self):
+        """(message index, row, parts) for the players that are on screen now, in viewport coordinates."""
+        if not self._players: return
+        document, layout = self.document(), self.document().documentLayout()
+        offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        height = self.viewport().height()
+        for index, position in self._players:
+            block = document.findBlock(position)
+            line = layout.blockBoundingRect(block).translated(offset)
+            line.adjust(block.blockFormat().leftMargin(), 0, 0, 0)
+            if line.bottom() < -PLAYER_HEIGHT or line.top() > height + PLAYER_HEIGHT: continue
+            row, parts = self._player_layout(index, line)
+            yield index, row, parts
+
+    def _player_hit(self, point):
+        for index, _row, parts in self._visible_players() or ():
+            for name, rect, tip, enabled in parts:
+                if name != "time" and rect.contains(QPointF(point)): return index, name, rect, tip, enabled
+        return None
+
+    def _scrub_to(self, index: int, x: float):
+        """Move a clip to where the pointer is on its position bar."""
+        path, seconds = self._audio_info(index)
+        for i, _row, parts in self._visible_players() or ():
+            if i != index: continue
+            track = next(rect for name, rect, _t, _e in parts if name == "seek").adjusted(2, 9, -2, -9)
+            fraction = min(1.0, max(0.0, (x - track.left()) / max(1.0, track.width())))
+            if path and self._audio is not None:
+                length = (self._audio.duration_ms(path) / 1000.0) or seconds
+                self._audio.seek(path, int(fraction * length * 1000))
+            return
+
+    def _paint_players(self, painter: QPainter):
+        for index, row, parts in self._visible_players():
+            path, seconds = self._audio_info(index)
+            active = bool(path) and self._audio.is_current(path)
+            length = ((self._audio.duration_ms(path) / 1000.0) or seconds) if active else seconds
+            position = self._audio.position_ms(path) / 1000.0 if active else 0.0
+            painter.setPen(QPen(QColor(C["border_strong"]), 1)); painter.setBrush(QColor(C["surface"]))
+            painter.drawRoundedRect(row.adjusted(0.5, 0.5, -0.5, -0.5), row.height() / 2, row.height() / 2)
+            for name, rect, tip, enabled in parts:
+                hovered = self._hover is not None and self._hover[:2] == (index, name) and enabled
+                if name == "play":
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(C["accent"] if enabled else C["border"]))
+                    painter.drawEllipse(rect.adjusted(-1, -1, 1, 1) if hovered else rect)
+                    ink = QColor(C["on_accent"] if enabled else C["text_disabled"]); painter.setBrush(ink)
+                    c = rect.center()
+                    if self._audio.playing(path or ""):                                   # two bars
+                        painter.drawRoundedRect(QRectF(c.x() - 5, c.y() - 5.5, 3.6, 11), 1, 1); painter.drawRoundedRect(QRectF(c.x() + 1.4, c.y() - 5.5, 3.6, 11), 1, 1)
+                    else:                                                                  # a triangle, nudged right so it looks centered
+                        triangle = QPainterPath(); triangle.moveTo(c.x() - 3.4, c.y() - 6); triangle.lineTo(c.x() + 6, c.y()); triangle.lineTo(c.x() - 3.4, c.y() + 6); triangle.closeSubpath()
+                        painter.drawPath(triangle)
+                elif name == "seek":
+                    track = rect.adjusted(2, 9, -2, -9)
+                    painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(C["border_strong"]))
+                    painter.drawRoundedRect(track, 3, 3)
+                    fraction = min(1.0, position / length) if length > 0 else 0.0
+                    if fraction > 0:
+                        painter.setBrush(QColor(C["accent"]))
+                        painter.drawRoundedRect(QRectF(track.left(), track.top(), max(6.0, track.width() * fraction), track.height()), 3, 3)
+                    if active or hovered:
+                        painter.setBrush(QColor(C["accent"]))
+                        painter.drawEllipse(QPointF(track.left() + track.width() * fraction, track.center().y()), 5, 5)
+                elif name == "time":
+                    painter.setFont(self._footer_font()); painter.setPen(QColor(C["text_muted"]))
+                    painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, f"{media.clock(position)} / {media.clock(length)}")
+                elif name == "download":
+                    if hovered:
+                        painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(C["pressed"] if self._pressed is not None and self._pressed[:2] == (index, name) else C["hover"]))
+                        painter.drawRoundedRect(rect, 6, 6)
+                    draw_line_icon(painter, "download", rect.center(), C["text"] if hovered else C["text_muted"] if enabled else C["text_disabled"], size=15)
+
     def _find_footers(self, order):
         """Remember where each footer line landed, as document positions that stay valid until the next render."""
         self._footers = []                                    # (the pointer's hover and press survive a redraw: replies are redrawn many times a second while one streams)
@@ -1043,7 +1364,7 @@ class Transcript(QTextBrowser):
         buttons = []
         for name, title in FOOTER_ACTIONS:
             if name == "regenerate" and not regenerate: continue
-            enabled = has_text or name in ("branch", "delete", "regenerate")
+            enabled = has_text or name in ("branch", "delete", "regenerate") or (name == "edit" and yours and self._has_input(message))
             tip = title
             if name == "copy" and self._reply_copied == index: tip = "Copied"
             elif name == "regenerate": tip = "Regenerate: replace this reply with a new one"
@@ -1054,7 +1375,7 @@ class Transcript(QTextBrowser):
             elif self._locked and name != "copy": enabled, tip = False, f"{title} (available when the current reply has finished)"
             buttons.append((name, tip, enabled))
         width = len(buttons) * (FOOTER_BUTTON + 2)
-        respond = yours and newest and has_text                                       # nothing has answered this message of yours
+        respond = yours and newest and self._has_input(message)                       # nothing has answered this message of yours
         respond_width = (self._respond_width(metrics) + 6) if respond else 0
         status = reply_status(message)
         if yours:
@@ -1086,7 +1407,7 @@ class Transcript(QTextBrowser):
 
     def _follows_user(self, index: int) -> bool:
         """Whether the message before `index` is one of yours: a reply can only be written again to a message it answered."""
-        return index >= 1 and self._message(index - 1).get("role") == "user" and bool(str(self._message(index - 1).get("content", "")).strip())
+        return index >= 1 and self._message(index - 1).get("role") == "user" and self._has_input(self._message(index - 1))
 
     def _respond_width(self, metrics: QFontMetrics) -> int:
         return RESPOND_PAD + 14 + 6 + metrics.horizontalAdvance(RESPOND_LABEL) + RESPOND_PAD       # padding, icon, gap, words, padding
@@ -1108,7 +1429,7 @@ class Transcript(QTextBrowser):
         for index, parts in self._visible_footers() or ():
             for name, rect, tip, enabled in parts:
                 if name != "status" and rect.contains(QPointF(point)): return index, name, rect, tip, enabled
-        return None
+        return self._player_hit(point)
 
     def paintEvent(self, event):
         if self._bubbles or self._thinks:                                              # behind the text, which Qt draws next
@@ -1121,12 +1442,13 @@ class Transcript(QTextBrowser):
                 for rect in self._think_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), THINK_RADIUS, THINK_RADIUS)
             back.end()
         super().paintEvent(event)
-        if not self._footers: return
+        if not self._footers and not self._players: return
         painter = QPainter(self.viewport())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setClipRegion(event.region())
+        if self._players: self._paint_players(painter)
         painter.setFont(self._footer_font())
-        for index, parts in self._visible_footers():
+        for index, parts in self._visible_footers() or ():
             for name, rect, tip, enabled in parts:
                 hovered = self._hover is not None and self._hover[:2] == (index, name) and enabled
                 if name == "status":
@@ -1171,7 +1493,9 @@ class Transcript(QTextBrowser):
 
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
-        hit = self._part_at(event.position().toPoint()) if self._footers else None
+        if self._scrub is not None:                                                   # dragging a clip's position bar
+            self._scrub_to(self._scrub[0], event.position().x()); return
+        hit = self._part_at(event.position().toPoint()) if (self._footers or self._players) else None
         self._set_hover(hit)
         if hit is not None and hit[4] and hit[1] != "speed": self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -1180,12 +1504,16 @@ class Transcript(QTextBrowser):
         self._set_hover(None)
 
     def mousePressEvent(self, event):
-        hit = self._part_at(event.position().toPoint()) if self._footers and event.button() == Qt.MouseButton.LeftButton else None
+        hit = self._part_at(event.position().toPoint()) if (self._footers or self._players) and event.button() == Qt.MouseButton.LeftButton else None
+        if hit is not None and hit[1] == "seek" and hit[4]:
+            self._scrub = hit; self._scrub_to(hit[0], event.position().x()); event.accept(); return
         if hit is not None:
             self._pressed = hit; self.viewport().update(); event.accept(); return       # a button press is not the start of a text selection
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self._scrub is not None:
+            self._scrub = None; event.accept(); return
         pressed, self._pressed = self._pressed, None
         if pressed is not None:
             self.viewport().update()
@@ -1195,7 +1523,7 @@ class Transcript(QTextBrowser):
         super().mouseReleaseEvent(event)
 
     def viewportEvent(self, event):
-        if event.type() == QEvent.Type.ToolTip and self._footers:
+        if event.type() == QEvent.Type.ToolTip and (self._footers or self._players):
             hit = self._part_at(event.pos())
             if hit is not None:
                 if hit[1] != "speed":                       # the speed's own text is shown as soon as the pointer arrives
@@ -1204,7 +1532,12 @@ class Transcript(QTextBrowser):
         return super().viewportEvent(event)
 
     def _activate(self, index: int, name: str):
-        if name == "copy":
+        if name == "play":
+            path, _seconds = self._audio_info(index)
+            if path and self._audio is not None: self._audio.toggle(path)
+        elif name == "download":
+            self.message_action.emit("save_audio", index)
+        elif name == "copy":
             QGuiApplication.clipboard().setText(str(self._message(index).get("content", "")))
             self._reply_copied = index; self.viewport().update()
             QTimer.singleShot(1600, lambda: self._forget_reply_copied(index))
@@ -1223,8 +1556,8 @@ class Transcript(QTextBrowser):
 
     def createMimeDataFromSelection(self):
         data = super().createMimeDataFromSelection()          # the invisible footer marker is not part of what the reader copied
-        if data.hasText(): data.setText(data.text().replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "").replace(THINK_MARK, ""))
-        if data.hasHtml(): data.setHtml(data.html().replace(FOOTER_MARK, "").replace(BUBBLE_MARK, "").replace(THINK_MARK, ""))
+        if data.hasText(): data.setText(self._strip(data.text()))
+        if data.hasHtml(): data.setHtml(self._strip(data.html()))
         return data
 
 

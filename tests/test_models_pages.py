@@ -183,6 +183,21 @@ class FindModelsPageTests(unittest.TestCase):
         self.page.rows["Tiny-Q4_K_M.gguf"].button.click()
         self.assertEqual(load[0], [str(target.resolve())])
 
+    def test_a_speech_model_arrives_with_its_projector_and_the_app_finds_it(self):
+        from gui import capabilities
+        self.hub.stop(); self.hub = FakeHub({"acme/Voice-GGUF": {"downloads": 50, "files": {"Voice-Q4_K_M.gguf": model_bytes("Voice"), "mmproj-Voice-F16.gguf": b"P" * 20_000, "mmproj-Voice-Q8_0.gguf": b"Q" * 9_000}}}).start()
+        dispose(self.page); self.page = FindModelsPage(self.root, base=self.hub.base); self.page.show()
+        self.search("voice"); self.select(0)
+        row = self.page.rows["Voice-Q4_K_M.gguf"]
+        self.assertIn("with projector", row.detail.text()); self.assertIn("mmproj-Voice-F16.gguf", row.toolTip())   # a speech model gets the full-precision codec
+        self.assertNotIn("mmproj-Voice-Q8_0.gguf", row.toolTip()); self.assertEqual(len(self.page.variants), 1)                      # projectors are not rows of their own
+        done = Spy(self.page.downloaded); row.button.click()
+        self.assertTrue(wait_for(lambda: done.count() == 1))
+        model = self.root / "acme/Voice-GGUF/Voice-Q4_K_M.gguf"
+        self.assertEqual(sorted(p.name for p in model.parent.iterdir()), ["Voice-Q4_K_M.gguf", "mmproj-Voice-F16.gguf"])
+        self.assertEqual(capabilities.find_projector(model).name, "mmproj-Voice-F16.gguf")                                            # where the chat looks for it
+        self.assertEqual(done[0][0], [str(model.resolve()), str((model.parent / "mmproj-Voice-F16.gguf").resolve())])
+
     def test_only_one_download_runs_at_a_time(self):
         self.search(); self.select(0)
         self.hub.cut_after.clear()

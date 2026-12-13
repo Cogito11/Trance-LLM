@@ -39,8 +39,27 @@ class GroupingTests(unittest.TestCase):
                  F("big/m-Q5_K_M-00001-of-00002.gguf", 300), F("big/m-Q5_K_M-00002-of-00002.gguf", 300),
                  F("broken/m-Q2_K-00001-of-00003.gguf", 100), F("broken/m-Q2_K-00003-of-00003.gguf", 100)]
         got = hub.variants(files)
-        self.assertEqual([(v.label, v.size, len(v.files)) for v in got], [("Q4_K_M", 400, 1), ("Q5_K_M", 600, 2), ("Q8_0", 800, 1)])   # smallest first
+        self.assertEqual([(v.label, sum(f.size for f in v.files), len(v.files)) for v in got], [("Q4_K_M", 400, 1), ("Q5_K_M", 600, 2), ("Q8_0", 800, 1)])   # smallest first
+        self.assertEqual([[c.path for c in v.companions] for v in got], [["mmproj-x-F16.gguf"], [], ["mmproj-x-F16.gguf"]])                  # the lone projector beside the root files goes with them
+        self.assertEqual([v.size for v in got], [1300, 600, 1700])                                                                          # and is part of what is downloaded
         self.assertEqual(got[1].key, "big/m-Q5_K_M-00001-of-00002.gguf")                                                                    # the first part is the one to load
+
+    def test_the_projector_that_belongs_to_a_model_is_attached_not_offered(self):
+        files = [F("LFM3-Audio-2B-Q4_K_M.gguf", 700), F("LFM3-Audio-2B-Q8_0.gguf", 1200), F("mmproj-LFM3-Audio-2B-Q4_0.gguf", 90),
+                 F("mmproj-LFM3-Audio-2B-F16.gguf", 300), F("mmproj-LFM3-Audio-2B-Q8_0.gguf", 160), F("mmproj-Other-7B-F16.gguf", 999)]
+        got = hub.variants(files)
+        self.assertEqual([v.key for v in got], ["LFM3-Audio-2B-Q4_K_M.gguf", "LFM3-Audio-2B-Q8_0.gguf"])                                        # projectors are not choices
+        self.assertEqual({c.path for v in got for c in v.companions}, {"mmproj-LFM3-Audio-2B-F16.gguf"})                                    # a speech model gets the full-precision codec
+        self.assertEqual(got[0].size, 1000); self.assertEqual(len(got[0].files), 1)                                                         # a companion is not a "part"
+
+    def test_a_vision_model_gets_the_quantization_the_model_cards_recommend(self):
+        files = [F("Qwen3-VL-4B-Q4_K_M.gguf", 700), F("mmproj-Qwen3-VL-4B-F16.gguf", 300), F("mmproj-Qwen3-VL-4B-Q8_0.gguf", 160)]
+        self.assertEqual([c.path for c in hub.variants(files)[0].companions], ["mmproj-Qwen3-VL-4B-Q8_0.gguf"])
+
+    def test_projectors_are_matched_within_their_own_folder_and_never_guessed(self):
+        files = [F("a/M-Q4_K_M.gguf", 10), F("a/mmproj-M-F16.gguf", 5), F("b/M-Q4_K_M.gguf", 10), F("b/mmproj-X-F16.gguf", 5), F("b/mmproj-Y-F16.gguf", 5)]
+        got = {v.key: [c.path for c in v.companions] for v in hub.variants(files)}
+        self.assertEqual(got, {"a/M-Q4_K_M.gguf": ["a/mmproj-M-F16.gguf"], "b/M-Q4_K_M.gguf": []})          # two projectors, neither named for the model: none
 
     def test_mtp_drafters_are_not_offered_as_models(self):
         files = [F("m-Q4_K_M.gguf", 400), F("mtp-m.gguf", 20), F("MTP/mtp-m-Q4_0.gguf", 14), F("MTP/m-Q8_0-MTP.gguf", 30)]
@@ -194,6 +213,22 @@ class FakeServerTests(unittest.TestCase):
         self.assertFalse(list(self.root.rglob("*.part")))
         self.assertEqual(seen[-1], (len(DATA), len(DATA)))
         self.assertEqual(hub.local_state(self.repo, v, self.root), ("done", len(DATA)))
+
+    def test_a_projector_is_downloaded_checked_and_resumed_with_its_model(self):
+        self.hub.stop()
+        files = {"Voice-Q4_K_M.gguf": DATA, "mmproj-Voice-F16.gguf": b"P" * 4000}
+        self.hub = FakeHub({"acme/Voice-GGUF": {"downloads": 1, "files": files}}).start()
+        v = next(iter(hub.variants(hub.list_files("acme/Voice-GGUF", base=self.hub.base))))
+        self.assertEqual((len(v.files), len(v.companions), v.size), (1, 1, len(DATA) + 4000))
+        self.assertEqual(hub.local_state("acme/Voice-GGUF", v, self.root), ("none", 0))
+        paths = hub.download("acme/Voice-GGUF", v, self.root, lambda d, t: None, lambda: False, base=self.hub.base)
+        self.assertEqual([p.name for p in paths], ["Voice-Q4_K_M.gguf", "mmproj-Voice-F16.gguf"])
+        self.assertEqual({p.parent for p in paths}, {(self.root / "acme/Voice-GGUF").resolve()})              # beside the model, where the app looks for it
+        self.assertEqual(hub.local_state("acme/Voice-GGUF", v, self.root)[0], "done")
+        (self.root / "acme/Voice-GGUF/mmproj-Voice-F16.gguf").unlink()                                          # an older download made without it
+        self.assertEqual(hub.local_state("acme/Voice-GGUF", v, self.root)[0], "partial")                      # offers to fetch what is missing
+        hub.download("acme/Voice-GGUF", v, self.root, lambda d, t: None, lambda: False, base=self.hub.base)
+        self.assertEqual(hub.local_state("acme/Voice-GGUF", v, self.root)[0], "done")
 
     def test_split_models_download_every_part_into_one_folder(self):
         v = self.variant("Q6_K"); seen = []

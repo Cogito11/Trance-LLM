@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from gui.gguf import discover_gguf, read_chat_template, read_gguf_info, supports_thinking, thinking_can_turn_off, thinking_levels
+from gui.gguf import discover_gguf, read_chat_template, read_gguf_info, read_projector_abilities, supports_thinking, thinking_can_turn_off, thinking_levels
 
 
 def _s(text: str) -> bytes:
@@ -17,6 +17,7 @@ def _s(text: str) -> bytes:
 
 def kv_str(key, value): return _s(key) + struct.pack("<I", 8) + _s(value)
 def kv_u32(key, value): return _s(key) + struct.pack("<I", 4) + struct.pack("<I", value)
+def kv_bool(key, value): return _s(key) + struct.pack("<I", 7) + struct.pack("<?", value)
 def kv_f32(key, value): return _s(key) + struct.pack("<I", 6) + struct.pack("<f", value)
 def kv_u32_array(key, values): return _s(key) + struct.pack("<I", 9) + struct.pack("<IQ", 4, len(values)) + b"".join(struct.pack("<I", v) for v in values)
 def kv_str_array(key, values): return _s(key) + struct.pack("<I", 9) + struct.pack("<IQ", 8, len(values)) + b"".join(_s(v) for v in values)
@@ -185,3 +186,29 @@ class DiscoveryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectorTests(unittest.TestCase):
+    def test_a_projector_says_what_it_can_encode(self):
+        with tempfile.TemporaryDirectory() as d:
+            both = write(Path(d) / "mmproj-a.gguf", kv_str("general.architecture", "clip"), kv_bool("clip.has_vision_encoder", True), kv_bool("clip.has_audio_encoder", True))
+            vision = write(Path(d) / "mmproj-b.gguf", kv_str("general.architecture", "clip"), kv_bool("clip.has_vision_encoder", True))
+            silent = write(Path(d) / "mmproj-c.gguf", kv_str("general.architecture", "clip"))       # a speech model's projector holds a codec, not an encoder
+            self.assertEqual(read_projector_abilities(both), {"vision": True, "audio": True})
+            self.assertEqual(read_projector_abilities(vision), {"vision": True, "audio": False})
+            self.assertEqual(read_projector_abilities(silent), {"vision": False, "audio": False})
+            (Path(d) / "junk.gguf").write_bytes(b"not gguf")
+            with self.assertRaises(ValueError): read_projector_abilities(Path(d) / "junk.gguf")
+
+
+class CodecTests(unittest.TestCase):
+    def test_speech_codecs_are_companions_not_models(self):
+        from gui.gguf import helper_kind
+        for name in ("qwen-tokenizer-12hz-Q4_K_M.gguf", "qwen-tokenizer-12hz-Q8_0.gguf", "WavTokenizer-Large-75-F16.gguf", "model-codec-F16.gguf", "x-vocoder.gguf"):
+            self.assertEqual(helper_kind(name), "codec", name)
+        for name in ("qwen-talker-1.7b-base-Q8_0.gguf", "Qwen3-8B-Q4_K_M.gguf", "Llama-3.2-3B-Instruct-Q4_K_M.gguf", "mmproj-M-F16.gguf"):
+            self.assertNotEqual(helper_kind(name), "codec", name)
+        with tempfile.TemporaryDirectory() as d:
+            codec = write(Path(d) / "qwen-tokenizer-12hz-Q4_K_M.gguf", kv_str("general.architecture", "qwen3-tts"))
+            with self.assertRaisesRegex(ValueError, "loaded together with a speech model"): read_gguf_info(codec)
+            self.assertEqual(discover_gguf([Path(d)]), [])                                                          # and it is not listed
