@@ -45,7 +45,7 @@ from .runtimes import RuntimeManager, discover as discover_release
 from . import APP_NAME, hardware
 from .storage import ROOT, STATE, atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
-from .widgets import (AttachmentStrip, IMAGE_EXTENSIONS, LineIconButton, rounded_thumbnail, Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
+from .widgets import (AttachmentStrip, CollapsibleSection, IMAGE_EXTENSIONS, LineIconButton, rounded_thumbnail, Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
                       LinkedSlider, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
 from . import theme
@@ -69,7 +69,7 @@ def label(text, name=None):
     return widget
 
 
-SIDEBAR_WIDTH, GENERATION_WIDTH = 230, 264           # the two side panels
+SIDEBAR_WIDTH, GENERATION_WIDTH = 230, 280           # the two side panels
 # Side panels the person can hide: side -> the saved preference that says it is hidden. The sidebar can be hidden on any
 # screen; the generation panel only exists on Chat and Compare, and its button is on Chat.
 PANES = {"left": "hide_sidebar", "right": "hide_generation"}
@@ -325,7 +325,7 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea(); scroll.setObjectName("generationScroll"); scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); outer.addWidget(scroll)
         content = QWidget(); content.setObjectName("generationContent"); scroll.setWidget(content)
-        settings = QVBoxLayout(content); settings.setContentsMargins(20,22,20,12); settings.setSpacing(9)
+        settings = QVBoxLayout(content); settings.setContentsMargins(12,22,12,12); settings.setSpacing(10)
         settings.addWidget(label("GENERATION", "eyebrow"))
         self.settings_scope = label("No model loaded","settingsScope"); self.settings_scope.setWordWrap(True); settings.addWidget(self.settings_scope)
         self.temperature = NoWheelDoubleSpinBox(); self.temperature.setRange(.05,2); self.temperature.setSingleStep(.05); self.temperature.setValue(self.preferences.get("temperature",.8))
@@ -362,47 +362,62 @@ class MainWindow(QMainWindow):
         self.context_slider = LinkedSlider(self.context_spin, to_pos=lambda v: 0, to_value=lambda p: 0, maximum=1)
         self.context_spin.valueChanged.connect(lambda _v: self._update_apply_state())
         self.setting_rows = {}
+        self.setting_sections = {}                                   # key -> CollapsibleSection: each group of settings is a rounded outline that can be folded
+        current = [settings]                                         # where the next row goes: the open section's body
         def row(title, field, help_text, slider=None):
             widget = SettingRow(title, field, help_text, slider); widget.help_changed.connect(self._show_setting_help)
-            self.setting_rows[title] = widget; settings.addWidget(widget); return widget
-        def heading(title, trailing=None):
-            line = QHBoxLayout(); line.setContentsMargins(0,6,0,0); line.addWidget(label(title,"eyebrow")); line.addStretch()
-            if trailing is not None: line.addWidget(trailing)
-            settings.addLayout(line)
+            self.setting_rows[title] = widget; current[0].addWidget(widget); return widget
+        def section(key, title, trailing=None):
+            box = CollapsibleSection(title, trailing); box.toggled.connect(lambda open_, k=key: self._section_toggled(k, open_))
+            self.setting_sections[key] = box; settings.addWidget(box); current[0] = box.body
         self.reset_sampling = button("Reset", self._reset_sampling); self.reset_sampling.setObjectName("linkButton")
         self.reset_sampling.setCursor(Qt.CursorShape.PointingHandCursor)
-        heading("SAMPLING", self.reset_sampling)
+        section("sampling", "SAMPLING", self.reset_sampling)
         row("Temperature", self.temperature, "Controls randomness. Lower values give more predictable replies; higher values add variety.", self.temperature_slider)
         row("Top P", self.top_p, "Keeps likely next tokens up to this total probability. Lower values narrow the choices.", self.top_p_slider)
         row("Top K", self.top_k, "Limits each choice to the K most likely tokens. Set 0 to allow the whole vocabulary.", self.top_k_slider)
-        self.sampling_note = label("","parameterDescription"); self.sampling_note.setWordWrap(True); settings.addWidget(self.sampling_note)    # where the three values above came from
+        self.sampling_note = label("","parameterDescription"); self.sampling_note.setWordWrap(True); current[0].addWidget(self.sampling_note)    # where the three values above came from
         row("Seed", self.seed, "Use the same seed with an identical model, prompt and settings to repeat a response. GGUF models start with Random, a new seed every time.")
-        heading("OUTPUT")
+        section("output", "OUTPUT")
         row("Max tokens", self.max_tokens, "Caps the reply length. No limit lets the model finish its answer, up to what its context window holds.")
         row("Thinking", self.think_combo, "Lets a model that supports it reason before it answers. The reasoning is shown in a fold above the reply.")
         # The speech section is only there for a model that can speak, so the panel stays as short as it was for every other model.
-        self.speech_heading = QWidget(); line = QHBoxLayout(self.speech_heading); line.setContentsMargins(0,6,0,0); line.addWidget(label("SPEECH","eyebrow")); settings.addWidget(self.speech_heading)
+        section("speech", "SPEECH")
         row("Voice", self.voice_combo, "The voice a model that can speak uses for its audio replies, from the voices that model offers. Each model remembers its own.")
-        row("Reference voice", self.reference_button, "A short recording (wav or mp3) of a voice to copy. Only models that can clone a voice use it, and some need one. It replaces the predefined voice.")
+        row("Reference voice", self.reference_button, "A short recording (wav or mp3) of a voice to copy. Only models that can clone a voice use it, and some need one. It replaces the predefined voice. A model with no voice of its own makes one up; without a clip, the app keeps the first sentence's voice for the rest of the reply.")
         row("Reference text", self.reference_text, "What is said in the reference clip. Some models (such as Qwen3-TTS) clone more closely with it.")
         row("Language", self.language_combo, "The language of the text, as a code such as en, de or zh. Auto leaves it to the model. Not every model uses it.")
         row("Speed", self.speed_spin, "How fast the voice speaks, relative to the model's own pace (1 is normal). Only some models can change it; the others say so.")
-        heading("MODEL")
+        section("model", "MODEL")
         row("Context", self.context_spin, "How much the model can keep in mind at once, conversation and reply together. Larger windows use more memory. Takes effect when the model reloads.", self.context_slider)
-        self.context_note = label("","parameterDescription"); self.context_note.setWordWrap(True); settings.addWidget(self.context_note)
-        self.apply_context = button("Apply and reload", self._apply_context, primary=True); settings.addWidget(self.apply_context)
+        self.context_note = label("","parameterDescription"); self.context_note.setWordWrap(True); current[0].addWidget(self.context_note)
+        self.apply_context = button("Apply and reload", self._apply_context, primary=True); current[0].addWidget(self.apply_context)
         settings.addStretch()
         # The description of whatever setting is hovered or focused lives here, so the rows themselves stay compact and nothing scrolls.
         self.settings_help = label(self.DEFAULT_HELP,"parameterDescription"); self.settings_help.setWordWrap(True); self.settings_help.setAlignment(Qt.AlignmentFlag.AlignTop)
         help_box = QFrame(); help_box.setObjectName("settingsHelp"); help_layout = QVBoxLayout(help_box); help_layout.setContentsMargins(20,12,20,14)
         help_layout.addWidget(self.settings_help); help_box.setFixedHeight(106); outer.addWidget(help_box)
         layout.addWidget(self.settings)
+        self._restore_sections()
 
     # ---- the generation panel -----------------------------------------------------------------------------------------
     # One fixed layout for every model: sampling, output, then the model's context window. A setting that does not apply to
     # the loaded model stays in place, dimmed, with a tooltip that says why. Trance models share one set of values. Each
     # GGUF model starts from what its file (or its authors) recommend and remembers what you change, along with its
     # context window, which only takes effect when the model is reloaded.
+
+    def _section_toggled(self, key, open_):
+        """Remember which groups of settings are folded, so the panel comes back the way it was left."""
+        folded = set(self.preferences.get("folded_sections", []))
+        (folded.discard if open_ else folded.add)(key)
+        self.preferences = {**self.preferences, "folded_sections": sorted(folded)}
+        self._save_preferences()
+
+    def _restore_sections(self):
+        for key in self.preferences.get("folded_sections", []):
+            box = self.setting_sections.get(key)
+            if box is not None:
+                box.blockSignals(True); box.set_expanded(False); box.blockSignals(False)
 
     DEFAULT_HELP = "Hover or select a setting to see what it does."
     SPEECH_ROWS = ("Voice", "Reference voice", "Reference text", "Language", "Speed")
@@ -559,8 +574,7 @@ class MainWindow(QMainWindow):
         for title, widget in self.setting_rows.items():
             fits = applies.get(title, True)
             widget.set_available(fits and idle, "" if fits else reasons.get(title, ""))
-        self.speech_heading.setVisible(speaks)
-        for title in self.SPEECH_ROWS: self.setting_rows[title].setVisible(speaks)
+        self.setting_sections["speech"].setVisible(speaks)                   # the whole group, outline and all, only for a model that speaks
         self.reset_sampling.setEnabled(self.reset_sampling.isEnabled() and idle)
 
     # -- thinking, mirrored from the Think button under the message box
@@ -920,7 +934,7 @@ class MainWindow(QMainWindow):
         self.think_button.toggled.connect(lambda _on: self._sync_thinking_combo())      # Medium -> High does not toggle the button
         # Always on screen: the share of the model's context window the chat uses, with the exact count on hover.
         self.context_label = ShrinkableLabel("Context 0% Used"); self.context_label.setObjectName("composerHint"); self._engine_context = {}   # gives up width before the buttons do in a narrow window
-        self.attach_button = LineIconButton("attach", 28); self.attach_button.setAccessibleName("Attach pictures"); self.attach_button.clicked.connect(self._choose_pictures)
+        self.attach_button = LineIconButton("plus", 28, circle=True); self.attach_button.setAccessibleName("Attach pictures"); self.attach_button.clicked.connect(self._choose_pictures)
         self.voice_button = LineIconButton("speaker", 28); self.voice_button.setCheckable(True); self.voice_button.setAccessibleName("Read replies out loud")
         self.voice_button.toggled.connect(self._voice_toggled)
         # The three choices about the next reply sit together on the left. They cost the message box no minimum width: the buttons are

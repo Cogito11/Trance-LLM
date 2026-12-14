@@ -194,6 +194,9 @@ QWidget#generationGroup, QWidget#settingRow {{ background: transparent; }}
 QLabel#parameter:disabled {{ color: {text_disabled}; }}
 QLabel#settingsScope {{ color: {text_muted}; font-size: 12px; }}
 QFrame#settingsHelp {{ background: transparent; border: none; border-top: 1px solid {border}; }}
+QFrame#settingsSection {{ background: transparent; border: 1px solid {border_strong}; border-radius: 12px; }}
+QFrame#settingsSection QWidget#settingsSectionHeader, QFrame#settingsSection QWidget#settingsSectionBody {{ background: transparent; border: none; }}
+QWidget#settingsSectionHeader:focus {{ background: {hover}; border-radius: 10px; }}
 QSlider {{ background: transparent; }}
 QSlider::groove:horizontal {{ height: 4px; background: {border_strong}; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 2px; }}

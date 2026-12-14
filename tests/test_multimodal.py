@@ -21,7 +21,7 @@ import fake_openai  # noqa: E402
 from test_backends import FAKE_SERVER, Recorder, pump  # noqa: E402
 
 from gui import capabilities, media  # noqa: E402
-from gui.speech_text import CHUNK_CHARS, plain_speech_text, split_for_speech  # noqa: E402
+from gui.speech_text import CHUNK_CHARS, plain_speech_text, split_for_speech, split_sentences  # noqa: E402
 from gui.backends.llama_server import LlamaServerBackend  # noqa: E402
 from gui.backends.router import BackendRouter  # noqa: E402
 from gui.backends.speech import build_speech_payload  # noqa: E402
@@ -169,6 +169,18 @@ class SpeechTextTests(unittest.TestCase):
         pieces = split_for_speech(script, 120)
         self.assertTrue(all(p.startswith("<|speaker:") for p in pieces[1:] + pieces[:1]), pieces[:3])              # no piece is left without a voice
         self.assertTrue(pieces[-1].startswith("<|speaker:1|>")); self.assertIn("Bob", pieces[-1])
+
+
+class SentenceSplitTests(unittest.TestCase):
+    def test_each_sentence_is_a_piece_and_tiny_ones_join_their_neighbour(self):
+        text = "The first sentence is long enough to stand alone. Yes. The third sentence is also long enough. Is this the end? It is the end of the paragraph."
+        self.assertEqual(split_sentences(text), ["The first sentence is long enough to stand alone.", "Yes. The third sentence is also long enough.", "Is this the end? It is the end of the paragraph."])
+        self.assertEqual(split_sentences("One sentence only."), ["One sentence only."]); self.assertEqual(split_sentences(" "), [])
+
+    def test_paragraphs_are_cuts_and_speaker_tags_are_carried(self):
+        self.assertEqual(split_sentences("First paragraph is fairly short.\n\nSecond paragraph is also short."), ["First paragraph is fairly short.", "Second paragraph is also short."])
+        pieces = split_sentences("<|speaker:1|> Hello there my dear friend. How are you doing today my friend?")
+        self.assertEqual(pieces, ["<|speaker:1|> Hello there my dear friend.", "<|speaker:1|> How are you doing today my friend?"])
 
 
 class WavJoinTests(unittest.TestCase):
@@ -338,7 +350,8 @@ class SpeechBackendTests(BackendCase):
         refused = self.run_logged("pocket-tts.gguf", "hello", {"mode": "speak"})
         self.assertEqual(refused, []); self.assertIn("needs a speaker reference", self.rec.payload("failed"))
         sent = self.run_logged("pocket-tts.gguf", "hello there", {"mode": "speak", "speaker_ref_b64": ref, "speaker_ref_text": "words in the clip", "lang": "en"})
-        self.assertEqual(sent, [{"input": "hello there", "voice": None, "lang": "en", "speed": None, "ref": True, "ref_len": len(ref), "ref_text": "words in the clip"}])
+        self.assertEqual([{k: v for k, v in r.items() if k != "pitch"} for r in sent],
+                         [{"input": "hello there", "voice": None, "lang": "en", "speed": None, "ref": True, "ref_len": len(ref), "ref_text": "words in the clip"}])
         self.assertIsNotNone(self.rec.payload("audio"))
 
     def test_speed_reaches_a_model_that_supports_it_and_is_refused_by_one_that_does_not(self):
@@ -346,6 +359,39 @@ class SpeechBackendTests(BackendCase):
         self.assertEqual(sent[0]["speed"], 1.5)
         self.run_logged("tiny-audio.gguf", "fast words", {"mode": "reply", "voice": "male", "speed": 1.5})            # LFM3-Audio cannot change pace
         finished = self.rec.payload("finished"); self.assertIn("does not support speed", finished["speech_error"])      # the written reply survives
+
+    SENTENCES = "The weather today is lovely and warm. We are going to the beach this afternoon. Bring a towel and some sunscreen. Dinner will be at seven o'clock."
+
+    def test_a_model_with_no_voice_of_its_own_keeps_one_voice_across_the_sentences(self):
+        sent = self.run_logged("qwen3-tts-base.gguf", self.SENTENCES, {"mode": "speak"})
+        self.assertEqual(len(sent), 4)                                                                        # one request per sentence
+        self.assertFalse(sent[0]["ref"]); self.assertTrue(all(r["ref"] for r in sent[1:]))                    # the first sentence makes up a voice, the rest follow it
+        self.assertEqual({r["ref_text"] for r in sent[1:]}, {"The weather today is lovely and warm."})        # with what was said, so it clones closely
+        self.assertTrue(all(abs(r["pitch"] - sent[0]["pitch"]) < 10 for r in sent[1:]), [r["pitch"] for r in sent])   # every sentence in the first one's voice
+        self.assertIsNotNone(self.rec.payload("audio")); self.assertIsNone(self.rec.payload("failed"))
+
+    def test_without_the_lock_a_model_with_no_voice_changes_voice_between_requests(self):
+        # the control for the test above: asked sentence by sentence with no reference, the fake (like Qwen3-TTS Base) draws a new voice each time
+        pitches = set()
+        for _ in range(3):
+            pitches |= {r["pitch"] for r in self.run_logged("qwen3-tts-base.gguf", "A single sentence that is long enough.", {"mode": "speak"})}
+        self.assertGreater(len(pitches), 1)
+
+    def test_a_voice_the_model_offers_or_a_clip_the_person_chose_is_never_replaced(self):
+        long = " ".join(self.SENTENCES for _ in range(3))
+        voiced = self.run_logged("tiny-tts.gguf", long, {"mode": "speak", "voice": "alice"})
+        self.assertGreater(len(voiced), 1); self.assertFalse(any(r["ref"] for r in voiced))                    # a predefined voice already holds
+        ref = base64.b64encode(fake_openai.make_wav(0.5, tone=300.0)).decode()
+        cloned = self.run_logged("qwen3-tts-base.gguf", self.SENTENCES, {"mode": "speak", "speaker_ref_b64": ref, "speaker_ref_text": "mine"})
+        self.assertEqual(len(cloned), 1); self.assertTrue(cloned[0]["ref"] and cloned[0]["ref_text"] == "mine")   # the person's clip is used as it is, in ordinary pieces
+
+    def test_a_model_that_refuses_references_is_spoken_to_normally_and_remembered(self):
+        sent = self.run_logged("soprano.gguf", self.SENTENCES, {"mode": "speak"})
+        self.assertIsNone(self.rec.payload("failed")); self.assertIsNotNone(self.rec.payload("audio"))        # the refusal is not an error
+        self.assertEqual([r["input"] for r in sent][0], "The weather today is lovely and warm."); self.assertFalse(any(r["ref"] for r in sent))
+        self.assertEqual(" ".join(r["input"] for r in sent), self.SENTENCES)                                   # nothing was lost or said twice
+        again = self.run_logged("soprano.gguf", self.SENTENCES, {"mode": "speak"})
+        self.assertEqual([r["input"] for r in again], [self.SENTENCES])                                       # next time: ordinary pieces, no sentence-by-sentence, no refused request
 
     def test_the_router_forwards_audio_and_knows_what_the_loaded_model_can_do(self):
         router = BackendRouter(binary=None, resolver=lambda: self.runtime); rec = Recorder(router, "audio", "loaded", "finished")

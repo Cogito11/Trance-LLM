@@ -15,12 +15,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, QTimer, Signal
 
+import base64
 import json
 
 from .. import capabilities, media
 from ..gguf import read_gguf_info
 from ..runtime import external_environment
-from ..speech_text import plain_speech_text, split_for_speech
+from ..speech_text import plain_speech_text, split_for_speech, split_sentences
 from .openai_stream import ChatStream, build_payload
 from .speech import SpeechRequest, build_speech_payload
 
@@ -118,6 +119,10 @@ class LlamaServerBackend(QObject):
         self._speech_chunks: list[str] = []         # the text of an utterance, cut into pieces the model can say in one request
         self._speech_clips: list[bytes] = []        # the audio of the pieces said so far
         self._speech_elapsed = 0.0
+        self._lock_voice = False                    # keeping one voice across the pieces of an utterance by feeding the first piece back in as a reference
+        self._locked_reference: tuple[bytes, str] | None = None
+        self._request_has_lock = False              # the request now running carries that reference
+        self._no_reference_models: set[str] = set() # models that refused a reference: they are spoken to in the ordinary way
 
     @property
     def busy(self) -> bool:
@@ -284,7 +289,14 @@ class LlamaServerBackend(QObject):
         """Say ``text``. A model's written reply (``written``) is first made plain, because Markdown marks are noise when
         spoken; text typed for a speech model is said as typed. Long text goes out in pieces, because a speech model stops
         after a fixed number of audio frames, and the pieces' audio is joined when the last one is back."""
-        chunks = split_for_speech(plain_speech_text(text) if written else text.strip())
+        prepared = plain_speech_text(text) if written else text.strip()
+        # A model with no predefined voices and no reference clip invents a voice for every request, and may change it from one
+        # sentence to the next. For such a model each sentence is its own request and the first one's audio is the voice for the
+        # rest (see _speak_next). A model that turns out to refuse references is remembered and spoken to in the ordinary way.
+        model = self._pending["model"]
+        self._lock_voice = not plan.get("speaker_ref_b64") and not plan.get("voice") and not self._caps.get("voices") and model not in self._no_reference_models
+        self._locked_reference, self._request_has_lock = None, False
+        chunks = split_sentences(prepared) if self._lock_voice else split_for_speech(prepared)
         self._speech_plan_now, self._speech_chunks, self._speech_clips, self._speech_elapsed = plan, chunks, [], 0.0
         if not chunks:
             self._speech_failed("There is nothing to say: the message has no text."); return
@@ -294,7 +306,12 @@ class LlamaServerBackend(QObject):
     def _speak_next(self):
         index, total = len(self._speech_clips), len(self._speech_chunks)
         self.state_changed.emit("Speaking\u2026" if total == 1 else f"Speaking\u2026 ({index + 1} of {total})")
-        payload = build_speech_payload(Path(self._pending["model"]).name, self._speech_chunks[index], self._speech_plan_now)
+        plan, self._request_has_lock = self._speech_plan_now, False
+        if self._lock_voice and self._locked_reference is not None and index >= 1:
+            clip, said = self._locked_reference
+            plan = {**plan, "speaker_ref_b64": base64.b64encode(clip).decode("ascii"), "speaker_ref_text": said}
+            self._request_has_lock = True
+        payload = build_speech_payload(Path(self._pending["model"]).name, self._speech_chunks[index], plan)
         request = SpeechRequest(f"http://127.0.0.1:{self._port}/v1/audio/speech", payload, {"Authorization": f"Bearer {self._token}"}, parent=self)
         request.done.connect(self._speech_done)
         request.failed.connect(self._speech_failed)
@@ -311,6 +328,8 @@ class LlamaServerBackend(QObject):
         if result.get("cancelled"):
             self._finish({**info, "reason": "cancelled", "generated_tokens": info.get("generated_tokens", 0), "elapsed_seconds": info.get("elapsed_seconds", 0)}); return
         self._speech_clips.append(result["data"]); self._speech_elapsed += result.get("elapsed_seconds", 0)
+        if self._lock_voice and len(self._speech_clips) == 1 and len(self._speech_chunks) > 1:
+            self._locked_reference = (result["data"], self._speech_chunks[0])           # the voice the model made up for the first sentence
         if len(self._speech_clips) < len(self._speech_chunks):
             self._speak_next(); return
         try: audio = media.join_wavs(self._speech_clips)
@@ -321,6 +340,11 @@ class LlamaServerBackend(QObject):
 
     def _speech_failed(self, message: str):
         self._reap_speech()
+        if self._request_has_lock and self._pending is not None:
+            # This model would not take the reference. Remember that, drop it, and say the same piece again without one.
+            self._no_reference_models.add(self._pending["model"])
+            self._lock_voice, self._locked_reference, self._request_has_lock = False, None, False
+            self._speak_next(); return
         if not self.running: message = self._server_message("The llama.cpp server stopped unexpectedly.")
         if self._reply_info:                       # the reply was written; only its voice is missing, so the text is kept
             self._finish({**self._reply_info, "speech_error": message})

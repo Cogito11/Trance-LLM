@@ -5,11 +5,25 @@ import io
 import json
 import os
 import math
+import random
+import base64
 import struct
 import threading
 import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def tone_of(b64: str) -> float | None:
+    """The pitch of a reference clip, from its zero crossings: the fake's stand-in for a model hearing a voice."""
+    try:
+        with wave.open(io.BytesIO(base64.b64decode(b64))) as w:
+            frames, rate = w.readframes(w.getnframes()), w.getframerate()
+        samples = struct.unpack("<" + "h" * (len(frames) // 2), frames)
+        crossings = sum(1 for a, b in zip(samples, samples[1:]) if (a < 0) != (b < 0))
+        return crossings / 2 / (len(samples) / rate)
+    except Exception:
+        return None
 
 
 def make_wav(seconds: float, rate: int = 24000, tone: float = 440.0) -> bytes:
@@ -30,6 +44,7 @@ class Handler(BaseHTTPRequestHandler):
     speech_delay = 0.0
     needs_ref = False          # like Pocket TTS: produces nothing useful without a speaker reference clip
     speed_ok = True            # models that cannot change pace reject a speed other than 1
+    reject_ref = False         # like Soprano: has one fixed voice and refuses a speaker reference
     frame_chars = 400          # a model stops after a fixed number of audio frames, silently: here, after this many characters
     pieces = ["Hello", " from", " the", " fake", " server", "."]
     delay = 0.0
@@ -55,13 +70,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": {"message": "this model needs a speaker reference clip"}})
         if body.get("speed") not in (None, 1, 1.0) and not self.speed_ok:
             return self._json(400, {"error": {"message": "this model does not support speed"}})
+        if self.reject_ref and body.get("speaker_ref_b64"):
+            return self._json(400, {"error": {"message": "speaker reference is not supported by this model"}})
+        # Without a voice or a reference the fake, like Qwen3-TTS Base, invents a new voice (a pitch) for every request; with a reference it follows it.
+        heard = tone_of(body["speaker_ref_b64"]) if body.get("speaker_ref_b64") else None
+        pitch = heard if heard else (440.0 if body.get("voice") or body.get("speaker_ref_b64") else random.choice([220.0, 262.0, 330.0, 392.0, 523.0, 659.0, 784.0]))
         log = os.environ.get("FAKE_SPEECH_LOG")
         if log:                                                      # one JSON line per request, for tests that run the server in another process
             with open(log, "a") as out:
                 out.write(json.dumps({"input": body.get("input"), "voice": body.get("voice"), "lang": body.get("lang"), "speed": body.get("speed"),
-                                      "ref": bool(body.get("speaker_ref_b64")), "ref_len": len(body.get("speaker_ref_b64") or ""), "ref_text": body.get("speaker_ref_text")}) + "\n")
+                                      "ref": bool(body.get("speaker_ref_b64")), "pitch": pitch, "ref_len": len(body.get("speaker_ref_b64") or ""), "ref_text": body.get("speaker_ref_text")}) + "\n")
         time.sleep(self.speech_delay)
-        wav = make_wav(max(0.6, 0.06 * len(str(body.get("input", ""))[:self.frame_chars])))
+        wav = make_wav(max(0.6, 0.06 * len(str(body.get("input", ""))[:self.frame_chars])), tone=pitch)
         self.send_response(200)
         self.send_header("Content-Type", "audio/wav"); self.send_header("Content-Length", str(len(wav)))
         self.end_headers()
@@ -118,11 +138,11 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
-def start(token=None, delay=0.0, port=0, inputs=None, outputs=None, voices=(), speech_delay=0.0, needs_ref=False, speed_ok=True, frame_chars=400):
+def start(token=None, delay=0.0, port=0, inputs=None, outputs=None, voices=(), speech_delay=0.0, needs_ref=False, speed_ok=True, frame_chars=400, reject_ref=False):
     """Start a server on a background thread; returns (server, port). Call server.shutdown() when done."""
     handler = type("H", (Handler,), {"token": token, "delay": delay, "seen": [], "inputs": inputs, "outputs": outputs,
                                      "voices": list(voices), "speech_delay": speech_delay,
-                                     "needs_ref": needs_ref, "speed_ok": speed_ok, "frame_chars": frame_chars})
+                                     "needs_ref": needs_ref, "speed_ok": speed_ok, "frame_chars": frame_chars, "reject_ref": reject_ref})
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

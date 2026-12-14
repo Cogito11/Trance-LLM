@@ -12,7 +12,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from gui import theme
-from gui.app import MainWindow
+from gui.app import GENERATION_WIDTH, MainWindow, SIDEBAR_WIDTH
 from gui.settings import ThemePreview
 from gui.storage import atomic_json, new_chat, read_json
 from gui.widgets import STYLE, ReflowRow
@@ -254,7 +254,7 @@ class PanelToggleTests(WindowCase):
         QTest.mouseClick(w.sidebar_toggle, Qt.MouseButton.LeftButton); self.settle()
         self.assertEqual(w.pages.width(), before + 230)
         QTest.mouseClick(w.settings_toggle, Qt.MouseButton.LeftButton); self.settle()
-        self.assertEqual(w.pages.width(), before + 230 + 264)
+        self.assertEqual(w.pages.width(), before + SIDEBAR_WIDTH + GENERATION_WIDTH)
 
     def test_hidden_panels_are_remembered_across_restarts(self):
         w = self.window(); self.chat(w)
@@ -298,7 +298,7 @@ class PanelToggleTests(WindowCase):
         before = w.pages.width()
         QTest.mouseClick(toggle, Qt.MouseButton.LeftButton); self.settle()
         self.assertFalse(w.settings.isVisibleTo(w)); self.assertFalse(toggle.is_open()); self.assertIn("Show", toggle.toolTip())
-        self.assertTrue(toggle.isVisibleTo(w)); self.assertEqual(w.pages.width(), before + 264, "Compare gets the room")
+        self.assertTrue(toggle.isVisibleTo(w)); self.assertEqual(w.pages.width(), before + GENERATION_WIDTH, "Compare gets the room")
         self.assertTrue(w.sidebar.isVisibleTo(w), "the sidebar is a separate choice")
         QTest.mouseClick(toggle, Qt.MouseButton.LeftButton); self.settle()
         self.assertTrue(w.settings.isVisibleTo(w)); self.assertTrue(toggle.is_open()); self.assertIn("Hide", toggle.toolTip())

@@ -82,6 +82,10 @@ def split_for_speech(text: str, limit: int = CHUNK_CHARS) -> list[str]:
                 if current and len(current) + 1 + len(part) > limit: pieces.append(current); current = part
                 else: current = f"{current} {part}" if current else part
         if current: pieces.append(current)
+    return _carry_speaker_tags(pieces)
+
+
+def _carry_speaker_tags(pieces: list[str]) -> list[str]:
     carried, out = "", []
     for piece in pieces:
         if carried and not _SPEAKER_TAG.match(piece): piece = f"{carried} {piece}"
@@ -89,3 +93,31 @@ def split_for_speech(text: str, limit: int = CHUNK_CHARS) -> list[str]:
         if tags: carried = tags[-1]
         out.append(piece)
     return out
+
+
+MIN_SENTENCE = 25          # a shorter sentence ("Hi.", "Yes, of course.") is joined to the next one: spoken alone it sounds clipped
+
+
+def split_sentences(text: str, limit: int = CHUNK_CHARS) -> list[str]:
+    """One piece per sentence (a paragraph break is always a cut), for speaking with one voice kept across the pieces.
+
+    A model that has no voice of its own makes one up for every request, and may change it between the sentences of one
+    request, so the backend speaks such a model sentence by sentence and feeds the first sentence's audio back in as the
+    voice to follow. A sentence longer than ``limit`` is cut at a comma or space; one under ``MIN_SENTENCE`` characters
+    is joined to its neighbour. Speaker tags are carried as in ``split_for_speech``.
+    """
+    text = text.strip()
+    if not text: return []
+    pieces: list[str] = []
+    for paragraph in re.split(r"\n\s*\n|\n", text):
+        paragraph = paragraph.strip()
+        if not paragraph: continue
+        current = ""
+        for sentence in _SENTENCE_END.split(paragraph):
+            for part in (_hard_split(sentence, limit) if len(sentence) > limit else [sentence]):
+                if current and len(current) < MIN_SENTENCE and len(current) + 1 + len(part) <= limit: current = f"{current} {part}"
+                else:
+                    if current: pieces.append(current)
+                    current = part
+        if current: pieces.append(current)
+    return _carry_speaker_tags(pieces)

@@ -401,9 +401,9 @@ class SpeechOptionTests(WindowCase):
     def test_the_speech_rows_follow_the_model_and_the_reference_clip(self):
         w = self.w; speech = ("Voice", "Reference voice", "Reference text", "Language", "Speed")
         self.load("plain"); self.assertFalse(any(self.enabled()[t] for t in speech))
-        self.assertFalse(w.speech_heading.isVisibleTo(w) or any(w.setting_rows[t].isVisibleTo(w) for t in speech))          # none of it is shown for a model that cannot speak
+        self.assertFalse(w.setting_sections["speech"].isVisibleTo(w) or any(w.setting_rows[t].isVisibleTo(w) for t in speech))          # none of it is shown for a model that cannot speak
         self.load("tts")
-        self.assertTrue(w.speech_heading.isVisibleTo(w) and all(w.setting_rows[t].isVisibleTo(w) for t in speech))
+        self.assertTrue(w.setting_sections["speech"].isVisibleTo(w) and all(w.setting_rows[t].isVisibleTo(w) for t in speech))
         on = self.enabled(); self.assertTrue(on["Voice"] and on["Reference voice"] and on["Language"] and on["Speed"]); self.assertFalse(on["Reference text"])    # nothing to transcribe yet
         self.assertEqual(w.reference_button.label(), "None")
         self.choose(self.clip())
@@ -467,6 +467,60 @@ def fake_openai_wav() -> bytes:
 def read_json_after(case, w):
     case.app.processEvents(); w._save_preferences()
     return read_json(case.state / "settings.json")
+
+
+class PanelSectionTests(WindowCase):
+    def header(self, key):
+        return self.w.setting_sections[key].header
+
+    def click(self, widget):
+        QTest.mouseClick(widget, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, widget.rect().center() - QPoint(40, 0)); self.app.processEvents()
+
+    def test_every_group_of_settings_is_a_rounded_outline_with_its_own_rows(self):
+        w = self.w; self.load("tts")
+        self.assertEqual(list(w.setting_sections), ["sampling", "output", "speech", "model"])
+        owners = {title: key for key, box in w.setting_sections.items() for title, row in w.setting_rows.items() if box.isAncestorOf(row)}
+        self.assertEqual(owners, {"Temperature": "sampling", "Top P": "sampling", "Top K": "sampling", "Seed": "sampling", "Max tokens": "output", "Thinking": "output",
+                                  "Voice": "speech", "Reference voice": "speech", "Reference text": "speech", "Language": "speech", "Speed": "speech", "Context": "model"})
+        self.assertTrue(all(box.objectName() == "settingsSection" for box in w.setting_sections.values()))
+        self.assertTrue(w.setting_sections["model"].isAncestorOf(w.apply_context))                                 # the button belongs to the section it applies to
+
+    def test_clicking_a_header_folds_and_unfolds_its_section_and_nothing_else(self):
+        w = self.w; self.load("tts")
+        rows = [w.setting_rows[t] for t in ("Temperature", "Top P", "Top K", "Seed")]
+        self.assertTrue(all(r.isVisibleTo(w) for r in rows))
+        self.click(self.header("sampling"))
+        self.assertFalse(w.setting_sections["sampling"].is_expanded()); self.assertFalse(any(r.isVisibleTo(w) for r in rows))
+        self.assertTrue(w.setting_rows["Max tokens"].isVisibleTo(w) and w.setting_rows["Voice"].isVisibleTo(w))     # the others stay open
+        self.assertTrue(w.reset_sampling.isVisibleTo(w))                                                           # Reset is on the header and still works folded
+        self.click(self.header("sampling")); self.assertTrue(all(r.isVisibleTo(w) for r in rows))
+
+    def test_a_header_can_be_used_from_the_keyboard(self):
+        w = self.w; self.load("plain"); header = self.header("output")
+        header.setFocus(); QTest.keyClick(header, Qt.Key.Key_Space); self.assertFalse(w.setting_sections["output"].is_expanded())
+        QTest.keyClick(header, Qt.Key.Key_Return); self.assertTrue(w.setting_sections["output"].is_expanded())
+        self.assertIn("Output section", header.accessibleName())
+
+    def test_folded_groups_stay_folded_after_a_restart(self):
+        w = self.w; self.load("plain"); self.click(self.header("sampling")); self.click(self.header("model"))
+        self.assertEqual(read_json_after(self, w)["folded_sections"], ["model", "sampling"])
+        second = MainWindow(state_dir=self.state, binary=FAKE_ENGINE); second.timer.stop()
+        try:
+            self.assertEqual({k: b.is_expanded() for k, b in second.setting_sections.items()}, {"sampling": False, "output": True, "speech": True, "model": False})
+            self.assertEqual(read_json(self.state / "settings.json")["folded_sections"], ["model", "sampling"])        # restoring did not rewrite it
+        finally:
+            second.close()
+
+    def test_the_speech_group_is_there_only_for_a_model_that_speaks_even_when_it_is_folded(self):
+        w = self.w; self.load("tts"); self.click(self.header("speech"))
+        self.assertTrue(w.setting_sections["speech"].isVisibleTo(w)); self.assertFalse(w.setting_sections["speech"].is_expanded())
+        self.load("plain"); self.assertFalse(w.setting_sections["speech"].isVisibleTo(w))
+
+    def test_the_attach_button_is_a_circle_with_a_plus(self):
+        b = self.w.attach_button
+        self.assertEqual((b._kind, b._circle, b.width(), b.height()), ("plus", True, 28, 28)); self.assertEqual(b.accessibleName(), "Attach pictures")
+        self.load("vl"); self.assertTrue(b.isEnabled()); image = b.grab().toImage()
+        self.assertEqual(image.pixelColor(0, 0).alpha() if image.hasAlphaChannel() else 0, 0)                      # the corner is outside the circle: nothing is drawn there
 
 
 class TranscriptMediaTests(WindowCase):

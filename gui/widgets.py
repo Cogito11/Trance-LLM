@@ -274,10 +274,12 @@ def line_icon(kind: str) -> QPainterPath:
     elif kind == "download":                                                             # an arrow into a tray
         p.moveTo(8, 2); p.lineTo(8, 10.2); p.moveTo(4.8, 7.2); p.lineTo(8, 10.4); p.lineTo(11.2, 7.2)
         p.moveTo(2.5, 11.5); p.lineTo(2.5, 13.5); p.lineTo(13.5, 13.5); p.lineTo(13.5, 11.5)
-    elif kind == "attach":                                                               # a paperclip
-        p.moveTo(10.6, 4.2); p.lineTo(5.0, 9.8); p.quadTo(3.9, 10.9, 5.0, 12.0); p.quadTo(6.1, 13.1, 7.2, 12.0)
-        p.lineTo(12.6, 6.6); p.quadTo(14.4, 4.8, 12.6, 3.0); p.quadTo(10.8, 1.2, 9.0, 3.0); p.lineTo(3.6, 8.4)
-        p.quadTo(1.2, 10.8, 3.6, 13.2)
+    elif kind == "plus":
+        p.moveTo(8, 3.5); p.lineTo(8, 12.5); p.moveTo(3.5, 8); p.lineTo(12.5, 8)
+    elif kind == "chevron_down":
+        p.moveTo(3.5, 6); p.lineTo(8, 10.5); p.lineTo(12.5, 6)
+    elif kind == "chevron_right":
+        p.moveTo(6, 3.5); p.lineTo(10.5, 8); p.lineTo(6, 12.5)
     elif kind == "close":
         p.moveTo(3.5, 3.5); p.lineTo(12.5, 12.5); p.moveTo(12.5, 3.5); p.lineTo(3.5, 12.5)
     elif kind == "speaker":                                                              # a cone and two sound waves
@@ -298,13 +300,26 @@ def draw_line_icon(painter: QPainter, kind: str, center: QPointF, color, size: f
 
 
 class LineIconButton(QPushButton):
-    """A small square button that shows one of the `line_icon` drawings (the attach button beside the message box)."""
-    def __init__(self, kind: str, size: int = 30, parent=None):
+    """A small square button that shows one of the `line_icon` drawings, or a round one with the drawing inside a circle
+    (``circle=True``: the plus button that attaches pictures)."""
+    def __init__(self, kind: str, size: int = 30, parent=None, *, circle: bool = False):
         super().__init__(parent)
-        self.setObjectName("iconButton"); self._kind = kind
+        self.setObjectName("iconButton"); self._kind, self._circle = kind, circle
         self.setFixedSize(size, size); self.setCursor(Qt.CursorShape.PointingHandCursor)
 
+    def _paint_circle(self):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on, hover = self.isEnabled(), self.underMouse() and self.isEnabled()
+        painter.setPen(QPen(QColor(C["accent"] if hover else C["border_strong"] if on else C["border"]), 1.2))
+        painter.setBrush(QColor(C["hover"]) if hover else Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QRectF(self.rect()).adjusted(1, 1, -1, -1))
+        color = C["accent"] if hover else C["text"] if on else C["text_disabled"]
+        draw_line_icon(painter, self._kind, QPointF(self.width() / 2, self.height() / 2), color, size=13, width=1.7)
+        painter.end()
+
     def paintEvent(self, event):
+        if self._circle: self._paint_circle(); return               # drawn entirely here: no square style background behind a circle
         super().paintEvent(event)                                   # the style draws the hover background
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -402,6 +417,82 @@ class AttachmentStrip(QWidget):
             i = self._at(event.pos())
             if i >= 0: QToolTip.showText(event.globalPos(), "Remove " + self._items[i].get("name", "picture"), self); return True
         return super().event(event)
+
+
+class _Chevron(QWidget):
+    """The arrow at the right of a section header: down while the section is open, right while it is folded."""
+    def __init__(self, header):
+        super().__init__(header)
+        self._header = header; self.setFixedSize(16, 16); self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event):
+        painter = QPainter(self); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        draw_line_icon(painter, "chevron_down" if self._header._expanded else "chevron_right", QPointF(8, 8),
+                       C["text"] if self._header.underMouse() else C["text_muted"], size=14, width=1.6)
+        painter.end()
+
+
+class CollapsibleSection(QFrame):
+    """A titled group of settings in a rounded outline that can be folded away by clicking its header.
+
+    Put what belongs in the section into ``body`` (a layout). ``trailing`` is a widget kept at the right of the header
+    (a Reset link) that still works while the section is folded. ``toggled`` reports the new state, True when open.
+    """
+    toggled = Signal(bool)
+
+    def __init__(self, title: str, trailing: QWidget | None = None, *, expanded: bool = True, parent=None):
+        super().__init__(parent)
+        self.setObjectName("settingsSection"); self.title = title; self._expanded = True
+        box = QVBoxLayout(self); box.setContentsMargins(0, 0, 0, 0); box.setSpacing(0)
+        self.header = _SectionHeader(title, trailing); self.header.clicked.connect(lambda: self.set_expanded(not self._expanded))
+        box.addWidget(self.header)
+        self.content = QWidget(); self.content.setObjectName("settingsSectionBody")
+        self.body = QVBoxLayout(self.content); self.body.setContentsMargins(10, 2, 10, 12); self.body.setSpacing(9)
+        box.addWidget(self.content)
+        self.set_expanded(expanded)
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool):
+        changed = expanded != self._expanded
+        self._expanded = expanded
+        self.content.setVisible(expanded); self.header.set_expanded(expanded)
+        if changed: self.toggled.emit(expanded)
+
+
+class _SectionHeader(QWidget):
+    """The clickable title row of a `CollapsibleSection`: title, an optional trailing widget, and a chevron."""
+    clicked = Signal()
+
+    def __init__(self, title: str, trailing: QWidget | None):
+        super().__init__()
+        self.setObjectName("settingsSectionHeader"); self._expanded = True; self._title = title
+        self.setCursor(Qt.CursorShape.PointingHandCursor); self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName(f"{title.title()} section")
+        row = QHBoxLayout(self); row.setContentsMargins(12, 9, 10, 6); row.setSpacing(6)
+        self._label = QLabel(title); self._label.setObjectName("eyebrow"); self._label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        row.addWidget(self._label); row.addStretch(1)
+        if trailing is not None: row.addWidget(trailing)
+        self._chevron = _Chevron(self); row.addWidget(self._chevron)
+        self.set_expanded(True)
+
+    def set_expanded(self, expanded: bool):
+        self._expanded = expanded
+        self.setToolTip(("Fold " if expanded else "Unfold ") + self._title.title()); self._chevron.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()): self.clicked.emit()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter): self.clicked.emit()
+        else: super().keyPressEvent(event)
+
+    def enterEvent(self, event):
+        self._chevron.update()
+
+    def leaveEvent(self, event):
+        self._chevron.update()
 
 
 class SendStopButton(QPushButton):

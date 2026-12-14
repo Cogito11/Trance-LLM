@@ -75,7 +75,7 @@ class SidebarTests(WindowCase):
         SPEECH = ["Voice", "Reference voice", "Reference text", "Language", "Speed"]
         every = ["Temperature", "Top P", "Top K", "Seed", "Max tokens", "Thinking", *SPEECH, "Context"]
         self.assertEqual(list(w.setting_rows), every)
-        self.assertFalse(w.speech_heading.isVisibleTo(w) or any(w.setting_rows[t].isVisibleTo(w) for t in SPEECH))      # a model that cannot speak is not shown speech options
+        self.assertFalse(w.setting_sections["speech"].isVisibleTo(w) or any(w.setting_rows[t].isVisibleTo(w) for t in SPEECH))      # a model that cannot speak is not shown speech options
         for state in ("none", "trance", "gguf"):
             if state == "trance": self.load(w, self.trance[0]["path"])
             if state == "gguf": self.load(w, self.oss["path"])

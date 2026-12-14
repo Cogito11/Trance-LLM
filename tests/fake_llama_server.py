@@ -33,8 +33,10 @@ if args.mmproj:
     if "vl" in name: inputs.append("image")
     if "audio" in name: inputs.append("audio"); outputs.append("audio"); voices = ["female", "male"]
     if "tts" in name: outputs, voices = ["audio"], ["alice", "bob"]
+    if "base" in name: voices = []                                        # like Qwen3-TTS Base: no voices of its own, it invents one each time
+    if "soprano" in name: outputs, voices = ["audio"], []                 # one fixed voice: refuses a reference
     if "pocket" in name: outputs, voices = ["audio"], []                  # needs a reference clip and has no predefined voices
-    caps = {"inputs": inputs, "outputs": outputs, "voices": voices, "needs_ref": "pocket" in name, "speed_ok": "audio" not in name}   # LFM3-Audio cannot change pace
+    caps = {"inputs": inputs, "outputs": outputs, "voices": voices, "needs_ref": "pocket" in name, "speed_ok": "audio" not in name, "reject_ref": "soprano" in name}   # LFM3-Audio cannot change pace
 server, port = fake_openai.start(token=args.api_key, delay=0.01, port=args.port, speech_delay=float(os.environ.get("FAKE_SPEECH_DELAY", "0")), **caps)
 print("listening on", port, flush=True)
 while True:
