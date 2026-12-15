@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""CPU-only checks of the actual Windows build in dist/TranceLLM-windows-x86_64: startup, layout, folder discovery, independent worker.
+
+The Windows counterpart of ``verify_appimage.py``. No native CUDA commands are executed. The worker test uses an isolated
+project and a mock engine that only emits JSON events. The packaged program has no console, so what it would print is read
+from the file named by TRANCE_OUTPUT_FILE (see ``say`` in gui/bootstrap.py).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tools"))
+from verify_appimage import MOCK_ENGINE_SOURCE, run_checked  # noqa: E402
+from build_windows import CUBLAS_DLLS, ENGINE_NAME, EXE_NAME, OUTPUT_NAME  # noqa: E402
+
+APP_DIR = ROOT / "dist" / OUTPUT_NAME
+APP = APP_DIR / EXE_NAME
+
+
+def run_json(command, env, *, timeout=90, cwd=None) -> dict:
+    """Run the program and return the JSON line it said, read from the output file because a windowed program has no stdout."""
+    with tempfile.TemporaryDirectory(prefix="trance-out-") as temp:
+        target = Path(temp) / "out.txt"
+        run_checked(command, env={**env, "TRANCE_OUTPUT_FILE": str(target)}, timeout=timeout, cwd=cwd)
+        for line in reversed(target.read_text(encoding="utf-8").splitlines() if target.is_file() else []):
+            try: return json.loads(line)
+            except ValueError: pass
+    raise ValueError("The program printed no JSON answer to " + " ".join(map(str, command)))
+
+
+def write_mock_engine(project: Path) -> Path:
+    """A program that speaks the engine's JSON event protocol. Windows cannot run a script by its first line, so there it is
+    a small .cmd file that starts Python on the script; elsewhere the script is the program."""
+    script = project / "mock_engine.py"
+    script.write_text(MOCK_ENGINE_SOURCE)
+    if os.name != "nt":
+        script.write_text("#!" + sys.executable + "\n" + MOCK_ENGINE_SOURCE); script.chmod(0o755)
+        return script
+    launcher = project / "mock-engine.cmd"
+    launcher.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n')
+    return launcher
+
+
+def main():
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    assert APP.is_file(), f"{APP} was not built: run tools/build_windows.py first"
+    command = [str(APP)]
+    metadata = run_json([*command, "--project", str(ROOT), "--diagnostics"], env)
+    assert metadata["frozen"] and metadata["engine_exists"], metadata
+    assert metadata["project"] == str(ROOT)
+    assert metadata["documentation_articles"] >= 19
+    # The engine must find its cuBLAS DLLs without any PATH setting: Windows looks beside the program first.
+    engine_dir = Path(metadata["engine"]).parent
+    assert engine_dir == APP_DIR / "_internal" / "engine" and Path(metadata["engine"]).name == ENGINE_NAME, metadata["engine"]
+    missing = [name for name in CUBLAS_DLLS if not (engine_dir / name).is_file()]
+    assert not missing, f"missing beside the engine: {missing}"
+    assert not any((APP_DIR / "_internal" / name).exists() for name in CUBLAS_DLLS), "a second copy of the DLLs was left in _internal"
+    for page, suffix in ((None, ""), ("configs", "configs-"), ("docs", "docs-")):
+        capture = ROOT / "dist" / f"TranceLLM-windows-{suffix}preview.png"
+        extra = ["--page", page] if page else []
+        run_checked([*command, "--project", str(ROOT), *extra, "--screenshot", str(capture)], env=env, timeout=90)
+        assert capture.is_file() and capture.read_bytes().startswith(b"\x89PNG"), capture
+    # A release folder: configs/ and models/ beside the program are used without --project, so a shortcut works from anywhere.
+    created = [APP_DIR / name for name in ("configs", "models") if not (APP_DIR / name).exists()]
+    for folder in created: folder.mkdir()
+    try:
+        with tempfile.TemporaryDirectory(prefix="trance-cwd-") as elsewhere:        # started from an unrelated folder, as a shortcut or pinned icon would
+            found = run_json([*command, "--diagnostics"], env, cwd=elsewhere)
+        assert Path(found["project"]) == APP_DIR.resolve(), found["project"]
+    finally:
+        for folder in created: shutil.rmtree(folder, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="trance-windows-proof-") as temp:
+        project = Path(temp)
+        for name in ("configs", "models", "data"): (project / name).mkdir()
+        data = project / "data/train.txt"; data.write_text("CPU-only packaging fixture\n")
+        mock = write_mock_engine(project)
+        config = {"vocab_size": 259, "context_length": 32, "embedding_dim": 16, "layers": 1, "attention_heads": 2,
+                  "feed_forward_dim": 64, "batch_size": 1, "training_steps": 200, "eval_interval": 25, "checkpoint_interval": 0,
+                  "learning_rate": .001, "gradient_clip": 1, "seed": 4, "train_data": str(data), "validation_data": "",
+                  "output_model": str(project / "models/mock.bin")}
+        path = project / "configs/test.json"; path.write_text(json.dumps(config))
+        probe_env = {**env, "TRANCE_ENGINE_BINARY": str(mock)}
+        directory = Path(run_json([*command, "--project", str(project), "--verify-detached-worker", str(path)], probe_env)["run_dir"])
+        # The program that started the worker has exited now. The separately launched worker must still run to the stop request.
+        status: dict = {}; deadline = time.monotonic() + 90
+        try:
+            while time.monotonic() < deadline:
+                status = json.loads((directory / "status.json").read_text())
+                if status.get("status") == "failed": raise AssertionError(status)
+                if status.get("native_ready"): break
+                time.sleep(.1)
+            assert status.get("status") == "running" and status.get("native_ready"), status
+            assert status["engine_pid"] != os.getpid()
+            (directory / "stop.request").touch()
+            while time.monotonic() < deadline:
+                status = json.loads((directory / "status.json").read_text())
+                if status.get("status") not in ("running", "starting"): break
+                time.sleep(.1)
+            assert status["status"] == "stopped", status
+            assert status["end_step"] == 200 and status["step"] < 200
+            assert Path(status["checkpoint"]).is_file()
+        finally:
+            (directory / "stop.request").touch()
+    manifest = json.loads((ROOT / "dist" / f"{OUTPUT_NAME}.json").read_text())
+    assert hashlib.sha256(APP.read_bytes()).hexdigest() == manifest["executable_sha256"]
+    report = {"artifact": OUTPUT_NAME, "executable_sha256": manifest["executable_sha256"], "startup": True, "layout_capture": True,
+              "folders_found_beside_the_program": True, "cuda_dlls_beside_the_engine": True,
+              "detached_worker_survives_parent_exit": True, "checkpointed_stop_protocol": True,
+              "offline_documentation_articles": metadata["documentation_articles"], "gpu_execution_performed": False,
+              "training_job_untouched": True}
+    (ROOT / "dist/Windows-verification.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__": main()

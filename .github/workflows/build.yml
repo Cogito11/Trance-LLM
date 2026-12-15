@@ -1,13 +1,15 @@
 name: Build
 
 # The one build both release workflows share (rolling-release.yml and tagged-release.yml call it). It compiles the
-# engine with CUDA on Linux and Windows, builds and checks the Linux AppImage, and uploads one small zip per platform
-# as a workflow artifact named trance-<platform>. Publishing is left to the caller.
+# engine with CUDA on Linux and Windows, builds and checks the desktop app on each (an AppImage on Linux, a program
+# folder on Windows), and uploads one small zip per platform as a workflow artifact named trance-<platform>.
+# Publishing is left to the caller.
 #
 # Each zip holds only what is needed to run, laid out as the folder the app expects:
 #   Linux:    the AppImage (the desktop app), the `trance` engine for command
 #             line use, and empty configs/, data/ and models/ folders beside it.
-#   Windows:  trance.exe with the cuBLAS DLLs, and the same three folders.
+#   Windows:  TranceLLM.exe (the desktop app, with its _internal folder), trance.exe
+#             with the cuBLAS DLLs for command line use, and the same three folders.
 # Source code, tests and build tooling are deliberately left out; GitHub attaches the source to every release.
 on:
   workflow_call:
@@ -133,6 +135,37 @@ jobs:
           .venv-packaging/bin/python tools/build_appimage.py --engine "$PWD/trance"
           APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen .venv-packaging/bin/python tools/verify_appimage.py
 
+      # Windows only: the desktop app, as a program folder (TranceLLM.exe and _internal). tools/build_windows.py bundles
+      # Python, Qt, the engine just built above and the cuBLAS DLLs from the toolkit installed above ($CUDA_PATH), the
+      # same things the AppImage holds. The verify step starts that exact folder and checks the same safety protocols
+      # without touching a GPU, plus that the app finds configs/, data/ and models/ beside TranceLLM.exe. Python 3.12
+      # matches what the Linux leg uses on Ubuntu 24.04.
+      - name: Set up Python (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Windows only: print where the cuBLAS DLLs and the toolkit's license text ended up, so a packaging failure below
+      # is easy to diagnose (the toolkit's layout differs between releases).
+      - name: Check CUDA runtime files (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          echo "CUDA_PATH=$CUDA_PATH"
+          cuda_dir=$(cygpath -u "$CUDA_PATH")
+          find "$cuda_dir" -iname 'cublas*64_12.dll' 2>/dev/null || true
+          ls "$cuda_dir/EULA.txt" "$cuda_dir/doc/EULA.txt" 2>/dev/null || echo "no EULA.txt in the toolkit (a notice pointing to NVIDIA's license is bundled instead)"
+
+      - name: Build desktop app (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python -m venv .venv-packaging
+          .venv-packaging/Scripts/python -m pip install --disable-pip-version-check -r packaging/requirements.txt
+          .venv-packaging/Scripts/python tools/build_windows.py --engine trance.exe
+          QT_QPA_PLATFORM=offscreen .venv-packaging/Scripts/python tools/verify_windows.py
+
       # Lays out the folder users will get, then zips it. The empty configs/,
       # data/ and models/ folders are created here because git can't track
       # empty directories. Python's zipfile module is used because it exists on
@@ -156,10 +189,21 @@ jobs:
             fi
             cp "$appimage" "$pkg/"
           fi
-          # Windows only: the exe links cuBLAS dynamically, so end users
+          # Windows: the desktop app goes in the same folder as the engine and the three folders, so double-clicking
+          # TranceLLM.exe finds configs/, data/ and models/ beside it, just like the AppImage on Linux.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            app="dist/TranceLLM-windows-x86_64"
+            if [ ! -f "$app/TranceLLM.exe" ]; then
+              echo "::error::The Windows app was not built"
+              exit 1
+            fi
+            cp -r "$app/." "$pkg/"
+          fi
+          # Windows only: the engine exe links cuBLAS dynamically, so end users
           # without the CUDA Toolkit would get "cublas64_12.dll was not
           # found". Copy the two runtime DLLs (cuBLAS loads cublasLt too)
-          # next to the exe; Windows checks the exe's folder first. `find`
+          # next to the command-line exe; Windows checks the exe's folder first.
+          # (The desktop app carries its own copies beside its bundled engine.) `find`
           # is used instead of a hard-coded path because the toolkit's bin
           # layout differs between CUDA releases.
           if [ "$RUNNER_OS" = "Windows" ]; then

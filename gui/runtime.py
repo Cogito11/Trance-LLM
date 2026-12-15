@@ -32,9 +32,19 @@ def external_environment(environ=None) -> dict:
     env = dict(os.environ if environ is None else environ)
     if FROZEN:
         bundle = os.path.realpath(BUNDLE)
-        for name in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
-            kept = [p for p in env.get(name, "").split(os.pathsep)
-                    if p and os.path.commonpath([bundle, os.path.realpath(p)]) != bundle]
+        for name in library_path_variables():
+            kept = [p for p in env.get(name, "").split(os.pathsep) if p and not _inside(bundle, p)]
             if kept: env[name] = os.pathsep.join(kept)
-            else: env.pop(name, None)
+            elif name != "PATH": env.pop(name, None)            # PATH is never left empty: a missing PATH breaks child programs
     return env
+
+
+def library_path_variables() -> tuple[str, ...]:
+    """The environment variables a packaged app may have put its own library folders on. On Windows that is PATH,
+    where the DLL search looks; PATH is only trimmed of the bundle's folders and never removed, since the user's own entries stay."""
+    return ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH") + (("PATH",) if os.name == "nt" else ())
+
+
+def _inside(folder: str, path: str) -> bool:
+    try: return os.path.commonpath([folder, os.path.realpath(path)]) == folder
+    except ValueError: return False             # a path on another drive (Windows) cannot be inside the bundle

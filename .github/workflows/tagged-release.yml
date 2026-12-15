@@ -47,7 +47,10 @@ jobs:
             24.04) or run it with `--appimage-extract-and-run`.
 
             **Windows** (`trance-${{ github.ref_name }}-windows-x86_64.zip`):
-            `trance.exe` with the cuBLAS DLLs, plus the same three folders.
-            The CUDA Toolkit is not required.
+            extract it anywhere and run `TranceLLM.exe`. It uses the
+            `configs/`, `data/` and `models/` folders next to it, so you can
+            double-click it from Explorer. Keep `TranceLLM.exe` and its
+            `_internal` folder together. `trance.exe` (with the cuBLAS DLLs)
+            is the command-line engine. The CUDA Toolkit is not required.
 
             Both need an NVIDIA GPU with a current driver.

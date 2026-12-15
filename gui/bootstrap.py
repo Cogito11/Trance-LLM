@@ -39,6 +39,31 @@ def appimage_project():
     return None
 
 
+def portable_project():
+    """The folder holding the program, when configs/ and models/ sit beside it (a downloaded Windows release).
+
+    The Windows build is a folder, not an AppImage, so there is no APPIMAGE variable to find it by: the program's own
+    location is the anchor. This is what lets a shortcut or a pinned taskbar icon work, whatever its "Start in" folder is.
+    Like ``appimage_project`` it does nothing for a program sitting alone (for example in ``dist``).
+    """
+    if not getattr(sys,"frozen",False) or os.environ.get("APPIMAGE"): return None
+    folder=Path(sys.executable).resolve().parent
+    if (folder/"configs").is_dir() and (folder/"models").is_dir() and os.access(folder,os.W_OK): return folder
+    return None
+
+
+def say(text):
+    """Print a line of machine-readable output (the answer to --diagnostics and similar flags).
+
+    A packaged Windows app has no console, so ``sys.stdout`` is None there and a ``print`` would be lost. When
+    ``TRANCE_OUTPUT_FILE`` names a file the line is appended to it as well, which is how the packaging check reads it.
+    """
+    if sys.stdout is not None: print(text,flush=True)
+    target=os.environ.get("TRANCE_OUTPUT_FILE")
+    if target:
+        with open(target,"a",encoding="utf-8") as out: out.write(text+"\n")
+
+
 def main():
     parser=argparse.ArgumentParser(add_help=False)
     parser.add_argument("--project",type=Path)
@@ -56,7 +81,7 @@ def main():
     if project is None and os.environ.get("TRANCE_PROJECT_DIR"):
         project=Path(os.environ["TRANCE_PROJECT_DIR"])
     if project is None and frozen:
-        project=appimage_project()
+        project=appimage_project() or portable_project()
     if project is None and frozen:
         # Only read settings until the user explicitly chooses a project.
         from PySide6.QtCore import QSettings
@@ -84,7 +109,7 @@ def main():
     if options.diagnostics:
         from .runtime import PROJECT,ENGINE,BUNDLE
         from .documentation import load_articles
-        print(json.dumps({"frozen":frozen,"project":str(PROJECT),"engine":str(ENGINE),"engine_exists":ENGINE.is_file(),"bundle":str(BUNDLE),"documentation_articles":len(load_articles())}))
+        say(json.dumps({"frozen":frozen,"project":str(PROJECT),"engine":str(ENGINE),"engine_exists":ENGINE.is_file(),"bundle":str(BUNDLE),"documentation_articles":len(load_articles())}))
         return 0
     if options.verify_detached_worker:
         # Packaging tests supply a mock CPU-only engine and an isolated project.
@@ -95,7 +120,7 @@ def main():
         from .training import launch_training
         config=json.loads(options.verify_detached_worker.read_text())
         directory=launch_training(config)
-        print(json.dumps({"run_dir":str(directory)}))
+        say(json.dumps({"run_dir":str(directory)}))
         return 0
     if options.training_worker:
         from .training_worker import run

@@ -29,7 +29,7 @@ Everything runs on your computer. The app makes no network requests on its own; 
 Releases are published on GitHub. Each is one small zip per platform containing only what is needed to run, laid out as the folder the app expects:
 
 - `trance-linux-x86_64.zip`: the AppImage (the desktop app), the `trance` engine for command-line use, and empty `configs/`, `data/` and `models/` folders, plus `LICENSE`.
-- `trance-windows-x86_64.zip`: `trance.exe`, the cuBLAS DLLs, the same three folders and `LICENSE`. The CUDA Toolkit is not required.
+- `trance-windows-x86_64.zip`: `TranceLLM.exe` (the desktop app, with its `_internal` folder, which must stay beside it), `trance.exe` with the cuBLAS DLLs for command-line use, the same three folders and `LICENSE`. Double-click `TranceLLM.exe` from Explorer: it uses `configs/`, `data/` and `models/` next to it, whichever folder a shortcut starts it in. The CUDA Toolkit is not required.
 
 The **rolling** pre-release is rebuilt on every push to `main` and may be unstable. Tagged releases (`v*`) carry the version in their zip names and are the stable choice.
 
@@ -219,7 +219,7 @@ Linear layers and attention products run through cuBLAS (SGEMM and strided-batch
 
 Three workflows in `.github/workflows/` do the work:
 
-- `build.yml` is a reusable workflow (`workflow_call`). For Linux (Ubuntu 24.04) and Windows (Windows 2022) it installs CUDA 12.6, compiles the engine with `-arch=all-major`, builds and verifies the Linux AppImage, lays out the zip described above and uploads it as a workflow artifact. Its one input, `package_prefix`, names the zip and the folder inside it.
+- `build.yml` is a reusable workflow (`workflow_call`). For Linux (Ubuntu 24.04) and Windows (Windows 2022) it installs CUDA 12.6, compiles the engine with `-arch=all-major`, builds and verifies the desktop app (the Linux AppImage with `tools/build_appimage.py` and `tools/verify_appimage.py`, the Windows program folder with `tools/build_windows.py` and `tools/verify_windows.py`), lays out the zip described above and uploads it as a workflow artifact. Its one input, `package_prefix`, names the zip and the folder inside it.
 - `rolling-release.yml` runs on every push to `main` (or by hand) and republishes the builds as the `rolling` pre-release.
 - `tagged-release.yml` runs when a `v*` tag is pushed and publishes a normal GitHub Release with generated notes, naming the zips `trance-<tag>-<platform>.zip`.
 

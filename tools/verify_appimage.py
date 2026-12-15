@@ -20,6 +20,27 @@ from gui import APPIMAGE_NAME
 IMAGE=ROOT/"dist"/APPIMAGE_NAME
 
 
+# A stand-in for the native engine that only speaks the JSON event protocol, so the stop/checkpoint handshake can be proven without a GPU.
+# Shared with verify_windows.py.
+MOCK_ENGINE_SOURCE='''import argparse,json,time
+from pathlib import Path
+p=argparse.ArgumentParser();p.add_argument('command');p.add_argument('--config');p.add_argument('--stop-file');p.add_argument('--json-events',action='store_true');a=p.parse_args()
+c=json.loads(Path(a.config).read_text())
+def emit(v):print(json.dumps(v),flush=True)
+emit({'event':'stage','stage':'CPU-only packaging test'})
+emit({'event':'training_started','step':0,'end_step':c['training_steps']})
+for step in range(1,c['training_steps']+1):
+ time.sleep(.05)
+ emit({'event':'progress','step':step,'end_step':c['training_steps'],'train_loss':1.0,'valid_loss':1.0,'elapsed_seconds':step*.05})
+ if Path(a.stop_file).exists():
+  checkpoint=str(c['output_model'])+'.interrupted.bin';Path(checkpoint).write_text('mock checkpoint')
+  emit({'event':'stopped','step':step,'path':checkpoint});break
+else:
+ Path(c['output_model']).write_text('mock model')
+ emit({'event':'complete','step':c['training_steps'],'path':c['output_model']})
+'''
+
+
 def json_output(result):
     for line in reversed(result.stdout.splitlines()):
         try: return json.loads(line)
@@ -63,24 +84,7 @@ def main():
         project=Path(temp); (project/"configs").mkdir(); (project/"models").mkdir();(project/"data").mkdir()
         data=project/"data/train.txt"; data.write_text("CPU-only packaging fixture\n")
         mock=project/"mock-engine"
-        mock.write_text('''#!/usr/bin/python3
-import argparse,json,time
-from pathlib import Path
-p=argparse.ArgumentParser();p.add_argument('command');p.add_argument('--config');p.add_argument('--stop-file');p.add_argument('--json-events',action='store_true');a=p.parse_args()
-c=json.loads(Path(a.config).read_text())
-def emit(v):print(json.dumps(v),flush=True)
-emit({'event':'stage','stage':'CPU-only packaging test'})
-emit({'event':'training_started','step':0,'end_step':c['training_steps']})
-for step in range(1,c['training_steps']+1):
- time.sleep(.05)
- emit({'event':'progress','step':step,'end_step':c['training_steps'],'train_loss':1.0,'valid_loss':1.0,'elapsed_seconds':step*.05})
- if Path(a.stop_file).exists():
-  checkpoint=str(c['output_model'])+'.interrupted.bin';Path(checkpoint).write_text('mock checkpoint')
-  emit({'event':'stopped','step':step,'path':checkpoint});break
-else:
- Path(c['output_model']).write_text('mock model')
- emit({'event':'complete','step':c['training_steps'],'path':c['output_model']})
-'''); mock.chmod(0o755)
+        mock.write_text("#!/usr/bin/python3\n"+MOCK_ENGINE_SOURCE); mock.chmod(0o755)
         config={"vocab_size":259,"context_length":32,"embedding_dim":16,"layers":1,"attention_heads":2,
                 "feed_forward_dim":64,"batch_size":1,"training_steps":200,"eval_interval":25,"checkpoint_interval":0,
                 "learning_rate":.001,"gradient_clip":1,"seed":4,"train_data":str(data),"validation_data":"",
