@@ -27,14 +27,38 @@ APP = APP_DIR / EXE_NAME
 
 
 def run_json(command, env, *, timeout=90, cwd=None) -> dict:
-    """Run the program and return the JSON line it said, read from the output file because a windowed program has no stdout."""
-    with tempfile.TemporaryDirectory(prefix="trance-out-") as temp:
-        target = Path(temp) / "out.txt"
-        run_checked(command, env={**env, "TRANCE_OUTPUT_FILE": str(target)}, timeout=timeout, cwd=cwd)
-        for line in reversed(target.read_text(encoding="utf-8").splitlines() if target.is_file() else []):
+    """Run the program and return the JSON line it said, read from the output file because a windowed program has no stdout.
+
+    What the program prints goes to a file, not to pipes. The program may start a detached worker (that is what some of these
+    checks are about), and the worker inherits the program's standard handles. On Windows, reading a pipe waits until every
+    process that holds it has closed it, so a pipe would make this wait for the worker, which outlives the program on purpose,
+    and the check would then find it finished instead of running. A file is only ever read after the program itself has exited.
+    """
+    with tempfile.TemporaryDirectory(prefix="trance-out-", ignore_cleanup_errors=True) as temp:
+        answer, log = Path(temp) / "out.txt", Path(temp) / "log.txt"
+        with log.open("wb") as sink:
+            try:
+                result = subprocess.run(command, env={**env, "TRANCE_OUTPUT_FILE": str(answer)}, cwd=cwd, stdin=subprocess.DEVNULL,
+                                        stdout=sink, stderr=subprocess.STDOUT, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                sink.flush(); sys.stderr.write(f"Timed out after {timeout}s: {' '.join(map(str, command))}\n--- output ---\n{log.read_text(errors='replace')}\n")
+                raise SystemExit(1)
+        if result.returncode != 0:
+            sys.stderr.write(f"Command failed with exit code {result.returncode}: {' '.join(map(str, command))}\n--- output ---\n{log.read_text(errors='replace')}\n")
+            raise SystemExit(1)
+        for line in reversed(answer.read_text(encoding="utf-8").splitlines() if answer.is_file() else []):
             try: return json.loads(line)
             except ValueError: pass
     raise ValueError("The program printed no JSON answer to " + " ".join(map(str, command)))
+
+
+def read_status(directory: Path, *, attempts: int = 60) -> dict:
+    """The worker's status file. The worker rewrites it as it goes, and on Windows a reader can meet the file at the moment it is
+    being replaced (in use, or not yet complete), so a failed read is retried for a few seconds before it counts as an error."""
+    for _ in range(attempts):
+        try: return json.loads((directory / "status.json").read_text())
+        except (OSError, ValueError): time.sleep(.05)
+    return json.loads((directory / "status.json").read_text())
 
 
 def write_mock_engine(project: Path) -> Path:
@@ -73,12 +97,12 @@ def main():
     created = [APP_DIR / name for name in ("configs", "models") if not (APP_DIR / name).exists()]
     for folder in created: folder.mkdir()
     try:
-        with tempfile.TemporaryDirectory(prefix="trance-cwd-") as elsewhere:        # started from an unrelated folder, as a shortcut or pinned icon would
+        with tempfile.TemporaryDirectory(prefix="trance-cwd-", ignore_cleanup_errors=True) as elsewhere:        # started from an unrelated folder, as a shortcut or pinned icon would
             found = run_json([*command, "--diagnostics"], env, cwd=elsewhere)
         assert Path(found["project"]) == APP_DIR.resolve(), found["project"]
     finally:
         for folder in created: shutil.rmtree(folder, ignore_errors=True)
-    with tempfile.TemporaryDirectory(prefix="trance-windows-proof-") as temp:
+    with tempfile.TemporaryDirectory(prefix="trance-windows-proof-", ignore_cleanup_errors=True) as temp:   # Windows may still hold a file for a moment after the worker exits
         project = Path(temp)
         for name in ("configs", "models", "data"): (project / name).mkdir()
         data = project / "data/train.txt"; data.write_text("CPU-only packaging fixture\n")
@@ -94,7 +118,7 @@ def main():
         status: dict = {}; deadline = time.monotonic() + 90
         try:
             while time.monotonic() < deadline:
-                status = json.loads((directory / "status.json").read_text())
+                status = read_status(directory)
                 if status.get("status") == "failed": raise AssertionError(status)
                 if status.get("native_ready"): break
                 time.sleep(.1)
@@ -102,7 +126,7 @@ def main():
             assert status["engine_pid"] != os.getpid()
             (directory / "stop.request").touch()
             while time.monotonic() < deadline:
-                status = json.loads((directory / "status.json").read_text())
+                status = read_status(directory)
                 if status.get("status") not in ("running", "starting"): break
                 time.sleep(.1)
             assert status["status"] == "stopped", status

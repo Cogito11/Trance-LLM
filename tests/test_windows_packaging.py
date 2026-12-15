@@ -140,6 +140,34 @@ class BuildScriptTests(unittest.TestCase):
         run = subprocess.run([sys.executable, str(ROOT / "tools/build_windows.py")], env=env, capture_output=True, text=True, cwd=ROOT)
         if os.name != "nt": self.assertIn("targets Windows", run.stderr + run.stdout); self.assertNotEqual(run.returncode, 0)
 
+    def test_reading_a_programs_answer_does_not_wait_for_the_worker_it_left_running(self):
+        # The packaged app starts a detached training worker and exits. The worker inherits the app's standard handles, and
+        # on Windows reading a pipe waits until every holder has closed it: the verifier then sat there until the worker had
+        # finished, and found it complete instead of running. The answer must be read without pipes.
+        import time
+        import verify_windows
+        child = ("import json, os, subprocess, sys\n"
+                 "open(os.environ['TRANCE_OUTPUT_FILE'], 'a').write(json.dumps({'run_dir': 'x'}) + '\\n')\n"
+                 "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])\n")          # inherits stdout and stderr, outlives its parent
+        started = time.monotonic()
+        answer = verify_windows.run_json([sys.executable, "-c", child], dict(os.environ), timeout=30)
+        self.assertEqual(answer, {"run_dir": "x"}); self.assertLess(time.monotonic() - started, 4, "waited for the leftover worker")
+
+    def test_a_status_file_caught_mid_rewrite_is_read_again_instead_of_failing_the_check(self):
+        import threading, time, verify_windows
+        (self.root / "status.json").write_text('{"status": "runn')                                      # half written: what a reader can meet on Windows
+        threading.Thread(target=lambda: (time.sleep(.3), (self.root / "status.json").write_text('{"status": "running"}'))).start()
+        self.assertEqual(verify_windows.read_status(self.root), {"status": "running"})
+        with self.assertRaises(FileNotFoundError): verify_windows.read_status(self.root / "nowhere", attempts=2)   # a real problem is still reported
+
+    def test_a_failing_program_shows_everything_it_said(self):
+        import verify_windows
+        with self.assertRaises(SystemExit) as caught, patch.object(sys, "stderr") as stderr:
+            verify_windows.run_json([sys.executable, "-c", "import sys; print('about to fail'); sys.stderr.write('the reason\\n'); sys.exit(3)"], dict(os.environ))
+        written = "".join(call.args[0] for call in stderr.write.call_args_list)
+        self.assertIn("exit code 3", written); self.assertIn("about to fail", written); self.assertIn("the reason", written)
+        self.assertNotEqual(caught.exception.code, 0)
+
     def test_the_icon_is_a_real_windows_icon(self):
         icon = build_windows.make_icon(self.root / "trance.ico")
         if icon is None: self.skipTest("this Qt cannot write ICO files")
