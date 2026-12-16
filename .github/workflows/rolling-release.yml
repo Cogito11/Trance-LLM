@@ -27,11 +27,30 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
+      # The checkout is for tools/make_update_manifest.py, which reads the app version from gui/__init__.py.
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      # The update manifest is what Settings > Check for updates reads: the version these builds were made from, and the
+      # size and SHA-256 of the file that updates each kind of install (AppImage, .deb, Windows installer). It is signed
+      # with the repository secret UPDATE_SIGNING_KEY when that is set (see docs/UPDATES.md). It is kept out of dist/ here
+      # and published last, below, so a copy that finds a manifest can always download every file it names.
+      - name: Write the update manifest
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -n "$UPDATE_SIGNING_KEY" ]; then python3 -m pip install --disable-pip-version-check cryptography; fi
+          python3 tools/make_update_manifest.py dist --commit "$GITHUB_SHA"
+          mkdir manifest
+          mv dist/update-manifest.json* manifest/
+          ls -la dist manifest
 
       - name: Publish rolling pre-release
         uses: ncipollo/release-action@v1
@@ -42,6 +61,17 @@ jobs:
             Automatic build of the latest commit on `main`.
 
             Commit: ${{ github.sha }}
+
+            **Installers** (these are also what the app's own updater downloads):
+            `TranceLLM-<version>-windows-x86_64-setup.exe` installs on Windows
+            for the current user, with no administrator prompt.
+            `trance-llm_<version>_amd64.deb` installs on Debian and Ubuntu 24.04+
+            (`sudo apt install ./trance-llm_<version>_amd64.deb`).
+            `TranceLLM-<version>-x86_64.AppImage` is the Linux app as a single
+            file. Installed copies keep your chats, models and settings in
+            `Documents/Trance LLM` and update from Settings > Check for updates.
+            The zips below are the portable alternative; they do not update
+            themselves.
 
             **Linux** (`trance-linux-x86_64.zip`): extract it anywhere and
             run the AppImage. It uses the `configs/`, `data/` and `models/`
@@ -70,4 +100,18 @@ jobs:
           removeArtifacts: true
           replacesArtifacts: true
           artifacts: dist/*
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Last, so the manifest never describes files that are not uploaded yet (the step above replaced every asset,
+      # including the previous manifest, so until this finishes the app simply finds no update information).
+      - name: Publish the update manifest
+        uses: ncipollo/release-action@v1
+        with:
+          tag: rolling
+          allowUpdates: true
+          omitBodyDuringUpdate: true
+          omitNameDuringUpdate: true
+          omitPrereleaseDuringUpdate: true
+          replacesArtifacts: true
+          artifacts: manifest/*
           token: ${{ secrets.GITHUB_TOKEN }}

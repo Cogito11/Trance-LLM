@@ -11,7 +11,7 @@ The magic and version are bumped whenever the format changes in a way that could
 
 ## Where the app keeps things
 
-Inside the project folder: `models/` (checkpoints and downloaded GGUF files), `configs/` (training configs), `data/` (training text) and `data/gui/` (chat history, settings, comparison results, training runs and downloaded runtimes). Chat history and settings are plain JSON and can be exported. Nothing is stored inside the AppImage.
+Inside the project folder: `models/` (checkpoints and downloaded GGUF files), `configs/` (training configs), `data/` (training text) and `data/gui/` (chat history, settings, comparison results, training runs and downloaded runtimes). Chat history and settings are plain JSON and can be exported. Nothing is stored inside the AppImage. A copy installed with the Windows installer or the .deb keeps its project in a `Trance LLM` folder in Documents (made on first run), so installing a newer version or uninstalling never touches it.
 
 ## The engine protocol
 

@@ -1,9 +1,9 @@
 name: Build
 
 # The one build both release workflows share (rolling-release.yml and tagged-release.yml call it). It compiles the
-# engine with CUDA on Linux and Windows, builds and checks the desktop app on each (an AppImage on Linux, a program
-# folder on Windows), and uploads one small zip per platform as a workflow artifact named trance-<platform>.
-# Publishing is left to the caller.
+# engine with CUDA on Linux and Windows, builds and checks the desktop app on each (an AppImage and a .deb on Linux, a
+# program folder and an installer on Windows), and uploads each platform's zip plus those installable files as a workflow
+# artifact named trance-<platform>. Publishing is left to the caller.
 #
 # Each zip holds only what is needed to run, laid out as the folder the app expects:
 #   Linux:    the AppImage (the desktop app), the `trance` engine for command
@@ -135,6 +135,17 @@ jobs:
           .venv-packaging/bin/python tools/build_appimage.py --engine "$PWD/trance"
           APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen .venv-packaging/bin/python tools/verify_appimage.py
 
+      # Linux only: the same program as a Debian package (/opt/trance-llm, a launcher in /usr/bin, a menu entry). It is
+      # built from the app folder the AppImage step above leaves behind, so nothing is compiled twice. --install proves
+      # the package installs through apt with its dependencies, starts, and removes cleanly. Settings updates a .deb
+      # install through apt (see gui/updates.py).
+      - name: Build and check .deb (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          .venv-packaging/bin/python tools/build_deb.py
+          QT_QPA_PLATFORM=offscreen .venv-packaging/bin/python tools/verify_deb.py --install
+
       # Windows only: the desktop app, as a program folder (TranceLLM.exe and _internal). tools/build_windows.py bundles
       # Python, Qt, the engine just built above and the cuBLAS DLLs from the toolkit installed above ($CUDA_PATH), the
       # same things the AppImage holds. The verify step starts that exact folder and checks the same safety protocols
@@ -165,6 +176,18 @@ jobs:
           .venv-packaging/Scripts/python -m pip install --disable-pip-version-check -r packaging/requirements.txt
           .venv-packaging/Scripts/python tools/build_windows.py --engine trance.exe
           QT_QPA_PLATFORM=offscreen .venv-packaging/Scripts/python tools/verify_windows.py
+
+      # Windows only: the installer (Inno Setup, installs for the current user without an administrator prompt, which is
+      # what lets Settings update it silently). It packs the program folder built above. verify_installer.py installs it
+      # into a scratch folder, starts the installed app, runs the installer again over it (an update), then uninstalls.
+      - name: Build and check installer (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install innosetup --no-progress -y
+          export ISCC="C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe"
+          .venv-packaging/Scripts/python tools/build_installer.py
+          .venv-packaging/Scripts/python tools/verify_installer.py
 
       # Lays out the folder users will get, then zips it. The empty configs/,
       # data/ and models/ folders are created here because git can't track
@@ -225,4 +248,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: trance-${{ matrix.platform }}
-          path: dist/${{ inputs.package_prefix }}-${{ matrix.platform }}.zip
+          # The zip is the portable download. The AppImage, .deb and installer are the files Settings > Check for updates
+          # downloads, so they are published on their own as well (the globs that match nothing on a platform are ignored).
+          path: |
+            dist/${{ inputs.package_prefix }}-${{ matrix.platform }}.zip
+            dist/TranceLLM-*-x86_64.AppImage
+            dist/trance-llm_*_amd64.deb
+            dist/TranceLLM-*-windows-x86_64-setup.exe

@@ -12,6 +12,7 @@ Everything runs on your computer. The app makes no network requests on its own; 
 ## Contents
 
 - [Download and run](#download-and-run)
+- [Updating](#updating)
 - [Run from source](#run-from-source)
 - [The desktop app](#the-desktop-app)
 - [Training a model](#training-a-model)
@@ -26,12 +27,23 @@ Everything runs on your computer. The app makes no network requests on its own; 
 
 ## Download and run
 
-Releases are published on GitHub. Each is one small zip per platform containing only what is needed to run, laid out as the folder the app expects:
+Releases are published on GitHub. There are three ways to install, and one portable download.
+
+| You are on | Download | Updates from Settings |
+|---|---|---|
+| Windows | `TranceLLM-<version>-windows-x86_64-setup.exe`, the installer | Yes: it runs the newer installer for you |
+| Debian or Ubuntu 24.04+ | `trance-llm_<version>_amd64.deb`: `sudo apt install ./trance-llm_<version>_amd64.deb` | Yes: it installs the newer package through apt (a password prompt appears) |
+| Any other Linux x86_64 | `TranceLLM-<version>-x86_64.AppImage`, one file | Yes: it replaces the file |
+| Any | the zips below (portable) | No: it tells you when a newer version exists and opens the releases page |
+
+The Windows installer installs for the current user only (no administrator prompt) into `%LOCALAPPDATA%\Programs\Trance LLM`. The `.deb` installs into `/opt/trance-llm` with a `trance-llm` command and a menu entry. Both keep your chats, models, configs and settings in a **`Trance LLM` folder in Documents**, created on first run, so installing a newer version or uninstalling never touches your work. (An AppImage and the portable zips use the folder they sit in, as described below.)
+
+The portable zips contain only what is needed to run, laid out as the folder the app expects:
 
 - `trance-linux-x86_64.zip`: the AppImage (the desktop app), the `trance` engine for command-line use, and empty `configs/`, `data/` and `models/` folders, plus `LICENSE`.
 - `trance-windows-x86_64.zip`: `TranceLLM.exe` (the desktop app, with its `_internal` folder, which must stay beside it), `trance.exe` with the cuBLAS DLLs for command-line use, the same three folders and `LICENSE`. Double-click `TranceLLM.exe` from Explorer: it uses `configs/`, `data/` and `models/` next to it, whichever folder a shortcut starts it in. The CUDA Toolkit is not required.
 
-The **rolling** pre-release is rebuilt on every push to `main` and may be unstable. Tagged releases (`v*`) carry the version in their zip names and are the stable choice.
+The **rolling** pre-release is rebuilt on every push to `main` and may be unstable; it is also where the in-app updater looks (see [Updating](#updating)). Tagged releases (`v*`) carry the version in their zip names and are the stable choice.
 
 An NVIDIA GPU with a current driver is required for training and for Trance models. GGUF models can run on the CPU or other GPUs through llama.cpp.
 
@@ -52,6 +64,17 @@ chmod +x TranceLLM-<version>-x86_64.AppImage
 The Linux build is produced on Ubuntu 24.04 (glibc 2.39). Older distributions have not been verified, and it is x86_64 only.
 
 Training survives closing the window: each training job is owned by a detached supervisor, and reopening the app with the same project reconnects to it.
+
+### Updating
+
+**Settings > Updates** has three buttons that appear as they are needed: **Check for updates**, **Download update** and **Restart to update**. Nothing is checked until you press the first one, and nothing is installed until you press the last. A check fetches one small file from the rolling release; an update is offered when its version number is higher than the one you are running, so a new version is announced by raising `APP_VERSION`, not by every push to `main`.
+
+- **Windows installer:** the app closes, the installer runs quietly over the existing copy and the app opens again.
+- **.deb:** the app closes, your desktop asks for your password (`pkexec apt-get install`) and the app opens again. If your system has no `pkexec`, the card shows the `sudo apt install` command to run yourself.
+- **AppImage:** the new AppImage is downloaded beside the old one, the old one is kept as `<name>.previous` until the new version has run for a while, and the app opens the new file.
+- **Portable zip or running from source:** the card says a newer version exists and opens the releases page.
+
+Restart to update refuses while a training run, a download or a reply is in progress. Every download is checked against the size and SHA-256 in the release before it is used, and a partial download resumes where it stopped. See [docs/UPDATES.md](docs/UPDATES.md) for how releases, signing and the package formats fit together.
 
 ---
 
@@ -95,7 +118,7 @@ A status card at the bottom shows whether the engine is idle, ready, generating 
 
 **Runtimes.** GGUF models need `llama-server`. *Runtimes* lists the built-in Trance engine and every llama.cpp build this system can download, each with a version tag (the installed build, or the one a download would fetch). **Check for updates** asks GitHub for the newest numbered llama.cpp release (v1.1.1 and so on), and Download and Update install that build; a checkbox opts in to the newest development builds instead. Every file is checked against the SHA-256 GitHub lists for it before it is unpacked, and if GitHub cannot be reached the app installs the build it was tested with, whose hashes are built in. A model picked before any runtime is installed offers the download on the spot.
 
-**Settings.** The *About* block at the top shows the version, how this copy was installed (AppImage, packaged app or source), the system and a link to the project. Below it, six themes (Teal, Indigo, Amber, Black, White and System default), applied immediately and saved, and the default model to load at launch, chosen in the same searchable model picker the message box uses. Teal is the default. System default is Black or White to match the system's dark or light setting, and follows it while the app is open. Palettes live in `gui/theme.py`; add one to `PALETTES` and its card appears.
+**Settings.** The *About* block at the top shows the version, how this copy was installed (installer, .deb, AppImage, portable app or source), the system and a link to the project. Below it, the **Updates** card, then six themes (Teal, Indigo, Amber, Black, White and System default), applied immediately and saved, and the default model to load at launch, chosen in the same searchable model picker the message box uses. Teal is the default. System default is Black or White to match the system's dark or light setting, and follows it while the app is open. Palettes live in `gui/theme.py`; add one to `PALETTES` and its card appears.
 
 **Documentation** bundles offline articles on tokens, attention, training, the engine and the app itself; see [Learning more](#learning-more).
 
@@ -105,7 +128,7 @@ Inside the project folder: `models/`, `configs/` and `data/` for your own files,
 
 ### Privacy
 
-The app makes no network requests on its own. The only network uses are two buttons you press yourself: downloading a llama.cpp runtime (github.com) and the Find models page (huggingface.co, only when you search or filter results, open a model or download). Setup from source also downloads Python packages. Pictures you attach and speech a model produces stay on this computer: they go only to the local server, and playback never leaves the machine. Afterwards the llama.cpp server listens on `127.0.0.1` only, on a random port, behind a random per-launch API key, and stops when you switch engines, start training or close the app.
+The app makes no network requests on its own. The only network uses are buttons you press yourself: downloading a llama.cpp runtime (github.com), Settings > Check for updates and Download update (github.com, one small file to look, the update itself only if you press Download), and the Find models page (huggingface.co, only when you search or filter results, open a model or download). Setup from source also downloads Python packages. Pictures you attach and speech a model produces stay on this computer: they go only to the local server, and playback never leaves the machine. Afterwards the llama.cpp server listens on `127.0.0.1` only, on a random port, behind a random per-launch API key, and stops when you switch engines, start training or close the app.
 
 ---
 
@@ -220,10 +243,27 @@ Linear layers and attention products run through cuBLAS (SGEMM and strided-batch
 Three workflows in `.github/workflows/` do the work:
 
 - `build.yml` is a reusable workflow (`workflow_call`). For Linux (Ubuntu 24.04) and Windows (Windows 2022) it installs CUDA 12.6, compiles the engine with `-arch=all-major`, builds and verifies the desktop app (the Linux AppImage with `tools/build_appimage.py` and `tools/verify_appimage.py`, the Windows program folder with `tools/build_windows.py` and `tools/verify_windows.py`), lays out the zip described above and uploads it as a workflow artifact. Its one input, `package_prefix`, names the zip and the folder inside it.
-- `rolling-release.yml` runs on every push to `main` (or by hand) and republishes the builds as the `rolling` pre-release.
+- `rolling-release.yml` runs on every push to `main` (or by hand) and republishes the builds as the `rolling` pre-release, then publishes `update-manifest.json` (signed when the `UPDATE_SIGNING_KEY` secret is set) last, which is what the in-app updater reads.
 - `tagged-release.yml` runs when a `v*` tag is pushed and publishes a normal GitHub Release with generated notes, naming the zips `trance-<tag>-<platform>.zip`.
 
 Runs from other branches build but never publish. To release, bump `APP_VERSION` in `gui/__init__.py` (the one source of the app's name and version) and `TRANCE_VERSION` in `trance.cu`, then push a tag; the build prints both next to the tag so a mismatch is easy to spot.
+
+### Building the installers locally
+
+The `.deb` is built from the app folder the AppImage build leaves behind (`build/packaging/TranceLLM.AppDir`), so run `tools/build_appimage.py` first, then:
+
+```bash
+python tools/build_deb.py          # dist/trance-llm_<version>_amd64.deb
+python tools/verify_deb.py         # checks its metadata and layout; add --install to install, start and remove it
+```
+
+The Windows installer packs the folder `tools/build_windows.py` makes. It needs [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer (`choco install innosetup`):
+
+```powershell
+python tools\build_windows.py --engine trance.exe
+python tools\build_installer.py   # dist\TranceLLM-<version>-windows-x86_64-setup.exe
+python tools\verify_installer.py  # installs it into a scratch folder, starts it, upgrades it, uninstalls it
+```
 
 ### Building the AppImage locally
 
@@ -255,7 +295,7 @@ QT_QPA_PLATFORM=offscreen .venv-gui/bin/python -m unittest discover -s tests -v
 
 `./trance test` compares finite-difference gradients with backpropagation and checks that batching does not change the math, which is what catches a subtly wrong CUDA kernel. The Python suite covers storage and config validation, the GGUF and Hugging Face clients against fake servers, the Qt interface, packaging and, where a GPU and a model are present, native engine integration. Training checks use temporary miniature models and never touch a real one. Tests that need a built `trance` binary or a model in `models/` are skipped or fail without them.
 
-While a training run is occupying the GPU, the CPU-only files are safe to run: `test_gui_navigation.py`, `test_gui_storage.py` and `test_packaging_runtime.py`. To capture the window for a layout check without starting inference or training:
+While a training run is occupying the GPU, the CPU-only files are safe to run: `test_gui_navigation.py`, `test_gui_storage.py`, `test_packaging_runtime.py`, `test_updates.py`, `test_deb_package.py` and `test_windows_installer.py`. To capture the window for a layout check without starting inference or training:
 
 ```bash
 QT_QPA_PLATFORM=offscreen ./trance-gui --screenshot /tmp/trance-llm.png
@@ -271,10 +311,10 @@ QT_QPA_PLATFORM=offscreen ./trance-gui --screenshot /tmp/trance-llm.png
 | `native/` | Small headers the engine uses (`json.h`, `engine.h`) |
 | `gui/` | The PySide6 app; `gui/articles/` holds the offline documentation |
 | `gui/backends/` | Chat backends: the Trance engine and managed `llama-server`, behind one interface |
-| `packaging/` | AppImage entry point, desktop file and packaging requirements |
+| `packaging/` | AppImage entry point, desktop file, the `.deb` launcher (`deb/`), the Windows installer script (`windows/`) and packaging requirements |
 | `tools/` | Build, packaging and setup scripts, and the llama.cpp pin tool |
 | `tests/` | Python and C++ tests with fake engine, server and Hugging Face hub |
-| `docs/` | Design notes for work not done yet |
+| `docs/` | How updating works (`UPDATES.md`) and design notes for work not done yet |
 | `.github/workflows/` | Release builds |
 
 ---

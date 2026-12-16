@@ -36,6 +36,12 @@ jobs:
           files: dist/*
           generate_release_notes: true
           body: |
+            **Installers:** `TranceLLM-<version>-windows-x86_64-setup.exe` installs on Windows for the
+            current user (no administrator prompt). `trance-llm_<version>_amd64.deb` installs on Debian and
+            Ubuntu 24.04+ with `sudo apt install ./trance-llm_<version>_amd64.deb`. Installed copies keep
+            your chats, models and settings in `Documents/Trance LLM`. The zips below are the portable
+            downloads and do not update themselves; in-app updates come from the rolling release.
+
             **Linux** (`trance-${{ github.ref_name }}-linux-x86_64.zip`): extract it
             anywhere and run the AppImage. It uses the `configs/`, `data/` and
             `models/` folders next to it, so you can double-click it from a

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFrame, QGr
 
 from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
 from .theme import DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
+from .update_card import UpdateCard
 from .version import install_format, system_description
 from .widgets import DropdownButton, NoWheelComboBox, ShrinkableLabel, discard
 
@@ -538,7 +539,7 @@ def _scrolling_page(page: QWidget, title: str, trailing: QWidget | None = None) 
 
 
 class SettingsPage(QWidget):
-    """About, the color theme and the model that loads at launch."""
+    """About, updates, the color theme and the model that loads at launch."""
     theme_selected = Signal(str)
     default_model_requested = Signal()          # the person pressed the default model button: the window opens the model picker
 
@@ -549,6 +550,8 @@ class SettingsPage(QWidget):
         layout = _scrolling_page(self, "Settings", self.version_badge)
         about = QLabel("ABOUT"); about.setObjectName("eyebrow"); layout.addWidget(about)
         self.about_card = AboutCard(); layout.addWidget(self.about_card)
+        updates = QLabel("UPDATES"); updates.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(updates)
+        self.update_card = UpdateCard(); layout.addWidget(self.update_card)         # bound to the updater by the main window
         eyebrow = QLabel("APPEARANCE"); eyebrow.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(eyebrow)
         self.group = QButtonGroup(self); self.group.setExclusive(True); self.cards = {}
         for name in THEMES:

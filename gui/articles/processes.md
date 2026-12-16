@@ -14,6 +14,8 @@ For replies, the GUI launches a separate **trance engine** process. The two prog
 
 Chat generation and comparison are disabled during a GUI-managed training run to reserve GPU resources. Reading documentation and preparing another config remain available; saved configs do not alter the running job's immutable snapshot.
 
-## Portable application
+## Portable application and installed copies
 
 The AppImage bundles the application and runtime libraries. Models, configs, data and histories live in the writable project folder outside it. Use that same project when changing GUI versions so the app can find existing conversations and run records.
+
+Settings > Updates can replace the program with a newer one when it was installed by the Windows installer, the .deb or as an AppImage. It refuses while a training run, a download or a reply is in progress, because installing closes the app first. A training run is owned by a detached process that keeps using the program files, which is why an update waits for it to finish.

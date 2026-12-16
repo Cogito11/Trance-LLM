@@ -1,8 +1,12 @@
 """What is running: the version, and how it was installed.
 
-The version has one source, ``APP_VERSION`` in ``gui/__init__.py`` (the build scripts read it too). How the app was
-installed matters for updating it later: an AppImage is one file that can be replaced in place, a frozen build or a
-source checkout cannot be updated that way.
+The version has one source, ``APP_VERSION`` in ``gui/__init__.py`` (the build scripts and the updater read it too).
+How the app was installed decides how it can be updated later (see gui/updates.py): an AppImage is one file that is
+replaced in place, the .deb is upgraded through apt, the Windows installer runs the newer installer, and a portable
+folder or a source checkout is updated by hand.
+
+The .deb and the Windows installer each drop a one-word file, ``install-kind.txt``, next to the program; that is how a
+packaged app tells those two apart from the portable zip, which is the same program folder without the file.
 """
 from __future__ import annotations
 
@@ -13,12 +17,22 @@ from pathlib import Path
 
 from . import APP_NAME, APP_VERSION
 
-APPIMAGE, FROZEN, SOURCE = "appimage", "frozen", "source"
+APPIMAGE, FROZEN, SOURCE, DEB, INSTALLER = "appimage", "frozen", "source", "deb", "installer"
+MARKER_NAME = "install-kind.txt"
+_MARKERS = {"deb": DEB, "installer": INSTALLER}
+
+
+def package_marker() -> str:
+    """The word in ``install-kind.txt`` beside the running program, or an empty string when there is none."""
+    if not getattr(sys, "frozen", False): return ""
+    try: return (Path(sys.executable).resolve().parent / MARKER_NAME).read_text(encoding="utf-8").strip().lower()
+    except OSError: return ""
 
 
 def install_kind() -> str:
     if os.environ.get("APPIMAGE"): return APPIMAGE
-    return FROZEN if getattr(sys, "frozen", False) else SOURCE
+    if getattr(sys, "frozen", False): return _MARKERS.get(package_marker(), FROZEN)
+    return SOURCE
 
 
 def appimage_path() -> Path | None:
@@ -33,9 +47,19 @@ def can_update_in_place() -> bool:
     return bool(path and path.is_file() and os.access(path.parent, os.W_OK))
 
 
+def can_update() -> bool:
+    """Whether this copy can install a newer version from Settings: an AppImage in a writable folder, the .deb, or the
+    Windows installer. A portable folder and a source checkout cannot."""
+    kind = install_kind()
+    return can_update_in_place() if kind == APPIMAGE else kind in (DEB, INSTALLER)
+
+
+_FORMATS = {APPIMAGE: "AppImage", FROZEN: "Portable app", SOURCE: "Source", DEB: "Debian package (.deb)", INSTALLER: "Windows installer"}
+
+
 def install_format() -> str:
     """How the running copy was packaged, in the words the About block shows."""
-    return {APPIMAGE: "AppImage", FROZEN: "Packaged app", SOURCE: "Source"}[install_kind()]
+    return _FORMATS[install_kind()]
 
 
 def system_description() -> str:
@@ -45,6 +69,5 @@ def system_description() -> str:
 
 
 def install_description() -> str:
-    kind = install_kind()
-    where = {APPIMAGE: "AppImage", FROZEN: "packaged app", SOURCE: "running from source"}[kind]
+    where = {APPIMAGE: "AppImage", FROZEN: "portable app", SOURCE: "running from source", DEB: "Debian package", INSTALLER: "Windows installer"}[install_kind()]
     return f"{APP_NAME} {APP_VERSION} \u00b7 {where} \u00b7 {system_description()}"

@@ -52,6 +52,24 @@ def portable_project():
     return None
 
 
+def installed_project():
+    """The project folder of a copy installed by the .deb or the Windows installer.
+
+    Those copies live in a folder the person cannot write to (/opt, Program Files) and have no sibling configs/ and
+    models/, so the project is a ``Trance LLM`` folder in Documents, made on first run. A folder chosen earlier (saved
+    by the project chooser) wins, so someone who already has a project keeps it.
+    """
+    from .version import DEB, INSTALLER, install_kind
+    if install_kind() not in (DEB, INSTALLER): return None
+    from PySide6.QtCore import QSettings, QStandardPaths
+    saved=QSettings("Trance","LLM").value("project","")
+    if saved and Path(saved).is_dir(): return Path(saved)
+    documents=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    folder=Path(documents or Path.home())/"Trance LLM"
+    for name in ("configs","data","models"): (folder/name).mkdir(parents=True,exist_ok=True)
+    return folder
+
+
 def say(text):
     """Print a line of machine-readable output (the answer to --diagnostics and similar flags).
 
@@ -81,7 +99,7 @@ def main():
     if project is None and os.environ.get("TRANCE_PROJECT_DIR"):
         project=Path(os.environ["TRANCE_PROJECT_DIR"])
     if project is None and frozen:
-        project=appimage_project() or portable_project()
+        project=appimage_project() or portable_project() or installed_project()
     if project is None and frozen:
         # Only read settings until the user explicitly chooses a project.
         from PySide6.QtCore import QSettings

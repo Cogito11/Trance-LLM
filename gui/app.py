@@ -7,6 +7,7 @@ import copy
 import json
 import math
 import os
+import sys
 import random
 import re
 from pathlib import Path
@@ -45,6 +46,7 @@ from .runtimes import RuntimeManager, discover as discover_release
 from . import APP_NAME, hardware
 from .storage import ROOT, STATE, atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
+from .update_controller import UpdateController
 from .widgets import (AttachmentStrip, CollapsibleSection, IMAGE_EXTENSIONS, LineIconButton, rounded_thumbnail, Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
                       LinkedSlider, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
@@ -293,6 +295,9 @@ class MainWindow(QMainWindow):
         self.settings_page = SettingsPage(self._theme_name); self.pages.addWidget(self.settings_page)
         self.settings_page.theme_selected.connect(self._set_theme)
         self.settings_page.default_model_requested.connect(self._choose_default_model)
+        self.updater = UpdateController(self.state_dir, self)               # looks for updates only when Check for updates is pressed
+        self.settings_page.update_card.bind(self.updater)
+        self.settings_page.update_card.restart_requested.connect(self._restart_to_update)
         self.runtimes_page = RuntimesPage(self.runtimes, self.engine.trance.binary, engine_bundled=FROZEN); self.pages.addWidget(self.runtimes_page)
         self.engine.trance.ready.connect(self.runtimes_page.engine_card.set_gpu)
         self.my_models_page = MyModelsPage(); self.pages.addWidget(self.my_models_page)                       # page 7
@@ -2341,6 +2346,30 @@ class MainWindow(QMainWindow):
     def _downloads_running(self) -> bool:
         return self.find_models_page.downloading() or self.runtimes.installing
 
+    def _training_running(self) -> bool:
+        return any(run_alive(read_json(path, {})) for path in (STATE / "runs").glob("*/status.json"))
+
+    def _update_blocker(self) -> str:
+        """Why the app cannot close to install an update right now, or an empty string."""
+        if self._downloads_running(): return "Wait for the downloads to finish, or cancel them, before updating."
+        if self.operation: return "Wait for the current reply, comparison or model load to finish before updating."
+        if self._training_running(): return "A training run is in progress. Wait for it to finish, or stop it, before updating."
+        return self.updater.restart_problem()
+
+    def _restart_to_update(self):
+        """Restart to update: close the app, and as it quits hand the downloaded update to the helper that installs it and starts the app again."""
+        card = self.settings_page.update_card
+        reason = self._update_blocker()
+        if reason: card.show_notice(reason); return
+        app = QApplication.instance()
+        def finish():
+            try: self.updater.apply(sys.argv[1:])
+            except Exception as error: print(f"Update was not started: {error}", file=sys.stderr)
+        app.aboutToQuit.connect(finish)
+        self.close()
+        if self.isVisible():                                      # closing was cancelled, so nothing is replaced under a running app
+            app.aboutToQuit.disconnect(finish); card.show_notice("The update was not started because the app was not closed.")
+
     def _runtime_progress(self, done, total, *_text):
         if self._runtime_record is not None: self.downloads_page.progress(self._runtime_record["id"], done, total, 0.0)
 
@@ -2369,6 +2398,7 @@ class MainWindow(QMainWindow):
         if not self._close_confirmed and self._downloads_running():
             event.ignore(); self.close_prompt.ask(self.downloads_page.active()); return    # closing would stop them: ask first
         self._closing=True
+        self.updater.shutdown()
         self.downloads_page.pause_active("Stopped when the app closed. Resume continues from where it left off.")
         self._close_confirmed = False
         if self.operation:
