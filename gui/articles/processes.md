@@ -4,7 +4,7 @@ Trance LLM is a local desktop application. Python and PySide6 control the interf
 
 ## Training
 
-The GUI launches a detached Python supervisor, which launches the compiled **trance train** program. The native CUDA program performs training. The supervisor records progress events and run status in the project's data/gui/runs folder.
+The GUI launches a detached Python supervisor, which launches the compiled **trance train** program. The native CUDA program performs training. The supervisor records progress events and run status in the home’s Training/runs folder.
 
 Closing the window leaves that training pair running. Reopening the same project reconnects to the run and reads its accumulated logs. Click Stop & save checkpoint when you deliberately want to stop the native trainer.
 
@@ -16,6 +16,6 @@ Chat generation and comparison are disabled during a GUI-managed training run to
 
 ## Portable application and installed copies
 
-The AppImage bundles the application and runtime libraries. Models, configs, data and histories live in the writable project folder outside it. Use that same project when changing GUI versions so the app can find existing conversations and run records.
+The AppImage bundles the application and runtime libraries. Models, configs, data and histories live in the writable home folder outside it. Use that same project when changing GUI versions so the app can find existing conversations and run records.
 
 Settings > Updates can replace the program with a newer one when it was installed by the Windows installer, the .deb or as an AppImage. It refuses while a training run, a download or a reply is in progress, because installing closes the app first. A training run is owned by a detached process that keeps using the program files, which is why an update waits for it to finish.

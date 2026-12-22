@@ -494,7 +494,7 @@ class RuntimeManager(QObject):
     progress = Signal(int, int, str)
     install_failed = Signal(str)
 
-    def __init__(self, state_dir: Path, get_custom, set_custom, parent=None, *, flavors=None, tag=PINNED_TAG,
+    def __init__(self, state_dir: Path, get_custom, set_custom, parent=None, *, runtime_dir=None, flavors=None, tag=PINNED_TAG,
                  base_url=RELEASE_BASE, bundled_dir: Path | None = None, path_lookup=shutil.which,
                  get_active=lambda: "", set_active=lambda value: None,
                  discover=None, get_latest=lambda: None, set_latest=lambda value: None,
@@ -504,7 +504,7 @@ class RuntimeManager(QObject):
         (a test, a package) keeps to itself. `get_latest`/`set_latest` keep the last result between launches and
         `get_channel`/`set_channel` the person's choice of channel."""
         super().__init__(parent)
-        self.root = Path(state_dir) / "runtimes" / "llama.cpp"
+        self.root = (runtime_dir or Path(state_dir) / "runtimes") / "llama.cpp"
         self._get_custom, self._set_custom = get_custom, set_custom
         self._get_active, self._set_active = get_active, set_active   # which download to prefer when several exist
         self.flavors = FLAVORS.get(current_platform(), []) if flavors is None else flavors

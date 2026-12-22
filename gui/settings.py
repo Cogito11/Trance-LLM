@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFrame, QGr
 from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
 from .theme import DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
 from .update_card import UpdateCard
+from .home_ui import StorageCard
+from . import storage
 from .version import install_format, system_description
 from .widgets import DropdownButton, NoWheelComboBox, ShrinkableLabel, discard
 
@@ -561,6 +563,8 @@ class SettingsPage(QWidget):
         heading = QLabel("MODELS"); heading.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(heading)
         self.default_model_card = DefaultModelCard(); layout.addWidget(self.default_model_card)
         self.default_model_card.choose_requested.connect(self.default_model_requested)
+        storage_title = QLabel("STORAGE"); storage_title.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(storage_title)
+        self.storage_card = StorageCard(storage.ROOT); layout.addWidget(self.storage_card)
         layout.addStretch(1)
         self.select(current)
 

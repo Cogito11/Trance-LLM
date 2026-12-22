@@ -4,7 +4,7 @@ Besides Trance `.bin` checkpoints, Trance can chat with **GGUF** models, the for
 
 ## Finding GGUF files
 
-GGUF files are listed automatically from the project's `models/` folder, LM Studio's model folders and the Hugging Face cache. Use **Browse…** in the model picker to add one from anywhere; it is remembered. Split models are listed once, and multimodal projector files are ignored. See [My models and Find models](article://models).
+GGUF files are listed automatically from the home’s `Models/` folder, LM Studio's model folders and the Hugging Face cache. Use **Browse…** in the model picker to add one from anywhere; it is remembered. Split models are listed once, and multimodal projector files are ignored. See [My models and Find models](article://models).
 
 ## The runtimes page
 
@@ -13,7 +13,7 @@ GGUF files are listed automatically from the project's `models/` folder, LM Stud
 - Each row has a small **version tag**: the installed build for a runtime on disk, or the newest build the app can download for one that is not.
 - A build that is not installed shows its size and a **Download** button; the recommended one carries a *Recommended* tag. An installed build shows its path, an **In use** badge, **Open folder**, and **Use** or **Remove**.
 - Runtimes you did not download here (a path chosen with **Choose existing…**, a bundled one, or `llama-server` on your PATH) are listed under *Already on this computer*. **Stop using** never deletes them.
-- Downloads go to `data/gui/runtimes/llama.cpp/<build>-<flavor>/`, and several can sit side by side. The app looks for a chosen path first, then a downloaded runtime, then a bundled one, then `llama-server` on your PATH.
+- Downloads go to `Runtimes/llama.cpp/<build>-<flavor>/`, and several can sit side by side. The app looks for a chosen path first, then a downloaded runtime, then a bundled one, then `llama-server` on your PATH.
 - **Check for updates** (top of the llama.cpp runtime card) asks GitHub for the newest numbered release and says whether your runtime is behind. A download older than that shows **Update available**. Update installs the new build beside the old one, checks it, and only then removes the old one; if anything fails the old runtime stays in use.
 - **Download** always installs the latest release, looked up at that moment. If GitHub cannot be reached it installs the build this version of Trance was tested with and tells you.
 - **Also offer the newest builds** switches from numbered releases to the newest development build. These have the latest model support and fixes, and may also have new bugs. Numbered releases are the default.

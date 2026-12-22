@@ -13,7 +13,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
 from gui.app import MainWindow
-from gui.storage import ROOT, read_json
+from gui.storage import ROOT, model_info, read_json
 from gui.widgets import STYLE
 from gui import training
 
@@ -27,7 +27,10 @@ class GuiIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix="trance-qt-test-")
         self.state=Path(self.temp.name)
-        self.window=MainWindow(state_dir=self.state,binary=Path(os.environ.get("TRANCE_TEST_BINARY",ROOT/"trance")))
+        # The CUDA fixture belongs to the checkout, outside the desktop home.
+        fixture = ROOT / "models/trance1.1_21m.bin"
+        with patch("gui.app.discover_models", return_value=[model_info(fixture)] if fixture.exists() else []):
+            self.window=MainWindow(state_dir=self.state,binary=Path(os.environ.get("TRANCE_TEST_BINARY",ROOT/"trance")))
         self.window.max_tokens.setValue(8);self.window.show()
 
     def tearDown(self):
@@ -95,7 +98,7 @@ class GuiIntegrationTests(unittest.TestCase):
                 "learning_rate":.001,"gradient_clip":1,"seed":4,"train_data":str(data),"validation_data":str(data),
                 "output_model":str(directory/'tiny-model.bin')}
         reopened=None
-        with patch.object(training,'STATE',directory/'training-state'):
+        with patch.object(training.storage,'TRAINING',directory/'training-state'):
             try:
                 self.window.config_editor.setPlainText(__import__('json').dumps(config))
                 self.window._start_training()

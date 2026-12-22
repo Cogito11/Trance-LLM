@@ -2,8 +2,7 @@
 ; the #ifndef block below asks for. It installs the program folder tools/build_windows.py made, for the current user only
 ; (no administrator prompt, which is what lets Settings > Check for updates install a newer installer silently).
 ;
-; The installer never touches the project folder (configs, data, models): that lives in Documents\Trance LLM, made by the
-; app on first run, so upgrading and uninstalling leave your chats, models and settings alone.
+; First launch suggests Documents\TranceLLM as the home. Upgrading and uninstalling leave the home alone.
 #ifndef AppVersion
   #error Build this through tools/build_installer.py, which supplies AppVersion, NumericVersion, AppSource, SourceRoot, OutputDir and OutputName.
 #endif

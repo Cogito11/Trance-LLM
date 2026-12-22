@@ -12,7 +12,7 @@ import re
 import struct
 from pathlib import Path
 
-from .storage import ROOT
+from . import storage
 
 MAGIC = b"GGUF"
 _SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
@@ -258,7 +258,7 @@ def thinking_can_turn_off(template: str) -> bool:
 def default_model_folders() -> list[Path]:
     home = Path.home()
     hub = Path(os.environ.get("HF_HOME", home / ".cache" / "huggingface")) / "hub"
-    return [ROOT / "models", home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models", hub]
+    return [storage.ROOT / "Models", home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models", hub]
 
 
 def discover_gguf(folders: list[Path] | None = None, *, limit: int = 300, max_depth: int = 6) -> list[dict]:

@@ -39,13 +39,12 @@ jobs:
             **Installers:** `TranceLLM-<version>-windows-x86_64-setup.exe` installs on Windows for the
             current user (no administrator prompt). `trance-llm_<version>_amd64.deb` installs on Debian and
             Ubuntu 24.04+ with `sudo apt install ./trance-llm_<version>_amd64.deb`. Installed copies keep
-            your chats, models and settings in `Documents/Trance LLM`. The zips below are the portable
+            your chats, models and settings in `Documents/TranceLLM`. The zips below are the portable
             downloads and do not update themselves; in-app updates come from the rolling release.
 
             **Linux** (`trance-${{ github.ref_name }}-linux-x86_64.zip`): extract it
-            anywhere and run the AppImage. It uses the `configs/`, `data/` and
-            `models/` folders next to it, so you can double-click it from a
-            file manager. `trance` is the command-line engine. The desktop
+            anywhere and run the AppImage. First launch suggests a `TranceLLM` home beside the app.
+            `trance` is the command-line engine. The desktop
             app needs the system graphics libraries `libGL` and `libEGL`
             (present on any desktop; on a minimal install:
             `sudo apt install libgl1 libegl1`). If the AppImage will not
@@ -53,9 +52,8 @@ jobs:
             24.04) or run it with `--appimage-extract-and-run`.
 
             **Windows** (`trance-${{ github.ref_name }}-windows-x86_64.zip`):
-            extract it anywhere and run `TranceLLM.exe`. It uses the
-            `configs/`, `data/` and `models/` folders next to it, so you can
-            double-click it from Explorer. Keep `TranceLLM.exe` and its
+            extract it anywhere and run `TranceLLM.exe`. Choose a home folder on first launch.
+            Keep `TranceLLM.exe` and its
             `_internal` folder together. `trance.exe` (with the cuBLAS DLLs)
             is the command-line engine. The CUDA Toolkit is not required.
 

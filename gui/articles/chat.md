@@ -1,6 +1,6 @@
 # Chatting: features and shortcuts
 
-Chats are stored on your computer, under `data/gui/` in your project folder. Replies stream in as they are written; **Enter** sends and **Shift+Enter** adds a line. While a reply is being written the **Send** button becomes **Stop** and cancels it. You can keep typing during a reply, but Enter and Send wait until it has finished or been stopped; the box keeps what you typed.
+Chats are stored on your computer, under `Chats/` in your home folder. Replies stream in as they are written; **Enter** sends and **Shift+Enter** adds a line. While a reply is being written the **Send** button becomes **Stop** and cancels it. You can keep typing during a reply, but Enter and Send wait until it has finished or been stopped; the box keeps what you typed.
 
 ## Chats and history
 
@@ -40,12 +40,12 @@ What a model can take in and put out depends on the files it comes with, and the
 - **Speech options.** The **Speech** section of the generation panel has what a speech model can take beyond the voice, and each model remembers its own. **Reference voice** is a short recording (wav or mp3, 30 seconds or less) of a voice to copy, and **Reference text** is what is said in it; models such as Qwen3-TTS and Chatterbox clone a voice this way, and a few (Pocket TTS) need one to speak at all. A reference replaces the predefined **Voice**. A model with no voice of its own, such as the Qwen3-TTS Base model, makes one up for each request and can even change it between sentences. When a model offers no voices and you have not chosen a reference clip, the app speaks it one sentence at a time and gives it the first sentence's audio as the voice to follow, so the whole reply stays in one voice; a model that refuses a reference is spoken to in the ordinary way instead. Choosing your own reference clip is still the way to get a particular voice. **Language** is a code such as `en`, `de` or `zh`, and **Speed** is relative to the model's own pace. Models differ in what they accept, so an option a model does not support is refused by the server and the message is shown under the reply, which keeps its written text. A model's written reply is spoken without its Markdown marks, with code blocks and addresses summarised. Long text is sent in pieces of a few sentences, because a speech model stops after a fixed number of audio frames (around 40 seconds), and the audio is joined, so nothing is cut off.
 - **Which models.** The model must be a llama.cpp speech model: a GGUF with its `mmproj-*.gguf` beside it. Find models downloads the projector together with the model (the row says "with projector"). Files that belong to other programs, such as the `qwen-tokenizer-*` codec of the `qwentts.cpp` project, are not llama.cpp models and are hidden from the list.
 - **Playing and saving.** A spoken reply shows a player under it: a play/pause button, a bar you can click or drag to move through the clip, the time, and a download button that saves the clip as a `.wav` file wherever you choose. Playback happens inside the app using Qt Multimedia (`PySide6-Addons`). On Linux the first time you press Play, a short helper copy of the app checks that the computer has a sound output, because Qt Multimedia crashes a program that looks for one on a machine with none. If there is no sound output, or the package is missing, **Play** opens the clip in the default audio player instead and says why once; Download works either way.
-- **Where it is kept.** Pictures and audio are stored as files in `data/gui/media/` and a message only remembers the file's name, so the history file stays small. A file is deleted when no chat uses it any more (a deleted chat or message, a replaced reply, a discarded temporary chat). Duplicates and branches share the files. Markdown export mentions pictures and audio by name; the files themselves are not included.
+- **Where it is kept.** Pictures and audio are stored as files in `Chats/media/` and a message only remembers the file's name, so the history file stays small. A file is deleted when no chat uses it any more (a deleted chat or message, a replaced reply, a discarded temporary chat). Duplicates and branches share the files. Markdown export mentions pictures and audio by name; the files themselves are not included.
 - **Limits.** Comparison is text only. A model's speech sampling comes from its own GGUF, so Temperature, Top P and Top K do not change how it speaks.
 
 ## Generation settings
 
-The right-hand panel is the one place to change how any model generates. The settings come in groups (Sampling, Output, Model, and Speech for a model that can speak), each in its own rounded outline; click a group's title to fold it away or open it again, and the panel remembers which are folded. Every setting is always shown, in the same place, for every model. A setting that does not apply to the loaded model is dimmed, and its tooltip says why (a Trance model has no thinking mode and a fixed context window, for example). Hover or select a setting and its description appears at the bottom of the panel. The line under **GENERATION** names the model the values belong to.
+Open **Generation** in the right sidebar to change how the model replies. The settings come in groups (Sampling, Output, Model, and Speech for a model that can speak), each in its own rounded outline; click a group's title to fold it away or open it again, and the panel remembers which are folded. Every setting is always shown, in the same place, for every model. A setting that does not apply to the loaded model is dimmed, and its tooltip says why (a Trance model has no thinking mode and a fixed context window, for example). Hover or select a setting and its description appears at the bottom of the panel. The line under **Generation** names the model the values belong to.
 
 - **Sampling.** Temperature, Top P and Top K have a slider and a box, so you can drag or type. **Seed** repeats a reply when you give the same one. **Reset** goes back to the model's starting values.
 - **Output.** **Max tokens** caps the reply length (**No limit** lets the model finish; GGUF models default to it, Trance models to 160). **Thinking** turns on a model's reasoning, with Low, Medium and High where the model has levels. It is the same setting as the **Think** button under the message box.
@@ -53,7 +53,21 @@ The right-hand panel is the one place to change how any model generates. The set
 
 Trance models share one set of sampling values and a fixed seed, so a reply can be repeated. **Each GGUF model has its own values.** It starts from what its file recommends, since many GGUF files carry the sampling values their authors suggest. If the file lists none, Trance uses the settings the authors publish where it knows them (gpt-oss, for example, wants temperature 1.0, top P 1.0 and top K 0) and llama.cpp's usual defaults otherwise. A line under the sampling values says which applies. Your changes and context choice are remembered for that model only, and its seed starts as **Random**. A model's own page is the best source when it recommends something different.
 
-If a model repeats itself, try the values on its page, a larger context, or a different seed. The panel locks while a reply is being written.
+If a model repeats itself, try the values on its page, a larger context, or a different seed. Generation settings lock while the model writes a reply.
+
+## Tools and Shared Context
+
+Open **Tools → Shared Context** in the right sidebar. Each switch starts off. For example, enable **Date and time** to ask the model what day next Friday falls on. **Time zone** is a separate choice. Each enabled row previews the value that goes to the model.
+
+- **Context usage** gives the previous token count and the active window size. The app labels estimates. The count excludes your new message.
+- **Model information** shares the model name, format and available architecture and quantization details.
+- **Hardware information** shares the CPU architecture, logical CPU count and available memory specifications.
+- **Generation settings** shares the sampling values, reply limit and thinking mode when supported.
+- **Conversation information** shares the number of prior messages and the age of the chat when known.
+
+Trance LLM adds the selected details to the prompt when you send or regenerate a message. They take up a little context space. The original message stays unchanged in history and exports. The model may repeat shared information in its reply.
+
+Use **Turn off all** to stop sharing. Each chat has its own switches, and all reset when the app closes. New chats, temporary chats, copies and branches start with everything off. Compare and speech-only models skip Shared Context.
 
 ## Reply formatting
 

@@ -11,14 +11,20 @@ The magic and version are bumped whenever the format changes in a way that could
 
 ## Where the app keeps things
 
-Inside the project folder: `models/` (checkpoints and downloaded GGUF files), `configs/` (training configs), `data/` (training text) and `data/gui/` (chat history, settings, comparison results, training runs and downloaded runtimes). Chat history and settings are plain JSON and can be exported. Nothing is stored inside the AppImage. A copy installed with the Windows installer or the .deb keeps its project in a `Trance LLM` folder in Documents (made on first run), so installing a newer version or uninstalling never touches it.
+The first launch suggests a single **TranceLLM** folder beside the portable program or in Documents for installed copies. Pick another location to keep large models on a separate drive. You can open any folder from **More → Settings → Storage**.
+
+- **Models** holds downloaded and trained models. **Configs** and **Datasets** hold training configurations and text.
+- **Chats** contains history, attachments and comparisons. **Training** holds run records and logs.
+- **Runtimes** contains inference engines. **Settings** stores preferences and the home marker. **Workspace** and **Presets** are reserved for chat files and presets.
+
+Use **Back up home** to make a dated copy, including models and runtimes. External model folders stay in place. To use a backup or switch homes, choose **Change home → Use existing home**, then open the app again. Switching leaves your previous home untouched.
 
 ## The engine protocol
 
 The app talks to the engine through `./trance engine`, a persistent JSON-lines mode on stdin and stdout. It prints a `ready` event and accepts requests with numeric IDs: `load`, `generate`, `unload` and `shutdown`. Commands and events share the request ID.
 
 ```json
-{"id":1,"command":"load","model":"models/my-model.bin"}
+{"id":1,"command":"load","model":"Models/my-model.bin"}
 {"id":2,"command":"generate","messages":[{"role":"user","content":"Hi!"}],"temperature":0.8,"top_k":40,"top_p":0.95,"max_new_tokens":160,"seed":4004}
 ```
 

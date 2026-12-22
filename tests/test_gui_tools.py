@@ -23,7 +23,7 @@ class ConfigBuilderTests(unittest.TestCase):
 
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(prefix="trance-config-test-");self.root=Path(self.temp.name)
-        data=self.root/"data";data.mkdir(parents=True)
+        data=self.root/"Datasets";data.mkdir(parents=True)
         for name in ("train.txt","validation.txt"):(data/name).write_text("<user>\nHi\n<assistant>\nHello\n<eot>\n")
         self.paths=patch("gui.storage.ROOT",self.root);self.paths.start()
         self.builder=ConfigBuilder(root=self.root)
@@ -47,8 +47,8 @@ class ConfigBuilderTests(unittest.TestCase):
         self.builder.fields["embedding_dim"].setValue(128)
         self.builder.fields["train_data"].setText("missing.txt");self.builder.save()
         self.assertIn("Missing",self.builder.message.text());self.assertIsNone(self.builder.saved_path)
-        self.builder.fields["train_data"].setText("data/train.txt")
-        output=self.root/"models/trance-experiment.bin";output.parent.mkdir();output.write_bytes(b"preserve")
+        self.builder.fields["train_data"].setText("Datasets/train.txt")
+        output=self.root/"Models/trance-experiment.bin";output.parent.mkdir();output.write_bytes(b"preserve")
         self.builder.save();self.assertIn("already exists",self.builder.message.text())
         self.assertEqual(output.read_bytes(),b"preserve")
 
@@ -61,13 +61,13 @@ class ConfigBuilderTests(unittest.TestCase):
     def test_filename_cannot_escape_configs_and_name_suggests_output(self):
         with self.assertRaises(ValueError):save_new_config(self.root,"../escape",self.builder.config())
         self.builder.name.setText("trance1.3")
-        self.assertEqual(self.builder.fields["output_model"].text(),"models/trance1.3.bin")
-        self.builder.fields["output_model"].setText("models/custom.bin")
+        self.assertEqual(self.builder.fields["output_model"].text(),"Models/trance1.3.bin")
+        self.builder.fields["output_model"].setText("Models/custom.bin")
         self.builder.name.setText("another-name")
-        self.assertEqual(self.builder.fields["output_model"].text(),"models/custom.bin")
+        self.assertEqual(self.builder.fields["output_model"].text(),"Models/custom.bin")
 
     def test_save_and_open_selects_train_without_launching_any_engine(self):
-        with patch("gui.app.ROOT",self.root),patch("gui.app.latest_run",return_value=None),patch("gui.app.launch_training") as launch:
+        with patch("gui.app.latest_run",return_value=None),patch("gui.app.launch_training") as launch:
             window=MainWindow(state_dir=self.root/"gui-state",binary=Path("/unused-engine"));window.timer.stop()
             try:
                 window._show_page(3);window.config_builder.save()

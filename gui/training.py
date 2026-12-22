@@ -8,7 +8,8 @@ import sys
 import time
 import uuid
 
-from .storage import ROOT, STATE, atomic_json, read_json, validate_config
+from . import storage
+from .storage import atomic_json, read_json, validate_config
 from .runtime import FROZEN,BUNDLE,supervisor_program,supervisor_arguments
 
 
@@ -33,7 +34,7 @@ def run_alive(status: dict) -> bool:
 
 
 def latest_run() -> Path | None:
-    runs = STATE / "runs"
+    runs = storage.TRAINING / "runs"
     candidates = sorted(runs.glob("*/status.json"), key=lambda p: p.parent.name, reverse=True)
     active=[]
     for path in candidates:
@@ -47,7 +48,7 @@ def latest_run() -> Path | None:
 def recent_runs(limit: int = 12) -> list[dict]:
     """Newest-first run summaries for the sidebar; unreadable runs are skipped."""
     found = []
-    paths = sorted((STATE / "runs").glob("*/status.json"), key=lambda p: p.parent.name, reverse=True)
+    paths = sorted((storage.TRAINING / "runs").glob("*/status.json"), key=lambda p: p.parent.name, reverse=True)
     for path in paths[:limit]:
         try:
             status = read_json(path, {}); config = read_json(path.parent / "config.json", {})
@@ -67,9 +68,9 @@ def launch_training(config: dict) -> Path:
     active = latest_run()
     if active and run_alive(read_json(active / "status.json", {})):
         raise ValueError("A training run is already active")
-    directory = STATE / "runs" / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
+    directory = storage.TRAINING / "runs" / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8])
     directory.mkdir(parents=True)
-    (ROOT / config["output_model"]).parent.mkdir(parents=True, exist_ok=True)
+    (storage.ROOT / config["output_model"]).parent.mkdir(parents=True, exist_ok=True)
     atomic_json(directory / "config.json", config)
     # The snapshot is passed to the engine; later edits to the original config
     # cannot change a running job. Initial status also makes early Stop reliable.
@@ -81,13 +82,14 @@ def launch_training(config: dict) -> Path:
     worker.setProgram(supervisor_program())
     worker.setArguments(supervisor_arguments(directory))
     environment=QProcessEnvironment.systemEnvironment()
+    environment.insert("TRANCE_PROJECT_DIR", str(storage.ROOT))
     if FROZEN:
         environment.insert("PYINSTALLER_RESET_ENVIRONMENT","1")
     else:
         previous=environment.value("PYTHONPATH","")
         environment.insert("PYTHONPATH",str(BUNDLE)+(os.pathsep+previous if previous else ""))
     worker.setProcessEnvironment(environment)
-    worker.setWorkingDirectory(str(ROOT))
+    worker.setWorkingDirectory(str(storage.ROOT))
     worker.setStandardInputFile(QProcess.nullDevice())
     worker.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
     worker.setStandardOutputFile(str(directory/"supervisor.log"),QIODevice.OpenModeFlag.Append)

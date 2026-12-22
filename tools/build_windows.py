@@ -8,8 +8,7 @@ the program's own folder first, so the engine finds them without any PATH settin
 LD_LIBRARY_PATH for the same reason).
 
 The result is ``dist/TranceLLM-windows-x86_64/``; ``tools/verify_windows.py`` then checks that exact folder. The release
-workflow copies its contents into the zip next to ``configs/``, ``data/`` and ``models/``, exactly as the AppImage is
-copied on Linux, and the app finds those folders beside ``TranceLLM.exe`` (see ``portable_project`` in gui/bootstrap.py).
+workflow copies its contents into the zip. The app suggests a TranceLLM home beside the executable on first launch.
 The engine is never rebuilt or modified here.
 """
 from __future__ import annotations

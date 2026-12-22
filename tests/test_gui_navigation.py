@@ -1251,7 +1251,7 @@ class ChatNavigationTests(unittest.TestCase):
                                 ("20260102-000000-bbbb","stopped","models/trance1.2_30m.bin")):
             atomic_json(self.state/"runs"/name/"status.json",{"status":status})
             atomic_json(self.state/"runs"/name/"config.json",{"output_model":out})
-        with patch("gui.training.STATE",self.state):
+        with patch("gui.storage.TRAINING",self.state):
             w._refresh_runs()
             self.assertEqual([w.run_list.item(i).text() for i in range(w.run_list.count())],
                              ["Trance 1.2  ·  stopped","Trance 1.1  ·  done"])

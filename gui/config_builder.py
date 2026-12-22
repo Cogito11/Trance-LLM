@@ -31,7 +31,7 @@ INTEGER_FIELDS = {
 PATH_FIELDS = {
     "train_data":("Training data","Conversation-format UTF-8 files. Multiple paths are comma-separated."),
     "validation_data":("Validation data","Held-out conversation files, or leave blank to omit validation."),
-    "output_model":("Output model","A new model filename, typically models/name.bin. Existing models are protected."),
+    "output_model":("Output model","A new model filename, typically Models/name.bin. Existing models are protected."),
     "resume_model":("Resume checkpoint","Optional optimizer checkpoint with matching architecture. Leave blank for fresh training."),
 }
 
@@ -47,7 +47,7 @@ def save_new_config(root: Path, name: str, config: dict) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",name):
         raise ValueError("Use a config name of 1–64 letters, numbers, dots, underscores or hyphens")
     storage.validate_config(config)
-    target=root/"configs"/(name+".json");target.parent.mkdir(parents=True,exist_ok=True)
+    target=root/"Configs"/(name+".json");target.parent.mkdir(parents=True,exist_ok=True)
     temporary=None
     try:
         with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",dir=target.parent,delete=False) as f:
@@ -107,7 +107,7 @@ class ConfigBuilder(QWidget):
         row=QHBoxLayout();row.addStretch();self.use_button=QPushButton("Open in Train");self.use_button.setEnabled(False)
         self.use_button.clicked.connect(lambda:self.open_training.emit(str(self.saved_path)))
         row.addWidget(self.use_button);self.save_button=QPushButton("Save config");self.save_button.setObjectName("primary");self.save_button.clicked.connect(self.save);row.addWidget(self.save_button);layout.addLayout(row)
-        self._auto_output="models/trance-experiment.bin"
+        self._auto_output="Models/trance-experiment.bin"
         self.name.textChanged.connect(self._name_changed);self.preset.currentIndexChanged.connect(self._preset_changed);self._preset_changed(0)
 
     def config(self):
@@ -140,7 +140,7 @@ class ConfigBuilder(QWidget):
     def _preset_changed(self,index):
         config={"vocab_size":512,"context_length":256,"embedding_dim":128,"layers":4,"attention_heads":4,"feed_forward_dim":512,
             "batch_size":2,"training_steps":20000,"eval_interval":500,"checkpoint_interval":2000,"learning_rate":.0002,"gradient_clip":1.,"seed":4004,
-            "train_data":"data/train.txt","validation_data":"data/validation.txt","output_model":"models/"+(self.name.text().strip() or "trance-experiment")+".bin"}
+            "train_data":"Datasets/train.txt","validation_data":"Datasets/validation.txt","output_model":"Models/"+(self.name.text().strip() or "trance-experiment")+".bin"}
         if index==1:
             config.update(vocab_size=259,context_length=64,embedding_dim=48,layers=2,attention_heads=4,feed_forward_dim=192,training_steps=1000,eval_interval=100,checkpoint_interval=500,learning_rate=.001)
         elif index==2:
@@ -150,7 +150,7 @@ class ConfigBuilder(QWidget):
     def _name_changed(self):
         field=self.fields["output_model"]
         if field.text()==self._auto_output:
-            self._auto_output="models/"+(self.name.text().strip() or "trance-experiment")+".bin"
+            self._auto_output="Models/"+(self.name.text().strip() or "trance-experiment")+".bin"
             field.setText(self._auto_output)
         self._changed()
 
@@ -177,20 +177,20 @@ class ConfigBuilder(QWidget):
 
     def _browse(self,key):
         if key in ("train_data","validation_data"):
-            names,_=QFileDialog.getOpenFileNames(self,"Choose conversation data",str(self.root/"data"),"Text files (*.txt);;All files (*)")
+            names,_=QFileDialog.getOpenFileNames(self,"Choose conversation data",str(self.root/"Datasets"),"Text files (*.txt);;All files (*)")
             if names:self.fields[key].setText(",".join(self._relative(p) for p in names))
         elif key=="output_model":
-            name,_=QFileDialog.getSaveFileName(self,"Choose a new output model",str(self.root/"models/trance-experiment.bin"),"Trance models (*.bin)")
+            name,_=QFileDialog.getSaveFileName(self,"Choose a new output model",str(self.root/"Models/trance-experiment.bin"),"Trance models (*.bin)")
             if name:self.fields[key].setText(self._relative(name))
         else:
-            name,_=QFileDialog.getOpenFileName(self,"Choose optimizer checkpoint",str(self.root/"models"),"Trance checkpoints (*.bin)")
+            name,_=QFileDialog.getOpenFileName(self,"Choose optimizer checkpoint",str(self.root/"Models"),"Trance checkpoints (*.bin)")
             if name:self.fields[key].setText(self._relative(name))
 
     def _load_template(self):
-        name,_=QFileDialog.getOpenFileName(self,"Load config as a template",str(self.root/"configs"),"JSON configs (*.json)")
+        name,_=QFileDialog.getOpenFileName(self,"Load config as a template",str(self.root/"Configs"),"JSON configs (*.json)")
         if not name:return
         try:
-            config=json.loads(Path(name).read_text(encoding="utf-8"));config["output_model"]="models/"+(self.name.text().strip() or "trance-experiment")+".bin"
+            config=json.loads(Path(name).read_text(encoding="utf-8"));config["output_model"]="Models/"+(self.name.text().strip() or "trance-experiment")+".bin"
             self.set_config(config)
         except (ValueError,OSError,TypeError) as error:self.message.setText(str(error))
 

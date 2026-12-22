@@ -3,7 +3,7 @@
 mode, run the installer again over the top (what Settings does to update), then uninstall.
 
 It proves the installer installs the program with its engine and the install-kind marker, that the installed app finds
-its project in Documents\\Trance LLM rather than beside itself, that a second run upgrades in place, and that uninstalling
+its project in Documents\\TranceLLM rather than beside itself, that a second run upgrades in place, and that uninstalling
 removes the program but leaves the project folder. Windows only.
 """
 from __future__ import annotations
@@ -47,16 +47,16 @@ def main():
         found = diagnostics(app, explicit, scratch)
         assert found["frozen"] is True and Path(found["project"]).resolve() == explicit.resolve(), found
         assert Path(found["engine"]).resolve() == (app / "_internal/engine/trance.exe").resolve(), found
-        # ... and without one it makes Documents\Trance LLM, never a folder inside Program Files.
+        # ... and without one it suggests Documents\TranceLLM, never a folder inside Program Files.
         found = diagnostics(app, None, scratch)
         project = Path(found["project"])
-        assert project.name == "Trance LLM" and (project / "models").is_dir() and app not in project.parents, found
+        assert project.name == "TranceLLM" and app not in project.parents, found
         # An update is this installer run again over the existing copy.
         silent([str(setup), *flags])
         assert (app / "TranceLLM.exe").is_file() and (app / "install-kind.txt").is_file()
         silent([str(app / "unins000.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"])
         assert not (app / "TranceLLM.exe").exists(), "the uninstaller left the program behind"
-        assert (project / "models").is_dir(), "the uninstaller must leave the project folder alone"
+        assert explicit.is_dir(), "the uninstaller must leave the project folder alone"
     print(f"{setup.name}: ok")
 
 

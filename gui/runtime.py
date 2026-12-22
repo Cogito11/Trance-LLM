@@ -9,7 +9,7 @@ FROZEN = bool(getattr(sys,"frozen",False))
 BUNDLE = Path(getattr(sys,"_MEIPASS",Path(__file__).resolve().parents[1]))
 PROJECT = Path(os.environ.get("TRANCE_PROJECT_DIR",Path(__file__).resolve().parents[1])).expanduser().resolve()
 ENGINE = Path(os.environ.get("TRANCE_ENGINE_BINARY", BUNDLE / "engine" / ("trance.exe" if os.name=="nt" else "trance")
-                             if FROZEN else PROJECT / ("trance.exe" if os.name=="nt" else "trance"))).resolve()
+                             if FROZEN else BUNDLE / ("trance.exe" if os.name=="nt" else "trance"))).resolve()
 
 
 def supervisor_program() -> str:

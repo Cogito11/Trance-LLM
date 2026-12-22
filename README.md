@@ -36,12 +36,12 @@ Releases are published on GitHub. There are three ways to install, and one porta
 | Any other Linux x86_64 | `TranceLLM-<version>-x86_64.AppImage`, one file | Yes: it replaces the file |
 | Any | the zips below (portable) | No: it tells you when a newer version exists and opens the releases page |
 
-The Windows installer installs for the current user only (no administrator prompt) into `%LOCALAPPDATA%\Programs\Trance LLM`. The `.deb` installs into `/opt/trance-llm` with a `trance-llm` command and a menu entry. Both keep your chats, models, configs and settings in a **`Trance LLM` folder in Documents**, created on first run, so installing a newer version or uninstalling never touches your work. (An AppImage and the portable zips use the folder they sit in, as described below.)
+The Windows installer installs for the current user only (no administrator prompt) into `%LOCALAPPDATA%\Programs\Trance LLM`. The `.deb` installs into `/opt/trance-llm` with a `trance-llm` command and a menu entry. On first launch, both suggest **Documents/TranceLLM**. Portable versions suggest a single **TranceLLM** folder next to the executable. You can choose another location before any home folders are created. Updates and uninstallers leave the home alone.
 
-The portable zips contain only what is needed to run, laid out as the folder the app expects:
+The portable ZIPs include the desktop app, command-line engine and license.
 
-- `trance-linux-x86_64.zip`: the AppImage (the desktop app), the `trance` engine for command-line use, and empty `configs/`, `data/` and `models/` folders, plus `LICENSE`.
-- `trance-windows-x86_64.zip`: `TranceLLM.exe` (the desktop app, with its `_internal` folder, which must stay beside it), `trance.exe` with the cuBLAS DLLs for command-line use, the same three folders and `LICENSE`. Double-click `TranceLLM.exe` from Explorer: it uses `configs/`, `data/` and `models/` next to it, whichever folder a shortcut starts it in. The CUDA Toolkit is not required.
+- `trance-linux-x86_64.zip` includes the AppImage and `trance`.
+- `trance-windows-x86_64.zip` includes `TranceLLM.exe`, its required `_internal` folder, `trance.exe` and the cuBLAS DLLs. Keep `_internal` beside the executable. The CUDA Toolkit is not required.
 
 The **rolling** pre-release is rebuilt on every push to `main` and may be unstable; it is also where the in-app updater looks (see [Updating](#updating)). Tagged releases (`v*`) carry the version in their zip names and are the stable choice.
 
@@ -53,10 +53,10 @@ The AppImage bundles Python, Qt, the engine and the cuBLAS libraries, so it need
 
 ```bash
 chmod +x TranceLLM-<version>-x86_64.AppImage
-./TranceLLM-<version>-x86_64.AppImage --project "$PWD"
+./TranceLLM-<version>-x86_64.AppImage
 ```
 
-- **Project folder.** The AppImage keeps models, configs, training data and chat history outside itself, in a writable *project folder* that contains `configs/` and `models/`. It looks for one in this order: `--project`, the `TRANCE_PROJECT_DIR` environment variable, the AppImage's own folder, the project remembered from an earlier launch, the current directory, then a folder chooser. Keep each model's `.bin` and `.bin.tok` files together.
+- **Home folder.** The AppImage uses the location chosen at setup, independent of the working directory. See [Where data lives](#where-data-lives). Keep each model’s `.bin` and `.bin.tok` files together.
 - **FUSE.** If the system cannot mount AppImages, install FUSE 2 (`sudo apt install libfuse2t64` on Ubuntu 24.04) or add `--appimage-extract-and-run`.
 - **Graphics libraries.** The AppImage uses the machine's own OpenGL stack, so it needs `libGL.so.1` and `libEGL.so.1` (`sudo apt install libgl1 libegl1` on a minimal install). Without them the app says so in plain words instead of printing a traceback.
 - **Checking a build.** A locally built AppImage comes with a `.sha256` file: run `sha256sum -c` on it from the `dist/` folder.
@@ -90,7 +90,7 @@ nvcc -O3 -o trance trance.cu -lcublas
 
 If CUDA rejects a newer system GCC, point `nvcc` at an older one, for example `nvcc -ccbin g++-12 -std=c++14 -O3 -o trance trance.cu -lcublas`.
 
-`./trance-gui` works from any current directory and resolves project paths itself, including ones containing spaces. Rebuild `trance` whenever it predates the engine protocol the app expects. Opening the app never starts training, and a single-instance lock keeps two windows from overwriting the same chat history.
+`./trance-gui` works from any current directory and suggests `TranceLLM/` inside the checkout on first launch. The native engine stays in the checkout even if your home is elsewhere. Rebuild `trance` whenever it predates the engine protocol the app expects. Opening the app never starts training, and a single-instance lock keeps two windows from overwriting the same chat history.
 
 On Windows, create a virtual environment, install `gui/requirements.txt`, build `trance.exe` and run `python -m gui` from the project root. Windows is not verified from source. Cancelling a reply there restarts the engine process, where on Linux the loaded model is kept.
 
@@ -110,11 +110,13 @@ The sidebar has a **Chat / Train / More** switcher, and the list below it follow
 
 A status card at the bottom shows whether the engine is idle, ready, generating or training, with the GPU's name beneath it. Both side panels collapse; **Ctrl+B** toggles the sidebar and **Ctrl+Shift+B** the generation panel. The window can be narrowed enough to snap to half of a 1920 px screen, and if the generation panel would not fit it closes by itself.
 
-**Chat.** Pick a model with the button under the message box, left of Send; picking loads it, and only one model is in memory at a time (Eject is in the picker). Replies stream and are rendered as markdown, with code blocks, callouts and readable math, and a reply in one chat keeps streaming while you read another. You can copy, edit, branch and delete single messages, stop a reply, keep temporary chats that never touch history, and branch or duplicate saved ones. A **Think** toggle controls reasoning for GGUF models whose template supports it, with Low, Medium and High levels where the model has them; the reasoning shows in a collapsible box above the reply. **Pictures and speech** work with GGUF models that come with a multimodal projector (`mmproj-*.gguf` beside the model): vision models can be sent pictures (the round + button, paste or drop), text-to-speech models turn a message into audio, and a model such as LFM3-Audio writes a reply and speaks it. Spoken replies play inside the app and can be downloaded. Speech models get reference-voice cloning, language and speed options; Find models downloads a model's projector with it. The generation panel is one fixed layout for every model: sampling (temperature, top P, top K, seed), output (max tokens, thinking, voice) and the context window, with sliders and input boxes. Settings that do not apply to the loaded model are dimmed rather than hidden. Each GGUF model starts from the sampling values its file or authors recommend, remembers your changes, and applies a new context size with **Apply and reload**. The article *Chatting: features and shortcuts* covers all of it.
+**Chat.** Pick a model with the button under the message box, left of Send; picking loads it, and only one model is in memory at a time (Eject is in the picker). Replies stream and are rendered as markdown, with code blocks, callouts and readable math, and a reply in one chat keeps streaming while you read another. You can copy, edit, branch and delete single messages, stop a reply, keep temporary chats that never touch history, and branch or duplicate saved ones. A **Think** toggle controls reasoning for GGUF models whose template supports it, with Low, Medium and High levels where the model has them; the reasoning shows in a collapsible box above the reply. **Pictures and speech** work with GGUF models that come with a multimodal projector (`mmproj-*.gguf` beside the model): vision models can be sent pictures (the round + button, paste or drop), text-to-speech models turn a message into audio, and a model such as LFM3-Audio writes a reply and speaks it. Spoken replies play inside the app and can be downloaded. Speech models get reference-voice cloning, language and speed options; Find models downloads a model's projector with it. The **Generation** tab has the same layout for every model: sampling (temperature, top P, top K, seed), output (max tokens, thinking, voice) and the context window, with sliders and input boxes. Settings that do not apply to the loaded model are dimmed rather than hidden. Each GGUF model starts from the sampling values its file or authors recommend, remembers your changes, and applies a new context size with **Apply and reload**. The article *Chatting: features and shortcuts* covers all of it.
+
+**Tools → Shared Context** lets you share the local date and time, time zone, context usage, model details, hardware, generation settings and conversation details independently. Each switch starts off and previews what it will share when enabled. The app adds the selected details to new and regenerated prompts in this chat only. Closing the app resets every switch.
 
 **Compare** runs the same prompt and settings through model A, then model B, and saves the results locally.
 
-**Models.** *My models* lists every Trance and GGUF model found in `models/`, LM Studio's folders and the Hugging Face cache, with details; *Find models* searches Hugging Face for GGUF models by words or pasted link, filters by publisher and size, suggests the file that suits this computer, and downloads with resume and hash checking. *Downloads* keeps every model and runtime download in one list, with progress, Cancel and Resume. A download that is stopped, fails or is cut off by closing the app keeps what it fetched and can be resumed there, even after a restart, and closing the app while one is running asks first.
+**Models.** *My models* lists every Trance and GGUF model found in `Models/`, LM Studio's folders and the Hugging Face cache, with details; *Find models* searches Hugging Face for GGUF models by words or pasted link, filters by publisher and size, suggests the file that suits this computer, and downloads with resume and hash checking. *Downloads* keeps every model and runtime download in one list, with progress, Cancel and Resume. A download that is stopped, fails or is cut off by closing the app keeps what it fetched and can be resumed there, even after a restart, and closing the app while one is running asks first.
 
 **Runtimes.** GGUF models need `llama-server`. *Runtimes* lists the built-in Trance engine and every llama.cpp build this system can download, each with a version tag (the installed build, or the one a download would fetch). **Check for updates** asks GitHub for the newest numbered llama.cpp release (v1.1.1 and so on), and Download and Update install that build; a checkbox opts in to the newest development builds instead. Every file is checked against the SHA-256 GitHub lists for it before it is unpacked, and if GitHub cannot be reached the app installs the build it was tested with, whose hashes are built in. A model picked before any runtime is installed offers the download on the spot.
 
@@ -124,7 +126,24 @@ A status card at the bottom shows whether the engine is idle, ready, generating 
 
 ### Where data lives
 
-Inside the project folder: `models/`, `configs/` and `data/` for your own files, and `data/gui/` for chat history, settings (`settings.json`), comparison results, training runs and downloaded runtimes. Pictures and spoken replies are files in `data/gui/media/`, removed when no chat uses them. History and settings are plain JSON and can be exported. A failed write preserves the previous version of a file.
+On first launch, a setup panel opens over the chat window and shows the suggested location, available space and folders. **Choose location** selects a parent for a new `TranceLLM/` folder. **Use existing home** opens a home or backup created by this version. Cancel exits without creating a home. Earlier layouts are left untouched.
+
+| Folder | Contents |
+|---|---|
+| `Models/` | Downloaded GGUF files, trained models and checkpoints |
+| `Configs/` | Training configurations |
+| `Datasets/` | Training and validation text |
+| `Chats/` | `chats.json`, `media/` and `comparisons/` |
+| `Workspace/`, `Presets/` | Reserved for chat files and presets |
+| `Training/runs/` | Training snapshots, status and logs |
+| `Runtimes/` | Managed llama.cpp installations |
+| `Settings/` | Preferences, update state and the `home.txt` marker |
+
+**More → Settings → Storage** shows the active home, folder sizes and free space. Click a folder name to open it. Add GGUF search folders to use models on another drive. Clearing partial downloads asks first and applies only to tracked, unfinished model downloads under `Models/`.
+
+**Change home** takes effect on the next launch and leaves the current files in place. The location is remembered in the operating system’s user settings, separately for each portable directory. If it becomes unavailable, setup opens again. **Back up home** copies the nine folders to a new dated directory, including large models and runtimes. External files are excluded. Use **Change home → Use existing home** to work directly in the backup, or select a copy to preserve the original backup.
+
+For a single launch, `--project PATH` or `TRANCE_PROJECT_DIR` selects an existing directory as the home itself. The command-line option takes priority. Neither changes the saved choice.
 
 ### Privacy
 
@@ -136,8 +155,8 @@ The app makes no network requests on its own. The only network uses are buttons 
 
 Training starts only when **Start training** is clicked; preparing or viewing a config does not start anything.
 
-1. **Configs → create a config.** The Model, Training and Data & output tabs expose every supported setting with tooltips, and the JSON preview shows exactly what will be saved. Start from a preset or load an existing config as a template. Saving writes a new file under `configs/` and never replaces an existing one; it checks the architecture, the data files and the output path first.
-2. **Train.** Choose the config. A summary card shows parameters, FP32 weight size, layers × width, context, steps and learning rate; **Edit JSON** reveals the raw file. Each run gets an immutable config snapshot under `data/gui/runs/<run>/` with `events.jsonl`, `status.json` and supervisor logs. A finished model can never be overwritten from the GUI.
+1. **Configs → create a config.** The Model, Training and Data & output tabs expose every supported setting with tooltips, and the JSON preview shows exactly what will be saved. Start from a preset or load an existing config as a template. Saving writes a new file under `Configs/` and never replaces an existing one; it checks the architecture, the data files and the output path first.
+2. **Train.** Choose the config. A summary card shows parameters, FP32 weight size, layers × width, context, steps and learning rate; **Edit JSON** reveals the raw file. Each run gets an immutable config snapshot under `Training/runs/<run>/` with `events.jsonl`, `status.json` and supervisor logs. A finished model can never be overwritten from the GUI.
 3. **Watch.** The dashboard shows loss, steps, elapsed and remaining time (the estimate begins after 25 steps) and checkpoint paths. Validation follows the config's eval interval. Starting a run frees the inference GPU memory, and chat and compare are disabled until it ends.
 4. **Stop and resume.** **Stop & save checkpoint** stops at a safe step boundary and writes `OUTPUT.interrupted.bin` with the optimizer state. **Resume checkpoint** prepares a config with the remaining step budget; resuming needs an optimizer checkpoint with a matching architecture. The sampling RNG state is not stored in the model format, so a resumed run does not reproduce the exact sampling of an uninterrupted one.
 
@@ -161,7 +180,7 @@ The loss is computed only on the assistant's turn. Keep validation conversations
 
 ### Configuration file
 
-A config is a JSON file; the builder writes it for you, but you can also edit one by hand. Paths are relative to the project folder.
+A config is a JSON file; the builder writes it for you, but you can also edit one by hand. Relative paths start in your home folder in the app, or the working directory in the CLI.
 
 ```json
 {
@@ -178,9 +197,9 @@ A config is a JSON file; the builder writes it for you, but you can also edit on
   "learning_rate": 0.0002,
   "gradient_clip": 1.0,
   "seed": 4004,
-  "train_data": "data/train.txt",
-  "validation_data": "data/validation.txt",
-  "output_model": "models/my-model.bin"
+  "train_data": "Datasets/train.txt",
+  "validation_data": "Datasets/validation.txt",
+  "output_model": "Models/my-model.bin"
 }
 ```
 
@@ -208,11 +227,11 @@ The engine runs on its own, without the app.
 
 ```bash
 ./trance                                   # interactive console (trance>): help, status, load, chat, prompt, generate, train, inspect
-./trance train --config configs/my-run.json
-./trance generate --model models/my-model.bin --prompt "Explain a proton." --max-new-tokens 80 --temperature 0.8
-./trance chat --model models/my-model.bin --temperature 0.7 --top-k 40 --top-p 0.9
-./trance evaluate --model models/my-model.bin --data data/validation.txt   # validation loss
-./trance inspect --model models/my-model.bin                               # architecture and training step
+./trance train --config Configs/my-run.json
+./trance generate --model Models/my-model.bin --prompt "Explain a proton." --max-new-tokens 80 --temperature 0.8
+./trance chat --model Models/my-model.bin --temperature 0.7 --top-k 40 --top-p 0.9
+./trance evaluate --model Models/my-model.bin --data Datasets/validation.txt   # validation loss
+./trance inspect --model Models/my-model.bin                               # architecture and training step
 ./trance test                                                              # numerical self-tests
 ```
 

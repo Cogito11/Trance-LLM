@@ -37,24 +37,11 @@ class PortableProjectTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def find(self, *, frozen=True, appimage=None):
-        env = {k: v for k, v in os.environ.items() if k != "APPIMAGE"}
-        if appimage: env["APPIMAGE"] = appimage
-        with patch.object(bootstrap.sys, "frozen", frozen, create=True), patch.object(bootstrap.sys, "executable", str(self.exe)), patch.dict(os.environ, env, clear=True):
-            return bootstrap.portable_project()
-
-    def test_the_folder_of_a_packaged_program_with_configs_and_models_beside_it_is_the_project(self):
-        (self.folder / "configs").mkdir(); (self.folder / "models").mkdir()
-        self.assertEqual(self.find(), self.folder)
-
-    def test_a_program_standing_alone_does_not_claim_a_project(self):
-        self.assertIsNone(self.find())                                                     # e.g. the freshly built folder in dist
-        (self.folder / "configs").mkdir(); self.assertIsNone(self.find())                  # both folders are needed, as for the AppImage
-
-    def test_it_never_applies_to_source_runs_or_to_an_appimage(self):
-        (self.folder / "configs").mkdir(); (self.folder / "models").mkdir()
-        self.assertIsNone(self.find(frozen=False))
-        self.assertIsNone(self.find(appimage="/somewhere/TranceLLM.AppImage"))             # the AppImage has its own rule
+    def test_portable_suggests_a_single_home_beside_the_executable(self):
+        from gui.home import default_home
+        with patch("gui.home.install_kind", return_value="frozen"), patch.object(bootstrap.sys, "executable", str(self.exe)):
+            self.assertEqual(default_home(), self.folder / "TranceLLM")
+            self.assertFalse(default_home().exists())
 
 
 class OutputFileTests(unittest.TestCase):
@@ -218,7 +205,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn(f"dist/{build_windows.OUTPUT_NAME}", run); self.assertIn("TranceLLM.exe", run)           # names agree with the build script
         self.assertIn('cp -r "$app/." "$pkg/"', run)
         for dll in build_windows.CUBLAS_DLLS: self.assertIn(dll, run)                                          # the command-line engine's DLLs are still copied
-        self.assertIn('mkdir -p "$pkg/configs" "$pkg/data" "$pkg/models"', run); self.assertIn("AppImage", run)  # and Linux still ships its AppImage
+        self.assertNotIn('"$pkg/configs"', run); self.assertIn("AppImage", run)  # and Linux still ships its AppImage
         self.assertLess(run.index("TranceLLM.exe"), run.index("cublas64_12.dll"))
 
     def test_every_bash_step_is_valid_bash(self):

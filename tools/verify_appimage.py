@@ -81,15 +81,15 @@ def main():
         run_checked([str(IMAGE),"--project",str(ROOT),"--page",page,"--screenshot",str(capture)],env=env,capture_output=True,text=True,timeout=90,check=True)
         assert capture.is_file() and capture.read_bytes().startswith(b'\x89PNG')
     with tempfile.TemporaryDirectory(prefix="trance-appimage-proof-") as temp:
-        project=Path(temp); (project/"configs").mkdir(); (project/"models").mkdir();(project/"data").mkdir()
-        data=project/"data/train.txt"; data.write_text("CPU-only packaging fixture\n")
+        project=Path(temp); (project/"Configs").mkdir(); (project/"Models").mkdir();(project/"Datasets").mkdir()
+        data=project/"Datasets/train.txt"; data.write_text("CPU-only packaging fixture\n")
         mock=project/"mock-engine"
         mock.write_text("#!/usr/bin/python3\n"+MOCK_ENGINE_SOURCE); mock.chmod(0o755)
         config={"vocab_size":259,"context_length":32,"embedding_dim":16,"layers":1,"attention_heads":2,
                 "feed_forward_dim":64,"batch_size":1,"training_steps":200,"eval_interval":25,"checkpoint_interval":0,
                 "learning_rate":.001,"gradient_clip":1,"seed":4,"train_data":str(data),"validation_data":"",
-                "output_model":str(project/"models/mock.bin")}
-        path=project/"configs/test.json"; path.write_text(json.dumps(config))
+                "output_model":str(project/"Models/mock.bin")}
+        path=project/"Configs/test.json"; path.write_text(json.dumps(config))
         probe_env={**env,"TRANCE_ENGINE_BINARY":str(mock)}
         result=run_checked([str(IMAGE),"--project",str(project),"--verify-detached-worker",str(path)],
                               env=probe_env,capture_output=True,text=True,timeout=90,check=True)

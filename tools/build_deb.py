@@ -3,8 +3,8 @@
 
 The .deb holds exactly the program the AppImage holds (Python, Qt, the Trance engine and the cuBLAS libraries), installed
 under /opt/trance-llm with a launcher at /usr/bin/trance-llm, a menu entry and an icon. Nothing is compiled here: run
-tools/build_appimage.py first. Your project folder (configs, data, models) is never part of the package; a deb install
-keeps it in Documents/Trance LLM (gui/bootstrap.py), so upgrading or removing the package never touches your work.
+tools/build_appimage.py first. On first launch the app suggests Documents/TranceLLM for its home. Upgrading or removing
+the package leaves that folder untouched.
 
 ``install-kind.txt`` beside the program tells the app it was installed by this package, which is how Settings knows to
 update it through apt instead of replacing a file (gui/version.py, gui/updates.py).
@@ -38,8 +38,8 @@ DESCRIPTION = """Local CUDA model chat, comparison and training
  through llama.cpp, or train and run small models with the built-in Trance
  engine. Everything stays on your computer. A current NVIDIA driver is needed.
  .
- Your chats, models and settings live in Documents/Trance LLM, not in the
- package, so upgrading or removing it never touches them."""
+ Choose a home for chats, models and settings on first launch. The default
+ is Documents/TranceLLM. Upgrades and removal leave the home untouched."""
 
 
 def debian_version(version: str) -> str:

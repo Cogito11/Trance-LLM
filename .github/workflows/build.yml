@@ -7,9 +7,9 @@ name: Build
 #
 # Each zip holds only what is needed to run, laid out as the folder the app expects:
 #   Linux:    the AppImage (the desktop app), the `trance` engine for command
-#             line use, and empty configs/, data/ and models/ folders beside it.
+#             line use.
 #   Windows:  TranceLLM.exe (the desktop app, with its _internal folder), trance.exe
-#             with the cuBLAS DLLs for command line use, and the same three folders.
+#             with the cuBLAS DLLs for command line use.
 # Source code, tests and build tooling are deliberately left out; GitHub attaches the source to every release.
 on:
   workflow_call:
@@ -149,7 +149,7 @@ jobs:
       # Windows only: the desktop app, as a program folder (TranceLLM.exe and _internal). tools/build_windows.py bundles
       # Python, Qt, the engine just built above and the cuBLAS DLLs from the toolkit installed above ($CUDA_PATH), the
       # same things the AppImage holds. The verify step starts that exact folder and checks the same safety protocols
-      # without touching a GPU, plus that the app finds configs/, data/ and models/ beside TranceLLM.exe. Python 3.12
+      # without touching a GPU, plus that the app suggests a TranceLLM home beside TranceLLM.exe. Python 3.12
       # matches what the Linux leg uses on Ubuntu 24.04.
       - name: Set up Python (Windows)
         if: runner.os == 'Windows'
@@ -189,21 +189,14 @@ jobs:
           .venv-packaging/Scripts/python tools/build_installer.py
           .venv-packaging/Scripts/python tools/verify_installer.py
 
-      # Lays out the folder users will get, then zips it. The empty configs/,
-      # data/ and models/ folders are created here because git can't track
-      # empty directories. Python's zipfile module is used because it exists on
-      # both runners, keeps empty directories, and records the Linux
-      # executable bit inside the zip (upload-artifact would otherwise
-      # strip file permissions).
+      # The app creates its home after first-run confirmation. Preserve Linux executable bits in the zip.
       - name: Package release zip
         shell: bash
         run: |
           pkg="${{ inputs.package_prefix }}-${{ matrix.platform }}"
-          mkdir -p "$pkg/configs" "$pkg/data" "$pkg/models"
+          mkdir -p "$pkg"
           cp "${{ matrix.output_name }}" "$pkg/"
           cp LICENSE "$pkg/"
-          # Linux: the AppImage goes next to the engine and the folders, so
-          # double-clicking it finds configs/, data/ and models/ beside it.
           if [ "$RUNNER_OS" = "Linux" ]; then
             appimage=$(ls dist/TranceLLM-*-x86_64.AppImage | head -n 1)
             if [ -z "$appimage" ]; then
@@ -212,8 +205,6 @@ jobs:
             fi
             cp "$appimage" "$pkg/"
           fi
-          # Windows: the desktop app goes in the same folder as the engine and the three folders, so double-clicking
-          # TranceLLM.exe finds configs/, data/ and models/ beside it, just like the AppImage on Linux.
           if [ "$RUNNER_OS" = "Windows" ]; then
             app="dist/TranceLLM-windows-x86_64"
             if [ ! -f "$app/TranceLLM.exe" ]; then

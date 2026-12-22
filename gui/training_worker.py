@@ -8,7 +8,8 @@ import subprocess
 import sys
 import time
 
-from .storage import ROOT, atomic_json
+from . import storage
+from .storage import atomic_json
 from .runtime import ENGINE
 
 
@@ -22,7 +23,7 @@ def run(directory: Path, binary: Path | None = None):
     result = "failed"
     try:
         with (directory / "events.jsonl").open("a", encoding="utf-8", buffering=1) as log:
-            process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            process = subprocess.Popen(command, cwd=storage.ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
             status.update(status="running", engine_pid=process.pid, command=command)
             atomic_json(status_path, status)

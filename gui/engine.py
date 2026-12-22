@@ -9,7 +9,7 @@ import signal
 
 from PySide6.QtCore import QObject, QProcess, Signal
 
-from .storage import ROOT
+from . import storage
 from .runtime import ENGINE
 
 
@@ -27,7 +27,7 @@ class EngineClient(QObject):
         super().__init__(parent)
         self.binary = binary or ENGINE
         self.process = QProcess(self)
-        self.process.setWorkingDirectory(str(ROOT))
+        self.process.setWorkingDirectory(str(storage.ROOT))
         self.process.readyReadStandardOutput.connect(self._read)
         self.process.readyReadStandardError.connect(self._stderr)
         self.process.errorOccurred.connect(self._process_error)

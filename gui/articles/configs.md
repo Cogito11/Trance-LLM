@@ -18,6 +18,6 @@ Choose existing conversation files. Paths can be relative to the selected projec
 
 An optional resume file must contain optimizer state and have a matching architecture. On resume, training_steps means additional updates.
 
-**Save config** writes a new JSON file under the project's configs folder and does not replace an existing config. **Open in Train** selects it for review. Training begins only when you click **Start training**.
+**Save config** writes a new JSON file under the home’s Configs folder and does not replace an existing config. **Open in Train** selects it for review. Training begins only when you click **Start training**.
 
 The parameter count and weights-only size are estimates of model storage, not total GPU memory requirements. See [GPU memory](article://hardware).

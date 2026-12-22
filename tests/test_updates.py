@@ -579,19 +579,13 @@ class InstallKindTests(unittest.TestCase):
                 os.environ["APPIMAGE"] = str(program); self.assertEqual(version.install_kind(), version.APPIMAGE)     # an AppImage wins
 
     def test_an_installed_copy_keeps_its_project_in_documents(self):
-        from gui import bootstrap
+        from gui.home import default_home
         with tempfile.TemporaryDirectory() as folder:
-            class Settings:
-                saved = ""
-                def __init__(self, *a): pass
-                def value(self, key, default=""): return Settings.saved
-            with patch("gui.version.install_kind", return_value="deb"), patch("PySide6.QtCore.QSettings", Settings), \
-                    patch("PySide6.QtCore.QStandardPaths.writableLocation", return_value=folder):
-                project = bootstrap.installed_project()
-                self.assertEqual(project, Path(folder) / "Trance LLM")
-                for name in ("configs", "data", "models"): self.assertTrue((project / name).is_dir())
-                other = Path(folder) / "mine"; other.mkdir(); Settings.saved = str(other); self.assertEqual(bootstrap.installed_project(), other)    # a chosen project wins
-            with patch("gui.version.install_kind", return_value="frozen"): self.assertIsNone(bootstrap.installed_project())
+            for kind in ("deb", "installer"):
+                with patch("gui.home.install_kind", return_value=kind), patch("PySide6.QtCore.QStandardPaths.writableLocation", return_value=folder):
+                    project = default_home()
+                    self.assertEqual(project, Path(folder) / "TranceLLM")
+                    self.assertFalse(project.exists())  # only create after confirmation
 
 
 class ReleaseManifestToolTests(ReleaseCase):

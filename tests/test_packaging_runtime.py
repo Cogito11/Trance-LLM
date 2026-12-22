@@ -42,24 +42,18 @@ class PackagingRuntimeTests(unittest.TestCase):
 
 
 class ReleaseLayoutTests(unittest.TestCase):
-    def test_appimage_uses_the_folders_beside_it(self):
+    def test_appimage_suggests_a_home_beside_the_image_without_creating_it(self):
+        from gui.home import default_home
         with tempfile.TemporaryDirectory() as tmp:
-            folder=Path(tmp); image=folder/"TranceLLM.AppImage"; image.touch()
-            with patch.dict(os.environ,{"APPIMAGE":str(image)}):
-                self.assertIsNone(bootstrap.appimage_project())            # no configs/ or models/ beside it yet
-                (folder/"configs").mkdir()
-                self.assertIsNone(bootstrap.appimage_project())            # both are needed
-                (folder/"models").mkdir()
-                self.assertEqual(bootstrap.appimage_project(),folder.resolve())
-            with patch.dict(os.environ,{},clear=False):
-                os.environ.pop("APPIMAGE",None)
-                self.assertIsNone(bootstrap.appimage_project())            # only set when running from an AppImage
-
-    def test_appimage_in_the_dist_folder_does_not_hijack_the_project(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            dist=Path(tmp)/"dist"; dist.mkdir(); image=dist/"TranceLLM.AppImage"; image.touch()
-            with patch.dict(os.environ,{"APPIMAGE":str(image)}):
-                self.assertIsNone(bootstrap.appimage_project())
+            folder = Path(tmp).resolve()
+            image = folder / "TranceLLM.AppImage"
+            image.touch()
+            with patch.dict(os.environ, {"APPIMAGE": str(image)}):
+                self.assertEqual(default_home(), folder / "TranceLLM")
+                self.assertFalse(default_home().exists())
+                (folder / "models").mkdir()
+                (folder / "configs").mkdir()
+                self.assertEqual(default_home(), folder / "TranceLLM")
 
     @staticmethod
     def build_script():

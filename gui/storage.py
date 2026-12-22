@@ -7,11 +7,22 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+import time
 import uuid
 
-from .runtime import PROJECT
-ROOT = PROJECT
-STATE = ROOT / "data/gui"
+from . import runtime
+
+
+def set_home(path: Path):
+    """Bind paths once the startup overlay has confirmed a writable home."""
+    global ROOT, STATE, CHATS, TRAINING
+    runtime.PROJECT = ROOT = path
+    STATE = ROOT / "Settings"
+    CHATS = ROOT / "Chats"
+    TRAINING = ROOT / "Training"
+
+
+set_home(runtime.PROJECT)
 
 
 def atomic_text(path: Path, text: str) -> None:
@@ -74,7 +85,7 @@ def model_info(path: Path) -> dict:
 
 def discover_models() -> list[dict]:
     models = []
-    for path in sorted((ROOT / "models").glob("*.bin")):
+    for path in sorted((ROOT / "Models").glob("*.bin")):
         try:
             info = model_info(path); info["listed_path"] = str(path)           # model_info follows links; deleting must know the link
             models.append(info)
@@ -84,7 +95,7 @@ def discover_models() -> list[dict]:
 
 
 def new_chat(model: str = "") -> dict:
-    return {"id": uuid.uuid4().hex, "title": "New conversation", "model": model, "messages": []}
+    return {"id": uuid.uuid4().hex, "created_at": time.time(), "title": "New conversation", "model": model, "messages": []}
 
 
 def _image_names(message: dict) -> list[str]:

@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -93,25 +92,20 @@ def main():
         extra = ["--page", page] if page else []
         run_checked([*command, "--project", str(ROOT), *extra, "--screenshot", str(capture)], env=env, timeout=90)
         assert capture.is_file() and capture.read_bytes().startswith(b"\x89PNG"), capture
-    # A release folder: configs/ and models/ beside the program are used without --project, so a shortcut works from anywhere.
-    created = [APP_DIR / name for name in ("configs", "models") if not (APP_DIR / name).exists()]
-    for folder in created: folder.mkdir()
-    try:
-        with tempfile.TemporaryDirectory(prefix="trance-cwd-", ignore_cleanup_errors=True) as elsewhere:        # started from an unrelated folder, as a shortcut or pinned icon would
-            found = run_json([*command, "--diagnostics"], env, cwd=elsewhere)
-        assert Path(found["project"]) == APP_DIR.resolve(), found["project"]
-    finally:
-        for folder in created: shutil.rmtree(folder, ignore_errors=True)
+    # A shortcut working directory must not affect the suggested home. Diagnostics never creates it.
+    with tempfile.TemporaryDirectory(prefix="trance-cwd-", ignore_cleanup_errors=True) as elsewhere:
+        found = run_json([*command, "--diagnostics"], env, cwd=elsewhere)
+    assert Path(found["project"]) == APP_DIR.resolve() / "TranceLLM", found["project"]
     with tempfile.TemporaryDirectory(prefix="trance-windows-proof-", ignore_cleanup_errors=True) as temp:   # Windows may still hold a file for a moment after the worker exits
         project = Path(temp)
-        for name in ("configs", "models", "data"): (project / name).mkdir()
-        data = project / "data/train.txt"; data.write_text("CPU-only packaging fixture\n")
+        for name in ("Configs", "Models", "Datasets"): (project / name).mkdir()
+        data = project / "Datasets/train.txt"; data.write_text("CPU-only packaging fixture\n")
         mock = write_mock_engine(project)
         config = {"vocab_size": 259, "context_length": 32, "embedding_dim": 16, "layers": 1, "attention_heads": 2,
                   "feed_forward_dim": 64, "batch_size": 1, "training_steps": 200, "eval_interval": 25, "checkpoint_interval": 0,
                   "learning_rate": .001, "gradient_clip": 1, "seed": 4, "train_data": str(data), "validation_data": "",
-                  "output_model": str(project / "models/mock.bin")}
-        path = project / "configs/test.json"; path.write_text(json.dumps(config))
+                  "output_model": str(project / "Models/mock.bin")}
+        path = project / "Configs/test.json"; path.write_text(json.dumps(config))
         probe_env = {**env, "TRANCE_ENGINE_BINARY": str(mock)}
         directory = Path(run_json([*command, "--project", str(project), "--verify-detached-worker", str(path)], probe_env)["run_dir"])
         # The program that started the worker has exited now. The separately launched worker must still run to the stop request.

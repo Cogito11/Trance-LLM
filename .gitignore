@@ -44,3 +44,6 @@ build/
 dist/
 packaging/downloads/
 configs/
+
+# Default desktop home for source launches
+/TranceLLM/

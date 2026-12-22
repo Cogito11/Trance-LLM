@@ -69,21 +69,19 @@ jobs:
             (`sudo apt install ./trance-llm_<version>_amd64.deb`).
             `TranceLLM-<version>-x86_64.AppImage` is the Linux app as a single
             file. Installed copies keep your chats, models and settings in
-            `Documents/Trance LLM` and update from Settings > Check for updates.
+            `Documents/TranceLLM` and update from Settings > Check for updates.
             The zips below are the portable alternative; they do not update
             themselves.
 
             **Linux** (`trance-linux-x86_64.zip`): extract it anywhere and
-            run the AppImage. It uses the `configs/`, `data/` and `models/`
-            folders next to it, so you can double-click it from a file
-            manager. `trance` is the command-line engine. If the AppImage
+            run the AppImage. First launch suggests a `TranceLLM` home beside the app.
+            `trance` is the command-line engine. If the AppImage
             will not start, install FUSE 2 (`sudo apt install libfuse2t64`
             on Ubuntu 24.04) or run it with `--appimage-extract-and-run`.
 
             **Windows** (`trance-windows-x86_64.zip`): extract it anywhere
-            and run `TranceLLM.exe`. It uses the `configs/`, `data/` and
-            `models/` folders next to it, so you can double-click it from
-            Explorer. Keep `TranceLLM.exe` and its `_internal` folder
+            and run `TranceLLM.exe`. Choose a home folder on first launch.
+            Keep `TranceLLM.exe` and its `_internal` folder
             together. `trance.exe` (with the cuBLAS DLLs) is the
             command-line engine. The CUDA Toolkit is not required.
 
@@ -92,7 +90,7 @@ jobs:
             install: `sudo apt install libgl1 libegl1`.
 
             Both need an NVIDIA GPU with a current driver. Extract a model
-            bundle into `models/` to use it. This pre-release is overwritten
+            bundle into the home’s `Models/` folder to use it. This pre-release is overwritten
             on every push to `main` and is not guaranteed to be stable. For
             versioned builds, see the tagged releases in this repository.
           prerelease: true
