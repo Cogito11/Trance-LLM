@@ -114,6 +114,8 @@ A status card at the bottom shows whether the engine is idle, ready, generating 
 
 **Tools → Shared Context** lets you share the local date and time, time zone, context usage, model details, hardware, generation settings and conversation details independently. Each switch starts off and previews what it will share when enabled. The app adds the selected details to new and regenerated prompts in this chat only. Closing the app resets every switch.
 
+**Tools → Workspace and Utilities** lets a GGUF model use tools, each with its own switch, all off at first. *Workspace* can list, read, create and edit text files in a folder that belongs to that chat (`Workspace/<chat>/`), and nowhere else; every new file and every edit is shown to you and written only if you approve it. *Utilities* are a calculator, unit converter, date arithmetic, random numbers, a word and character counter, a JSON formatter and validator, text search and CSV analysis, all offline. There is no tool that deletes, renames or runs anything. A reply can make up to 8 tool calls, each shown in the chat. The article *Chatting: features and shortcuts* has the details.
+
 **Compare** runs the same prompt and settings through model A, then model B, and saves the results locally.
 
 **Models.** *My models* lists every Trance and GGUF model found in `Models/`, LM Studio's folders and the Hugging Face cache, with details; *Find models* searches Hugging Face for GGUF models by words or pasted link, filters by publisher and size, suggests the file that suits this computer, and downloads with resume and hash checking. *Downloads* keeps every model and runtime download in one list, with progress, Cancel and Resume. A download that is stopped, fails or is cut off by closing the app keeps what it fetched and can be resumed there, even after a restart, and closing the app while one is running asks first.
@@ -134,7 +136,8 @@ On first launch, a setup panel opens over the chat window and shows the suggeste
 | `Configs/` | Training configurations |
 | `Datasets/` | Training and validation text |
 | `Chats/` | `chats.json`, `media/` and `comparisons/` |
-| `Workspace/`, `Presets/` | Reserved for chat files and presets |
+| `Workspace/` | One folder per chat for the files a model creates with the Workspace tools |
+| `Presets/` | Reserved for presets |
 | `Training/runs/` | Training snapshots, status and logs |
 | `Runtimes/` | Managed llama.cpp installations |
 | `Settings/` | Preferences, update state and the `home.txt` marker |

@@ -1,0 +1,215 @@
+"""The tools a model can be offered: what each is called, what the model is told about it, and what running it does.
+
+No Qt here. Nothing runs unless its name is in the set the person switched on, and a tool that writes only returns the
+change it wants to make; the window asks before applying it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+
+from . import utilities
+from .utilities import ToolError
+from .workspace import Change, Workspace, WorkspaceError
+
+# key -> (title, what the switch says). The key is also the function name the model calls.
+WORKSPACE = {
+    "list_files": ("List files", "See what is in this chat's folder"),
+    "read_file": ("Read files", "Open text files in this chat's folder"),
+    "create_file": ("Create files", "Add new text files. You approve each one"),
+    "edit_file": ("Edit files", "Change existing files. You approve each edit"),
+}
+UTILITIES = {
+    "calculate": ("Calculator", "Exact arithmetic and math functions"),
+    "convert_units": ("Unit converter", "Length, mass, temperature, data and more"),
+    "date_math": ("Date arithmetic", "Add to dates and count days between them"),
+    "random_number": ("Random numbers", "Draw numbers from a range"),
+    "count_text": ("Word and character counter", "Words, characters, lines and sentences"),
+    "format_json": ("JSON formatter", "Validate, format or minify JSON"),
+    "search_text": ("Text search", "Find words and phrases, with line numbers"),
+    "analyze_csv": ("CSV analysis", "Column totals, averages and groups"),
+}
+WRITES = ("create_file", "edit_file")
+TAKES_TEXT = ("count_text", "format_json", "search_text", "analyze_csv")      # these can also open a file, when Read files is on
+READ_CHARS = 12_000                 # one read_file answer; longer files are read in parts
+RESULT_CHARS = 16_000               # any answer
+
+
+def _function(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    return {"type": "function", "function": {"name": name, "description": description,
+                                             "parameters": {"type": "object", "properties": properties, "required": required}}}
+
+
+def _string(description): return {"type": "string", "description": description}
+def _integer(description): return {"type": "integer", "description": description}
+def _number(description): return {"type": "number", "description": description}
+def _boolean(description): return {"type": "boolean", "description": description}
+
+
+_PATH = _string("File path relative to the workspace, such as notes.md or site/index.html")
+
+
+def _definition(name: str, can_read: bool) -> dict:
+    if name == "list_files":
+        return _function(name, "List the files in this chat's workspace folder.", {}, [])
+    if name == "read_file":
+        return _function(name, "Read a text file from the workspace. Long files come in parts.",
+                         {"path": _PATH, "start_line": _integer("First line to return, starting at 1")}, ["path"])
+    if name == "create_file":
+        return _function(name, "Create a new text file in the workspace. It cannot replace an existing file. The user must approve it.",
+                         {"path": _PATH, "content": _string("The complete text of the file")}, ["path", "content"])
+    if name == "edit_file":
+        return _function(name, "Change an existing workspace file by replacing one passage with another. The user must approve it.",
+                         {"path": _PATH, "old_text": _string("Text copied exactly from the file. It must appear only once."),
+                          "new_text": _string("The text to put there instead")}, ["path", "old_text", "new_text"])
+    if name == "calculate":
+        return _function(name, "Evaluate an arithmetic expression exactly. Use it for any calculation.",
+                         {"expression": _string("For example (1234 * 5.5) / 3 or sqrt(2) ** 10")}, ["expression"])
+    if name == "convert_units":
+        return _function(name, "Convert a measurement between units.",
+                         {"value": _number("The amount"), "from_unit": _string("For example km, lb, F, GiB"), "to_unit": _string("For example mi, kg, C, GB")},
+                         ["value", "from_unit", "to_unit"])
+    if name == "date_math":
+        return _function(name, "Do date arithmetic. 'add' moves a date, 'difference' counts the time between two dates, 'info' gives the weekday.",
+                         {"operation": {"type": "string", "enum": ["add", "difference", "info"]}, "date": _string("YYYY-MM-DD, or 'today'"),
+                          "other_date": _string("The second date, for 'difference'"),
+                          **{k: _integer(f"{k.capitalize()} to add (negative subtracts)") for k in ("years", "months", "weeks", "days", "hours", "minutes")}},
+                         ["operation", "date"])
+    if name == "random_number":
+        return _function(name, "Draw random numbers from a range that includes both ends.",
+                         {"minimum": _number("Lowest possible"), "maximum": _number("Highest possible"), "count": _integer("How many, default 1"),
+                          "unique": _boolean("No repeats"), "decimals": _integer("Decimal places, default 0")}, ["minimum", "maximum"])
+    source = {"text": _string("The text to work on")}
+    if can_read: source["path"] = _string("A workspace file to use instead of 'text'")
+    needed = [] if can_read else ["text"]
+    if name == "count_text":
+        return _function(name, "Count words, characters, lines and sentences.", source, needed)
+    if name == "format_json":
+        return _function(name, "Check that JSON is valid and format it.", {**source, "indent": _integer("Spaces per level, default 2; 0 minifies")}, needed)
+    if name == "search_text":
+        return _function(name, "Find a word or phrase and report the matching line numbers.",
+                         {"query": _string("Plain text to look for"), **source, "case_sensitive": _boolean("Match capitals exactly")}, ["query", *needed])
+    if name == "analyze_csv":
+        return _function(name, "Summarize CSV data: column types, sums, averages, and optionally totals per group.",
+                         {**source, "group_by": _string("Column to total by")}, needed)
+    raise KeyError(name)
+
+
+def definitions(enabled) -> list[dict]:
+    """The `tools` list for a request, in a fixed order."""
+    return [_definition(name, "read_file" in enabled) for name in (*WORKSPACE, *UTILITIES) if name in enabled]
+
+
+@dataclass
+class Outcome:
+    label: str                      # one line for the conversation: what was done
+    result: str = ""                # what the model is told
+    status: str = "ok"              # "ok", "error", or "approval" when `change` is waiting for the person
+    change: Change | None = None
+
+
+def _clip(text: str, limit: int = RESULT_CHARS) -> str:
+    return text if len(text) <= limit else text[:limit] + f"\n[Cut off after {limit:,} characters.]"
+
+
+def _short(value, limit=60) -> str:
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[:limit - 1] + "\u2026"
+
+
+def parse_arguments(raw: str) -> dict:
+    try: arguments = json.loads(raw) if raw.strip() else {}
+    except (ValueError, RecursionError): raise ToolError("The arguments were not valid JSON.") from None
+    if not isinstance(arguments, dict): raise ToolError("The arguments must be a JSON object.")
+    return arguments
+
+
+def _need(arguments: dict, name: str, kind=str):
+    value = arguments.get(name)
+    if not isinstance(value, kind): raise ToolError(f"'{name}' is required.")
+    return value
+
+
+def _source(arguments: dict, enabled, workspace) -> str:
+    """The text a utility works on: given directly, or a workspace file if the model may read files."""
+    path, text = arguments.get("path"), arguments.get("text")
+    if path:
+        if "read_file" not in enabled: raise ToolError("Reading files is turned off. Pass the text itself as 'text'.")
+        return workspace().read(path)
+    if isinstance(text, (dict, list)): text = json.dumps(text, ensure_ascii=False)         # models often send JSON as JSON
+    if not isinstance(text, str): raise ToolError("Give the 'text' to work on.")
+    if len(text) > 500_000: raise ToolError("That text is too long.")
+    return text
+
+
+def prepare(name: str, raw_arguments: str, enabled, workspace) -> Outcome:
+    """Run one call. ``workspace`` is a function returning this chat's Workspace, called only if a file is needed.
+
+    Never raises: whatever goes wrong becomes an answer the model can read and react to.
+    """
+    title = {**WORKSPACE, **UTILITIES}.get(name, (None,))[0]
+    if title is None:
+        return Outcome(f"Unknown tool {_short(name, 40)}", f"Error: there is no tool named '{_short(name, 40)}'.", "error")
+    if name not in enabled:
+        return Outcome(f"{title} is turned off", f"Error: the user has not turned on '{name}'.", "error")
+    try:
+        arguments = parse_arguments(raw_arguments)
+        if name == "list_files":
+            files, more = workspace().list_files()
+            body = "\n".join(f"{path} ({size:,} bytes)" for path, size in files) or "The workspace is empty."
+            return Outcome(f"Listed {len(files)} file{'s' if len(files) != 1 else ''}", _clip(body + ("\n(More files not shown.)" if more else "")))
+        if name == "read_file":
+            path, start = _need(arguments, "path"), utilities._whole(arguments.get("start_line", 1), "start_line")
+            lines = workspace().read(path).split("\n")
+            start = max(1, start)
+            if start > len(lines): raise ToolError(f"The file has only {len(lines)} lines.")
+            taken, used = [], 0
+            for line in lines[start - 1:]:
+                if used + len(line) + 1 > READ_CHARS: break
+                taken.append(line); used += len(line) + 1
+            end = start + len(taken) - 1
+            if not taken: taken, end = [lines[start - 1][:READ_CHARS] + "\n[This line is too long to show in full.]"], start
+            body = "\n".join(taken)
+            if end < len(lines): body += f"\n[Lines {start}-{end} of {len(lines)}. Read again with start_line={end + 1} for more.]"
+            return Outcome(f"Read {_short(path)}", body or "(The file is empty.)")
+        if name in WRITES:
+            path = _need(arguments, "path")
+            if name == "create_file": change = workspace().plan_create(path, arguments.get("content"))
+            else: change = workspace().plan_edit(path, arguments.get("old_text"), arguments.get("new_text"))
+            verb = "Create" if name == "create_file" else "Edit"
+            return Outcome(f"{verb} {change.path}", status="approval", change=change)
+        if name == "calculate":
+            result = utilities.calculate(arguments.get("expression"))
+            return Outcome(f"Calculated {_short(result)}", result)
+        if name == "convert_units":
+            result = utilities.convert_units(arguments.get("value"), arguments.get("from_unit"), arguments.get("to_unit"))
+            return Outcome(f"Converted {_short(result)}", result)
+        if name == "date_math":
+            result = utilities.date_math(arguments.get("operation"), arguments.get("date"), arguments.get("other_date"),
+                                         **{k: arguments[k] for k in ("years", "months", "weeks", "days", "hours", "minutes") if arguments.get(k) is not None})
+            return Outcome("Worked out a date", result)
+        if name == "random_number":
+            result = utilities.random_number(arguments.get("minimum"), arguments.get("maximum"), arguments.get("count", 1),
+                                             arguments.get("unique", False), arguments.get("decimals", 0))
+            return Outcome(f"Drew {_short(result, 40)}", result)
+        text = _source(arguments, enabled, workspace)
+        where = f" in {_short(arguments['path'], 40)}" if arguments.get("path") else ""
+        if name == "count_text": return Outcome(f"Counted text{where}", utilities.count_text(text))
+        if name == "format_json": return Outcome(f"Checked JSON{where}", _clip(utilities.format_json(text, arguments.get("indent", 2))))
+        if name == "search_text":
+            query = arguments.get("query")
+            return Outcome(f"Searched for \u201c{_short(query, 30)}\u201d{where}",
+                           _clip(utilities.search_text(text, query, arguments.get("case_sensitive", False))))
+        return Outcome(f"Analyzed CSV{where}", _clip(utilities.analyze_csv(text, arguments.get("group_by", ""))))
+    except (ToolError, WorkspaceError) as error:
+        return Outcome(f"{title} failed", f"Error: {error}", "error")
+    except Exception as error:                  # a model's odd arguments must never take the app down
+        return Outcome(f"{title} failed", f"Error: the tool could not run ({type(error).__name__}).", "error")
+
+
+def apply(change: Change, workspace: Workspace) -> Outcome:
+    """Make a change the person approved."""
+    try: workspace.apply(change)
+    except WorkspaceError as error: return Outcome(f"Could not {change.kind} {change.path}", f"Error: {error}", "error")
+    done = "Created" if change.kind == "create" else "Edited"
+    return Outcome(f"{done} {change.path}", f"{done} {change.path} ({len(change.after):,} bytes).")

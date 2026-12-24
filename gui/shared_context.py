@@ -91,7 +91,7 @@ def with_context(prompt, values):
     return [*prompt[:-1], {**last, "content": content}]
 
 
-class _Switch(QCheckBox):
+class Switch(QCheckBox):
     """A whole-row checkbox with a right-hand switch and a live value underneath."""
     def __init__(self, title, description):
         super().__init__()
@@ -150,7 +150,7 @@ class SharedContext(QWidget):
         self._choices = {}
         self._chat_id = None
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(12, 12, 12, 0)
         layout.setSpacing(10)
         self.scope = QLabel("This chat only")
         self.scope.setObjectName("settingsScope")
@@ -164,11 +164,10 @@ class SharedContext(QWidget):
         layout.addWidget(self.section)
         self.switches = {}
         for key, (name, hint) in OPTIONS.items():
-            switch = _Switch(name, hint)
+            switch = Switch(name, hint)
             switch.toggled.connect(self._changed)
             self.section.body.addWidget(switch)
             self.switches[key] = switch
-        layout.addStretch()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self.section.toggled.connect(self.refresh)

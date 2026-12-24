@@ -4,6 +4,7 @@
 A model file starting with b"BAD" makes it exit with an error like a real load failure.
 """
 import argparse
+import json
 import os
 import sys
 import time
@@ -13,6 +14,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("-m"); parser.add_argument("--host"); parser.add_argument("--port", type=int)
 parser.add_argument("--api-key"); parser.add_argument("-c"); parser.add_argument("-np"); parser.add_argument("--no-webui", action="store_true")
 parser.add_argument("--mmproj")
+parser.add_argument("--jinja", action="store_true")
 parser.add_argument("--version", action="store_true")
 args = parser.parse_args()
 if args.version:
@@ -37,7 +39,7 @@ if args.mmproj:
     if "soprano" in name: outputs, voices = ["audio"], []                 # one fixed voice: refuses a reference
     if "pocket" in name: outputs, voices = ["audio"], []                  # needs a reference clip and has no predefined voices
     caps = {"inputs": inputs, "outputs": outputs, "voices": voices, "needs_ref": "pocket" in name, "speed_ok": "audio" not in name, "reject_ref": "soprano" in name}   # LFM3-Audio cannot change pace
-server, port = fake_openai.start(token=args.api_key, delay=0.01, port=args.port, speech_delay=float(os.environ.get("FAKE_SPEECH_DELAY", "0")), **caps)
+server, port = fake_openai.start(token=args.api_key, delay=0.01, port=args.port, speech_delay=float(os.environ.get("FAKE_SPEECH_DELAY", "0")), script=json.loads(os.environ.get("FAKE_TOOL_SCRIPT", "[]")), **caps)
 print("listening on", port, flush=True)
 while True:
     time.sleep(1)

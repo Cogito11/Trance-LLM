@@ -49,6 +49,7 @@ class Handler(BaseHTTPRequestHandler):
     pieces = ["Hello", " from", " the", " fake", " server", "."]
     delay = 0.0
     seen: list = []
+    script: list = []          # answers to give in order instead of `pieces`: {"text", "thinking", "calls": [(name, arguments)], "error", "finish"}
 
     def log_message(self, *args):
         pass
@@ -107,9 +108,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, props)
         self._json(404, {"error": {"message": "not found"}})
 
+    def _event(self, value):
+        self._chunk("data: " + json.dumps(value) + "\n\n")
+
+    def _scripted(self, step):
+        """One answer from `script`, with tool calls cut into fragments the way llama-server streams them."""
+        try:
+            if step.get("thinking"): self._event({"choices": [{"delta": {"reasoning_content": step["thinking"]}}]})
+            if step.get("text"): self._event({"choices": [{"delta": {"content": step["text"]}}]})
+            for index, (name, arguments) in enumerate(step.get("calls", [])):
+                raw = arguments if isinstance(arguments, str) else json.dumps(arguments)
+                self._event({"choices": [{"delta": {"tool_calls": [{"index": index, "id": f"call{len(self.seen)}x{index}", "type": "function",
+                                                                    "function": {"name": name, "arguments": ""}}]}}]})
+                for start in range(0, len(raw), 7):
+                    self._event({"choices": [{"delta": {"tool_calls": [{"index": index, "function": {"arguments": raw[start:start + 7]}}]}}]})
+            if step.get("error"): self._event({"error": {"message": step["error"]}})
+            finish = step.get("finish") or ("tool_calls" if step.get("calls") else "stop")
+            self._event({"choices": [{"delta": {}, "finish_reason": finish}]})
+            self._event({"choices": [], "usage": {"completion_tokens": step.get("tokens", 10), "prompt_tokens": step.get("prompt_tokens", 100)}})
+            self._chunk("data: [DONE]\n\n"); self.wfile.write(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         type(self).seen.append({"headers": dict(self.headers), "body": body, "path": self.path})
+        requests = os.environ.get("FAKE_REQUEST_LOG")
+        if requests and self.path == "/v1/chat/completions":          # one JSON line per request, for a server in another process
+            with open(requests, "a") as out: out.write(json.dumps(body) + "\n")
         if self.token and self.headers.get("Authorization") != f"Bearer {self.token}":
             return self._json(401, {"error": {"message": "Invalid API Key"}})
         if self.path == "/v1/audio/speech":
@@ -119,6 +145,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream"); self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
+        if self.script:
+            return self._scripted(self.script.pop(0))
         limit = body.get("max_tokens") or len(self.pieces)
         endless = limit >= 1000          # tests use a huge limit to get a stream that must be cancelled
         count = limit if endless else min(limit, len(self.pieces))
@@ -138,11 +166,12 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
-def start(token=None, delay=0.0, port=0, inputs=None, outputs=None, voices=(), speech_delay=0.0, needs_ref=False, speed_ok=True, frame_chars=400, reject_ref=False):
+def start(token=None, delay=0.0, port=0, inputs=None, outputs=None, voices=(), speech_delay=0.0, needs_ref=False, speed_ok=True, frame_chars=400, reject_ref=False, script=()):
     """Start a server on a background thread; returns (server, port). Call server.shutdown() when done."""
     handler = type("H", (Handler,), {"token": token, "delay": delay, "seen": [], "inputs": inputs, "outputs": outputs,
                                      "voices": list(voices), "speech_delay": speech_delay,
-                                     "needs_ref": needs_ref, "speed_ok": speed_ok, "frame_chars": frame_chars, "reject_ref": reject_ref})
+                                     "needs_ref": needs_ref, "speed_ok": speed_ok, "frame_chars": frame_chars, "reject_ref": reject_ref,
+                                     "script": list(script)})
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

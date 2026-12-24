@@ -203,7 +203,8 @@ class LlamaServerBackend(QObject):
         self._port, self._token = free_port(), secrets.token_hex(16)   # hex only: a key starting with '-' would be parsed as an option
         self._context = self._context_for(model)
         args = ["-m", model, "--host", "127.0.0.1", "--port", str(self._port), "--api-key", self._token,
-                "-c", str(self._context), "-np", "1", "--no-webui"]
+                "-c", str(self._context), "-np", "1", "--no-webui",
+                "--jinja"]       # the model's own chat template, which tool calls and the thinking switch need (newer builds default to it)
         projector = self.projectors.get(model, "")
         if projector and Path(projector).is_file(): args += ["--mmproj", projector]       # lets the model read pictures or speak
         else: projector = ""
@@ -261,6 +262,7 @@ class LlamaServerBackend(QObject):
         stream.delta.connect(self.delta)
         stream.delta.connect(self._remember_delta)
         stream.thinking.connect(self.thinking)
+        stream.calling.connect(self._stream_calling)
         stream.done.connect(self._stream_done)
         stream.failed.connect(self._stream_failed)
         self._stream = stream
@@ -271,6 +273,9 @@ class LlamaServerBackend(QObject):
         self.state_changed.emit("Generating\u2026")
         self.started.emit({})
 
+    def _stream_calling(self, name: str):
+        self.state_changed.emit(f"Preparing a tool call: {name[:40]}\u2026")
+
     def _remember_delta(self, text: str):
         self._reply_text += text
 
@@ -278,7 +283,7 @@ class LlamaServerBackend(QObject):
         self._reap_stream()
         info = {**info, "context_length": self._context}
         mode, plan = self._speech_plan()
-        if mode == "reply" and info.get("reason") != "cancelled" and self._reply_text.strip():
+        if mode == "reply" and info.get("reason") != "cancelled" and not info.get("tool_calls") and self._reply_text.strip():
             self._reply_info = info                # the text is written; now it is spoken, and the reply finishes when the audio is ready
             self._speak(self._reply_text, plan, written=True)
         else:

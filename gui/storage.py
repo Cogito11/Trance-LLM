@@ -115,25 +115,31 @@ def completed_context(messages: list[dict]) -> list[dict]:
     A message of yours may carry pictures. A turn that has any gets an ``images`` list of the stored file names, in
     order; the window turns those into what the model reads (or leaves them out for a model that cannot see). A
     reply that is only speech (a text-to-speech model's) has no text to carry forward, so it is left out like a failed one."""
-    turns: list[list] = []                       # [role, [parts]]; roles alternate; a part is (message index, text, image names)
+    turns: list[list] = []                       # [role, [parts]]; roles alternate; a part is (message index, text, image names, tool records)
     for i, message in enumerate(messages):
         role, text, images = message.get("role"), message.get("content"), _image_names(message)
         if role == "user":
             if not text and not images: continue
-            if turns and turns[-1][0] == "user": turns[-1][1].append((i, text or "", images))
-            else: turns.append(["user", [(i, text or "", images)]])
+            if turns and turns[-1][0] == "user": turns[-1][1].append((i, text or "", images, []))
+            else: turns.append(["user", [(i, text or "", images, [])]])
         elif role == "assistant":
-            if message.get("status") == "complete" and text:
-                if turns and turns[-1][0] == "assistant": turns[-1][1].append((i, text, []))
-                elif turns: turns.append(["assistant", [(i, text, [])]])
+            tools = [r for r in message.get("tools") or [] if isinstance(r, dict) and r.get("id") and r.get("name")]
+            if message.get("status") == "complete" and (text or tools):        # a reply may be nothing but tool use
+                if turns and turns[-1][0] == "assistant": turns[-1][1].append((i, text or "", [], tools))
+                elif turns: turns.append(["assistant", [(i, text or "", [], tools)]])
             elif turns and turns[-1][0] == "user" and turns[-1][1][-1][0] == i - 1:
                 turns[-1][1].pop()               # the message this reply was for goes with it
                 if not turns[-1][1]: turns.pop()
     context = []
     for role, parts in turns:
-        turn = {"role": role, "content": "\n\n".join(text for _, text, _ in parts if text)}
-        images = [name for _, _, names in parts for name in names]
+        turn = {"role": role, "content": "\n\n".join(text for _, text, _, _ in parts if text)}
+        images = [name for _, _, names, _ in parts for name in names]
         if images: turn["images"] = images
+        records, offset = [], 0                  # tool records say where in their own reply they happened; joined replies shift
+        for n, (_, text, _, tools) in enumerate(parts):
+            records += [{**r, "at": offset + min(r.get("at", 0), len(text)), "round": f"{n}.{r.get('round', 0)}"} for r in tools]
+            if text: offset += len(text) + 2
+        if records: turn["tools"] = records
         context.append(turn)
     # Native protocol accepts at most 200 historic exchanges plus the current user.
     # Token-aware pruning happens in the engine, using the actual selected tokenizer.

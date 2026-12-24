@@ -1021,6 +1021,14 @@ class Transcript(QTextBrowser):
             except (ValueError, IndexError): return
             message["thinking_open"] = not self.thinking_opened(message)      # from what is showing now, so the first click on a block that opened by itself closes it
             self.restyle()
+        elif url.scheme() == "tool":
+            messages = getattr(self, "_last", ([],))[0]
+            try:
+                index, number = (int(part) for part in url.path().split(":"))
+                record = messages[index]["tools"][number]
+            except (ValueError, IndexError, KeyError): return
+            record["open"] = not record.get("open")
+            self.restyle()
         elif url.scheme() == "image":
             path = media.path_of(self._media_state, url.path()) if self._media_state else None
             if path is not None: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))      # your own picture, in the system's viewer
@@ -1094,6 +1102,37 @@ class Transcript(QTextBrowser):
         return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:8px;margin-bottom:14px"><tr><td style="padding-left:{THINK_PAD}px;padding-right:{THINK_PAD}px">'
                 f'{gap}{THINK_MARK}&nbsp;</p><p style="font-size:12px;margin-top:0px;margin-bottom:{head_gap}px">{link}</p>{inner}{gap}&nbsp;</p></td></tr></table>')
 
+    def _tool_html(self, index: int, number: int, record: dict) -> str:
+        """One tool call as a quiet line in the reply; a click shows what was asked and what came back."""
+        status = record.get("status")
+        mark, color = {"ok": ("\u2713", C["success"]), "error": ("\u2715", C["danger"]), "declined": ("\u2715", C["warning"]),
+                       "cancelled": ("\u25a0", C["text_muted"])}.get(status, ("\u2026", C["text_muted"]))
+        label = self._strip(str(record.get("label") or record.get("name") or "Tool"))
+        if status == "pending" and record.get("label"): label = f"Waiting for your approval: {label}"
+        opened = bool(record.get("open"))
+        line = (f'<p style="font-size:12px;margin-top:4px;margin-bottom:{4 if opened else 8}px"><span style="color:{color}">{mark}</span>&nbsp; '
+                f'<a href="tool:{index}:{number}" style="color:{C["text_muted"]};text-decoration:none">{html.escape(label)} {"\u25be" if opened else "\u25b8"}</a></p>')
+        if not opened: return line
+        def clip(value):
+            value = self._strip(str(value or ""))
+            return value if len(value) <= 4000 else value[:4000] + "\n\u2026"
+        detail = f"{record.get('name', '')} {clip(record.get('arguments'))}\n\n{clip(record.get('result'))}".strip()
+        return line + (f'<p style="font-family:DejaVu Sans Mono;font-size:11px;color:{C["text_subtle"]};margin-top:0px;margin-bottom:10px;margin-left:18px;'
+                       f'white-space:pre-wrap">{html.escape(detail).replace(chr(10), "<br>")}</p>')
+
+    def _reply_with_tools(self, index: int, message: dict, content: str) -> str:
+        """A reply that used tools: its words, with each call shown where it was made."""
+        parts, position = [], 0
+        for number, record in enumerate(message["tools"]):
+            at = max(position, min(len(content), record.get("at", 0)))
+            if content[position:at].strip(): parts.append(to_markdown_html(content[position:at]))
+            position = at
+            parts.append(self._tool_html(index, number, record))
+        if content[position:].strip(): parts.append(to_markdown_html(content[position:]))
+        elif message.get("status") == "generating" and all(r.get("status") != "pending" for r in message["tools"]):
+            parts.append(f'<p style="color:{C["text_muted"]};margin-top:0px;margin-bottom:0px">Generating\u2026</p>')
+        return "".join(parts)
+
     def render(self, messages: list[dict], empty_title="", empty_text=""):
         self._last = (messages, empty_title, empty_text)
         order, players = [], []                                # the replies that get a footer; the replies that get an audio player
@@ -1119,6 +1158,7 @@ class Transcript(QTextBrowser):
                     text = (spacer(above) + f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px;margin-left:{left}px;margin-right:{right}px">'
                             f'{BUBBLE_MARK}{html.escape(content).replace(chr(10), "<br>")}</p>' + spacer(below))
                 elif user: text = f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px">{html.escape(content).replace(chr(10), "<br>")}</p>'
+                elif m.get("tools"): text = self._reply_with_tools(index, m, content)
                 elif content.strip(): text = to_markdown_html(content)
                 elif m.get("status") == "generating": text = "" if m.get("thinking") else f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">{"Generating speech" if m.get("speech_mode") == "speak" else "Generating"}\u2026</p>'
                 elif m.get("audio") and self._audio is not None: text = ""                     # a spoken reply: the player below is the reply

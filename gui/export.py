@@ -62,6 +62,8 @@ def chat_markdown(chat: dict) -> str:
         if thinking:
             quoted = "\n".join(f"> {line}".rstrip() for line in _close_fences(_demote_headings(thinking)).split("\n"))
             blocks.append(f"> **Reasoning**\n>\n{quoted}")
+        used = [" ".join(str(r.get("label") or r.get("name") or "tool").split()) for r in message.get("tools") or [] if isinstance(r, dict)]
+        if used: blocks.append("\n".join(["> **Tools used**", ">", *(f"> - {line}" for line in used)]))
         pictures = [str(i.get("name") or "picture") for i in message.get("images") or [] if isinstance(i, dict)]
         if pictures: blocks.append("*" + (f"Picture: {pictures[0]}" if len(pictures) == 1 else f"{len(pictures)} pictures: " + ", ".join(pictures)) + "*")
         content = str(message.get("content") or "").strip("\n")

@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
 import base64
 import shutil
 
-from . import capabilities, media, shared_context
+from . import agent_tools, capabilities, media, shared_context, tool_session
 from .home_ui import HomeOverlay
 from .home import partial_downloads, relocate_preferences
 from .attachments import MAX_PICTURES, load_picture
@@ -50,6 +50,10 @@ from . import storage
 from .storage import atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .update_controller import UpdateController
+from .approval_prompt import ApprovalPrompt
+from .tool_flow import ToolFlow
+from .tool_panel import ToolSwitches
+from .workspace import Workspace, WorkspaceError, folder_for
 from .widgets import (AttachmentStrip, CollapsibleSection, IMAGE_EXTENSIONS, LineIconButton, rounded_thumbnail, Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
                       LinkedSlider, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
@@ -175,6 +179,7 @@ class MainWindow(QMainWindow):
         hardware.start()
         self.state_dir = Path(state_dir or storage.STATE)
         self.chat_dir = Path(state_dir or storage.CHATS)
+        self.workspace_dir = Path(state_dir) / "Workspace" if state_dir else storage.ROOT / "Workspace"
         self.chats = self._read_state(self.chat_dir / "chats.json", [])
         self.preferences = self._read_state(self.state_dir / "settings.json", {})
         if not isinstance(self.chats, list): self.chats = []
@@ -190,6 +195,8 @@ class MainWindow(QMainWindow):
             for message in chat.get("messages", []):
                 if message.get("status") == "generating":
                     message.update(status="cancelled", note="Interrupted when the application closed")
+                    for record in message.get("tools") or []:
+                        if record.get("status") == "pending": record["status"] = "cancelled"
         self.current_chat = None
         self.operation = None
         self.reply_chat = None                       # the chat a reply is being written into: not always the one that is open
@@ -203,6 +210,7 @@ class MainWindow(QMainWindow):
         self.training_base_step = 0
         self.section_last = {0: 0, 1: 2, 2: 5}  # last page opened in each sidebar section
         self._busy = False
+        self._tool_templates = {}       # model -> whether its chat template mentions tools
         self._last_render = 0.0
         self._think_started = 0.0
         self._render_timer = QTimer(self); self._render_timer.setSingleShot(True); self._render_timer.setInterval(40)
@@ -222,6 +230,7 @@ class MainWindow(QMainWindow):
                                        discover=discover_release, get_latest=lambda: self.preferences.get("runtime_latest"), set_latest=self._set_runtime_latest,
                                        get_channel=lambda: self.preferences.get("runtime_channel", "release"), set_channel=self._set_runtime_channel)
         self.engine = BackendRouter(self, binary=binary, resolver=self.runtimes.resolve)
+        self.flow = ToolFlow(self)                   # runs the tools a reply asks for
         self.engine.delta.connect(self._delta)
         self.engine.started.connect(self._generation_started)
         self.engine.finished.connect(self._finished)
@@ -388,8 +397,14 @@ class MainWindow(QMainWindow):
         self.panel_tabs[0].setChecked(True)
         content = QWidget(); content.setObjectName("generationContent")
         self.tools = shared_context.SharedContext(self._context_preview)
+        self.agent_tools = ToolSwitches()
         self.tools.count_changed.connect(self._tool_count_changed)
-        for page in (content, self.tools):
+        self.agent_tools.count_changed.connect(self._tool_count_changed)
+        self.agent_tools.open_folder_requested.connect(self._open_workspace)
+        tools_page = QWidget(); tools_page.setObjectName("generationContent")
+        tools_box = QVBoxLayout(tools_page); tools_box.setContentsMargins(0,0,0,0); tools_box.setSpacing(0)
+        tools_box.addWidget(self.tools); tools_box.addWidget(self.agent_tools); tools_box.addStretch()
+        for page in (content, tools_page):
             scroll = QScrollArea(); scroll.setObjectName("generationScroll"); scroll.setWidgetResizable(True)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             scroll.setWidget(page); self.panel_stack.addWidget(scroll)
@@ -498,12 +513,13 @@ class MainWindow(QMainWindow):
             tab.setChecked(i == index)
         self._show_setting_help("")
 
-    def _tool_count_changed(self, count):
+    def _tool_count_changed(self, *_):
+        count = len(self.tools.enabled_keys) + len(self.agent_tools.enabled_keys)
         self.panel_tabs[1].setText(f"Tools · {count}" if count else "Tools")
 
     def _show_setting_help(self, text):
         if self.panel_stack.currentIndex() == 1:
-            text = ("Shared when you send a message or regenerate a reply. "
+            text = ("Applies to this chat, from your next message or regenerated reply. "
                     "All switches reset when you close the app.")
         self.settings_help.setText(text or self.DEFAULT_HELP)
 
@@ -646,7 +662,9 @@ class MainWindow(QMainWindow):
         reasons = {"Context": "Trance models have a fixed context window." if kind == "trance" else "Load a model to set its context window.",
                    "Thinking": (button.toolTip() if button is not None else ""),
                    "Voice": "Load a model that can speak to choose its voice." if not self.active_model else "This model does not produce speech."}
-        self.tools.set_speech_only(speaks and not self.abilities["text_out"])
+        speech_only = speaks and not self.abilities["text_out"]
+        self.tools.set_speech_only(speech_only)
+        if hasattr(self, "engine"): self._update_tool_support(speech_only)
         cloning = bool(speaks and self._speech_settings().get("ref_file"))
         for title in ("Reference voice", "Language", "Speed"): reasons[title] = reasons["Voice"]
         reasons["Reference text"] = reasons["Voice"] if not speaks else "Choose a reference voice clip first."
@@ -658,6 +676,47 @@ class MainWindow(QMainWindow):
             widget.set_available(fits and idle, "" if fits else reasons.get(title, ""))
         self.setting_sections["speech"].setVisible(speaks)                   # the whole group, outline and all, only for a model that speaks
         self.reset_sampling.setEnabled(self.reset_sampling.isEnabled() and idle)
+
+    # -- tools
+    def _update_tool_support(self, speech_only):
+        """Only a GGUF model that writes can call tools; say so where the switches are."""
+        model = self.active_model
+        blocked = warning = ""
+        if model and backend_kind(model) != "gguf": blocked = "Tools need a GGUF model. Trance models cannot call them."
+        elif speech_only: blocked = "Tools are paused for speech-only models."
+        elif model and not self._template_has_tools(model):
+            warning = "This model\u2019s chat template does not mention tools, so it may not use them well."
+        self.agent_tools.set_model_support(blocked, warning)
+
+    def _template_has_tools(self, model):
+        if model not in self._tool_templates:
+            try: self._tool_templates[model] = "tools" in read_chat_template(Path(model))
+            except (ValueError, OSError): self._tool_templates[model] = True          # unreadable: no grounds to warn
+        return self._tool_templates[model]
+
+    def refresh_workspace_label(self):
+        chat = self.current_chat
+        name = chat.get("workspace", "") if chat else ""
+        self.agent_tools.set_folder(folder_for(chat) if name else "")
+
+    def _open_workspace(self):
+        chat = self.current_chat
+        if not chat: return
+        folder = self.workspace_dir / folder_for(chat)
+        try: folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error: self.statusBar().showMessage(f"Could not open the folder: {error}"); return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _copy_workspace(self, source, target):
+        """A branched or duplicated chat gets its own folder, holding a copy of the files as they are now."""
+        target.pop("workspace", None)
+        if not source.get("workspace"): return
+        try:
+            old = Workspace(self.workspace_dir, folder_for(source))
+            if old.list_files()[0]:
+                old.copy_to(Workspace(self.workspace_dir, folder_for(target)))
+        except (WorkspaceError, OSError) as error:
+            self.statusBar().showMessage(f"The new chat starts with an empty workspace: {error}")
 
     # -- thinking, mirrored from the Think button under the message box
     def _sync_thinking_combo(self):
@@ -914,7 +973,7 @@ class MainWindow(QMainWindow):
 
     def _apply_context(self):
         path = self.active_model; size = self.context_spin.value()
-        if not path or backend_kind(path) != "gguf" or not size or self.engine.busy or self.training_active: return
+        if not path or backend_kind(path) != "gguf" or not size or self.engine.busy or self.flow.waiting or self.training_active: return
         key = str(Path(path).resolve())
         self._model_sampling.setdefault(key, {})["context"] = int(size)
         self._prepare_gguf(path); self._save_preferences()
@@ -1034,6 +1093,8 @@ class MainWindow(QMainWindow):
         self.runtimes.install_failed.connect(self._runtime_failed)
         self.close_prompt = ClosePrompt(self); self.close_prompt.setGeometry(self.rect())
         self.close_prompt.confirmed.connect(self._close_anyway)
+        self.approval_prompt = ApprovalPrompt(self); self.approval_prompt.setGeometry(self.rect())
+        self.approval_prompt.decided.connect(self.flow.decide)
 
     def _build_compare(self):
         _, box = self._page("Compare models")
@@ -1329,7 +1390,7 @@ class MainWindow(QMainWindow):
 
         A GGUF model with no llama.cpp runtime installed opens the install popup (unless `offer_runtime` is False, as
         for the launch default, which must not greet the person with a dialog)."""
-        if not path or self.engine.busy or self.training_active: return False
+        if not path or self.engine.busy or self.flow.waiting or self.training_active: return False
         if str(Path(path).resolve()) == self.engine.loaded_model and not reload: return True      # already loaded
         if backend_kind(path) == "gguf" and self.runtimes.resolve() is None:
             self.statusBar().showMessage(NO_RUNTIME)
@@ -1758,6 +1819,9 @@ class MainWindow(QMainWindow):
 
     def _display_chat(self):
         self.tools.select_chat(self.current_chat["id"])
+        self.agent_tools.select_chat(self.current_chat["id"])
+        self._tool_count_changed()
+        self.refresh_workspace_label()
         self._refresh_chats(); self._swap_draft()
         self._refresh_reply_marks()
         self.transcript.follow_end()                  # opening a chat shows its latest messages
@@ -1788,7 +1852,8 @@ class MainWindow(QMainWindow):
             messages = self.current_chat.get("messages", []) if self.current_chat else []
         for message in reversed(messages):
             if message.get("role") == "assistant" and message.get("prompt_tokens") is not None:
-                generated = (message.get("metrics") or {}).get("generated_tokens") or 0
+                metrics = message.get("metrics") or {}            # with tools, the window already holds all but the last answer
+                generated = metrics.get("last_generated_tokens", metrics.get("generated_tokens")) or 0
                 return message["prompt_tokens"] + generated, False, (message.get("dropped_messages") or 0) // 2, message.get("context_length") or 0
         context = completed_context(messages)
         return sum(len(str(m.get("content", ""))) for m in context) // 4, bool(context), 0, 0     # about four characters a token
@@ -1863,7 +1928,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "settings"): self._fit_generation_panel()          # the generation panel steps aside when the window is too narrow for it
-        for overlay in (self.home_overlay, getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None), getattr(self, "edit_prompt", None), getattr(self, "delete_prompt", None), getattr(self, "close_prompt", None)):
+        for overlay in (self.home_overlay, getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None), getattr(self, "edit_prompt", None), getattr(self, "delete_prompt", None), getattr(self, "close_prompt", None), getattr(self, "approval_prompt", None)):
             if overlay is not None: overlay.setGeometry(self.rect())
         if hasattr(self, "suggestion_row") and self._welcome_active: self._fill_suggestions()
 
@@ -1962,6 +2027,8 @@ class MainWindow(QMainWindow):
             else: self._new_chat(force=True)
         else: self._refresh_chats()
         self._collect_media()
+        if deleted.get("workspace") and (self.workspace_dir / folder_for(deleted)).is_dir():        # files are the person's: never deleted with the chat
+            self.statusBar().showMessage(f"Chat deleted. Its files are still in Workspace/{folder_for(deleted)}")
 
     # ---- the buttons under a message: Edit, Branch, Delete, Regenerate and Generate response (Copy is handled by the transcript itself) --
 
@@ -1983,6 +2050,7 @@ class MainWindow(QMainWindow):
         if message.get("role") not in ("user", "assistant") or message.get("status") == "generating": return
         previous = (message.get("content",""), message.get("edited"))
         message["content"], message["edited"] = text, True
+        for record in message.get("tools") or []: record["at"] = 0          # the places they happened are gone with the old words
         if any(c is chat for c in self.chats) and not self._save_chats():
             message["content"] = previous[0]
             if previous[1] is None: message.pop("edited", None)
@@ -2011,6 +2079,7 @@ class MainWindow(QMainWindow):
         duplicate["id"] = uuid.uuid4().hex
         duplicate["created_at"] = time.time()
         duplicate["title"] = self._suffixed_title(source.get("title", "Conversation"), "copy")
+        self._copy_workspace(source, duplicate)
         self.chats.insert(0, duplicate)
         if not self._save_chats():
             self.chats.pop(0); return
@@ -2026,6 +2095,8 @@ class MainWindow(QMainWindow):
             branch.update(temporary=True, title="Temporary chat")
         else:
             branch["title"] = self._branch_title(source.get("title","Conversation"))
+        self._copy_workspace(source, branch)
+        if not branch.get("temporary"):
             self.chats.insert(0, branch)
             if not self._save_chats():
                 self.chats.pop(0); return
@@ -2200,6 +2271,13 @@ class MainWindow(QMainWindow):
             values = self._shared_values(keys, model, settings, self.current_chat["messages"][:-2])
             prompt = shared_context.with_context(prompt, values)
         self.operation="chat"; self.reply_chat=self.current_chat
+        offered = self.agent_tools.enabled_keys
+        if backend_kind(model) != "gguf" or settings.get("speech", {}).get("mode") == "speak": offered = set()
+        prompt = tool_session.expand_history(prompt, replay=bool(offered))     # earlier tool use, as the model can take it
+        if offered:
+            prompt, settings = self.flow.start(model, prompt, settings, offered)
+            if offered & set(agent_tools.WORKSPACE): folder_for(self.current_chat); self.refresh_workspace_label()
+        else: self.flow.end()
         self._refresh_chats(); self._save_chats()
         self._show_page(0)
         self._show_chat_content()
@@ -2239,7 +2317,7 @@ class MainWindow(QMainWindow):
         self._run_reply(model, prompt, settings)
 
     def _start_compare(self):
-        if self.engine.busy or self.training_active: return
+        if self.engine.busy or self._busy or self.training_active: return
         prompt=self.compare_prompt.toPlainText().strip(); a=self.compare_a.currentData(); b=self.compare_b.currentData()
         if not prompt: return
         if not a or not b: self.statusBar().showMessage("Choose both models before comparing"); return
@@ -2284,12 +2362,14 @@ class MainWindow(QMainWindow):
         if message is not None:
             if message.get("thinking") and "thinking_seconds" not in message:
                 message["thinking_seconds"] = round(time.monotonic() - self._think_started, 1)   # the answer has started: thinking is over
+            if self.operation=="chat": text = self.flow.text_break(message, "content") + text
             message["content"]+=text; self._request_render()
 
     def _thinking_delta(self,text):
         message=self._active_message()
         if message is not None:
             if not message.get("thinking"): self._think_started = time.monotonic()
+            if self.operation=="chat": text = self.flow.text_break(message, "thinking") + text
             message["thinking"] = message.get("thinking","") + text; self._request_render()
 
     def _generation_started(self,event):
@@ -2305,12 +2385,16 @@ class MainWindow(QMainWindow):
         if self.operation=="load":                   # the only way a load finishes without `loaded` is that it was cancelled
             self.operation=None; self._loading_model=""; self._set_busy(False)
             self.statusBar().showMessage("Model load cancelled"); return
+        if self.operation=="chat":
+            event = self.flow.finished(event)          # an answer that asks for tools is not the end of the reply
+            if event is None: return
         message=self._active_message()
         if message is None: return
         reason=event.get("reason"); message["status"]="cancelled" if reason=="cancelled" else "complete"
         tokens=event.get("generated_tokens",0); elapsed=event.get("elapsed_seconds",0)
         speed=event.get("tokens_per_second") or (tokens/elapsed if elapsed>0 and tokens>0 else None)
         message["metrics"]={"generated_tokens":tokens,"elapsed_seconds":elapsed,"reason":reason,"tokens_per_second":speed}
+        if "last_generated_tokens" in event: message["metrics"]["last_generated_tokens"]=event["last_generated_tokens"]
         if message.get("thinking") and "thinking_seconds" not in message: message["thinking_seconds"]=round(time.monotonic()-self._think_started,1)
         if event.get("prompt_tokens") is not None and event.get("context_length"):
             message["prompt_tokens"]=event["prompt_tokens"]; message["context_length"]=event["context_length"]
@@ -2339,6 +2423,7 @@ class MainWindow(QMainWindow):
         if away is not None: self.statusBar().showMessage(f"{'Stopped replying' if reason=='cancelled' else 'Finished replying'} in \u201c{away.get('title') or 'Conversation'}\u201d")
 
     def _failed(self,error):
+        self.flow.end()
         message=self._active_message()
         if message is not None:
             message.pop("audio_pending", None); message.update(status="failed",note=error); self._render_active()
@@ -2347,7 +2432,9 @@ class MainWindow(QMainWindow):
         self.operation=None; self._loading_model=""; self._set_busy(False); self._engine_error=True; self._update_status(); self.statusBar().showMessage(error)
 
     def _stop(self):
-        self.compare_cancelled=True; self.engine.cancel()
+        self.compare_cancelled=True
+        if self.flow.waiting: self.flow.abort()            # nothing is generating: the reply is waiting on a popup
+        else: self.engine.cancel()
 
     def _save_comparison(self):
         self.export_compare.setEnabled(True)
@@ -2466,7 +2553,7 @@ class MainWindow(QMainWindow):
                                            "Stopped, but its saved checkpoint is gone, so this run cannot be resumed.")
             elif status.get("status")=="complete": self.train_message.setText("Training complete. Refresh the model list to chat with the saved model.")
             if active != self.training_active:
-                self.training_active=active; self._set_busy(self.engine.busy)
+                self.training_active=active; self._set_busy(self.engine.busy or self.flow.waiting)
                 if not active: self.refresh_models()
                 self._refresh_runs()
             self.train_stop.setEnabled(active and not (self.training_dir/"stop.request").exists())
@@ -2573,6 +2660,7 @@ class MainWindow(QMainWindow):
         self.updater.shutdown()
         self.downloads_page.pause_active("Stopped when the app closed. Resume continues from where it left off.")
         self._close_confirmed = False
+        self.flow.end()
         if self.operation:
             message=self._active_message()
             if message is not None: message.update(status="cancelled",note="Stopped when the application closed")
