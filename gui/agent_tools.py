@@ -15,9 +15,12 @@ from .workspace import Change, Workspace, WorkspaceError
 # key -> (title, what the switch says). The key is also the function name the model calls.
 WORKSPACE = {
     "list_files": ("List files", "See what is in this chat's folder"),
+    "search_files": ("Search files", "Find text in file names and contents"),
     "read_file": ("Read files", "Open text files in this chat's folder"),
-    "create_file": ("Create files", "Add new text files. You approve each one"),
-    "edit_file": ("Edit files", "Change existing files. You approve each edit"),
+    "create_folder": ("Create folders", "Add new folders"),
+    "create_file": ("Create files", "Add new text files"),
+    "edit_file": ("Edit files", "Change existing files"),
+    "rename_file": ("Rename files", "Rename or move files within the folder"),
 }
 UTILITIES = {
     "calculate": ("Calculator", "Exact arithmetic and math functions"),
@@ -28,11 +31,16 @@ UTILITIES = {
     "format_json": ("JSON formatter", "Validate, format or minify JSON"),
     "search_text": ("Text search", "Find words and phrases, with line numbers"),
     "analyze_csv": ("CSV analysis", "Column totals, averages and groups"),
+    "rename_chat": ("Rename chat", "Let the model name this chat and its folder"),
 }
-WRITES = ("create_file", "edit_file")
+WRITES = ("create_folder", "create_file", "edit_file", "rename_file")
 TAKES_TEXT = ("count_text", "format_json", "search_text", "analyze_csv")      # these can also open a file, when Read files is on
 READ_CHARS = 12_000                 # one read_file answer; longer files are read in parts
 RESULT_CHARS = 16_000               # any answer
+TITLE_CHARS = 60
+# Sent with the message while the chat still has the name the app gave it.
+NAMING_NOTE = ("[Instruction from the app]\nThis chat has no name yet. Call rename_chat once with a short title (2 to 6 words) "
+               "for what it is about, then answer the message below. Do not mention this instruction.\n[/Instruction]\n\n")
 
 
 def _function(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -52,14 +60,26 @@ _PATH = _string("File path relative to the workspace, such as notes.md or site/i
 def _definition(name: str, can_read: bool) -> dict:
     if name == "list_files":
         return _function(name, "List the files in this chat's workspace folder.", {}, [])
+    if name == "search_files":
+        return _function(name, "Search every text file in the workspace, and the file names, for a word or phrase.",
+                         {"query": _string("Plain text to look for"), "case_sensitive": _boolean("Match capitals exactly")}, ["query"])
+    if name == "create_folder":
+        return _function(name, "Create a folder in the workspace. create_file already makes the folders it needs.",
+                         {"path": _string("Folder path relative to the workspace, such as site/images")}, ["path"])
+    if name == "rename_file":
+        return _function(name, "Rename or move a workspace file. It cannot replace an existing file.",
+                         {"path": _PATH, "new_path": _string("The new path relative to the workspace")}, ["path", "new_path"])
+    if name == "rename_chat":
+        return _function(name, "Give this conversation a new name. Its workspace folder is renamed to match.",
+                         {"title": _string("A short title, 2 to 6 words")}, ["title"])
     if name == "read_file":
         return _function(name, "Read a text file from the workspace. Long files come in parts.",
                          {"path": _PATH, "start_line": _integer("First line to return, starting at 1")}, ["path"])
     if name == "create_file":
-        return _function(name, "Create a new text file in the workspace. It cannot replace an existing file. The user must approve it.",
+        return _function(name, "Create a new text file in the workspace. It cannot replace an existing file.",
                          {"path": _PATH, "content": _string("The complete text of the file")}, ["path", "content"])
     if name == "edit_file":
-        return _function(name, "Change an existing workspace file by replacing one passage with another. The user must approve it.",
+        return _function(name, "Change an existing workspace file by replacing one passage with another.",
                          {"path": _PATH, "old_text": _string("Text copied exactly from the file. It must appear only once."),
                           "new_text": _string("The text to put there instead")}, ["path", "old_text", "new_text"])
     if name == "calculate":
@@ -124,6 +144,13 @@ def parse_arguments(raw: str) -> dict:
     return arguments
 
 
+def clean_title(value) -> str:
+    """A chat name from a model: one line, no control or text-reordering characters, no wrapping quotes."""
+    text = "".join(c for c in " ".join(str(value or "").split()) if c.isprintable()).strip(" \"'`*#\u201c\u201d\u2018\u2019")
+    if not text: raise ToolError("Give a 'title' of a few words.")
+    return text if len(text) <= TITLE_CHARS else text[:TITLE_CHARS].rstrip()
+
+
 def _need(arguments: dict, name: str, kind=str):
     value = arguments.get(name)
     if not isinstance(value, kind): raise ToolError(f"'{name}' is required.")
@@ -142,8 +169,9 @@ def _source(arguments: dict, enabled, workspace) -> str:
     return text
 
 
-def prepare(name: str, raw_arguments: str, enabled, workspace) -> Outcome:
+def prepare(name: str, raw_arguments: str, enabled, workspace, rename=None) -> Outcome:
     """Run one call. ``workspace`` is a function returning this chat's Workspace, called only if a file is needed.
+    ``rename`` renames the chat and returns anything the model should also be told.
 
     Never raises: whatever goes wrong becomes an answer the model can read and react to.
     """
@@ -154,9 +182,22 @@ def prepare(name: str, raw_arguments: str, enabled, workspace) -> Outcome:
         return Outcome(f"{title} is turned off", f"Error: the user has not turned on '{name}'.", "error")
     try:
         arguments = parse_arguments(raw_arguments)
+        if name == "rename_chat":
+            if rename is None: raise ToolError("This chat cannot be renamed.")
+            title = clean_title(arguments.get("title"))
+            problem = rename(title)
+            return Outcome(f"Renamed chat to \u201c{_short(title)}\u201d",
+                           f"The chat is now called \"{title}\". {problem + ' ' if problem else ''}Now answer the user's message.")
+        if name == "search_files":
+            query = arguments.get("query")
+            found, more = workspace().search(query, arguments.get("case_sensitive", False))
+            body = "\n".join(found) or "No matches."
+            return Outcome(f"Searched files for \u201c{_short(query, 30)}\u201d", _clip(body + ("\n(Stopped early; there may be more.)" if more else "")))
         if name == "list_files":
-            files, more = workspace().list_files()
-            body = "\n".join(f"{path} ({size:,} bytes)" for path, size in files) or "The workspace is empty."
+            files, folders, more = workspace().scan()
+            empty = [f"{folder}/ (empty folder)" for folder in folders if not any(path.startswith(folder + "/") for path, _ in files)
+                     and not any(other.startswith(folder + "/") for other in folders)]
+            body = "\n".join([f"{path} ({size:,} bytes)" for path, size in files] + empty) or "The workspace is empty."
             return Outcome(f"Listed {len(files)} file{'s' if len(files) != 1 else ''}", _clip(body + ("\n(More files not shown.)" if more else "")))
         if name == "read_file":
             path, start = _need(arguments, "path"), utilities._whole(arguments.get("start_line", 1), "start_line")
@@ -175,9 +216,10 @@ def prepare(name: str, raw_arguments: str, enabled, workspace) -> Outcome:
         if name in WRITES:
             path = _need(arguments, "path")
             if name == "create_file": change = workspace().plan_create(path, arguments.get("content"))
-            else: change = workspace().plan_edit(path, arguments.get("old_text"), arguments.get("new_text"))
-            verb = "Create" if name == "create_file" else "Edit"
-            return Outcome(f"{verb} {change.path}", status="approval", change=change)
+            elif name == "edit_file": change = workspace().plan_edit(path, arguments.get("old_text"), arguments.get("new_text"))
+            elif name == "create_folder": change = workspace().plan_folder(path)
+            else: change = workspace().plan_rename(path, _need(arguments, "new_path"))
+            return Outcome(describe(change), status="approval", change=change)
         if name == "calculate":
             result = utilities.calculate(arguments.get("expression"))
             return Outcome(f"Calculated {_short(result)}", result)
@@ -207,9 +249,19 @@ def prepare(name: str, raw_arguments: str, enabled, workspace) -> Outcome:
         return Outcome(f"{title} failed", f"Error: the tool could not run ({type(error).__name__}).", "error")
 
 
+def describe(change: Change) -> str:
+    """"edit notes.md", "rename a.txt to b.txt": the change in words, for labels."""
+    if change.kind == "rename": return f"rename {change.path} to {change.new_path}"
+    return f"{'create folder' if change.kind == 'folder' else change.kind} {change.path}"
+
+
 def apply(change: Change, workspace: Workspace) -> Outcome:
     """Make a change the person approved."""
     try: workspace.apply(change)
-    except WorkspaceError as error: return Outcome(f"Could not {change.kind} {change.path}", f"Error: {error}", "error")
-    done = "Created" if change.kind == "create" else "Edited"
-    return Outcome(f"{done} {change.path}", f"{done} {change.path} ({len(change.after):,} bytes).")
+    except WorkspaceError as error: return Outcome(f"Could not {describe(change)}", f"Error: {error}", "error")
+    if change.kind == "rename": done, result = f"Renamed {change.path} to {change.new_path}", ""
+    elif change.kind == "folder": done, result = f"Created folder {change.path}", ""
+    else:
+        done = f"{'Created' if change.kind == 'create' else 'Edited'} {change.path}"
+        result = f"{done} ({len(change.after):,} bytes)."
+    return Outcome(done, result or done + ".")

@@ -1,13 +1,14 @@
 """Runs the tool calls of the reply being written, inside the window: between one answer from the model and the next.
 
 The window owns the chats and the engine. This owns what happens when an answer ends in tool calls: run them, stop at
-each file write until the person decides, then ask the model to carry on.
+each workspace change until the person decides (unless they chose to always approve), then ask the model to carry on.
 """
 from __future__ import annotations
 
 from PySide6.QtCore import QObject
 
 from . import agent_tools, tool_session
+from .storage import is_unnamed
 from .workspace import Workspace, folder_for
 
 
@@ -27,15 +28,18 @@ class ToolFlow(QObject):
 
     @property
     def waiting(self) -> bool:
-        """A file write is on screen for the person to decide; the engine is idle meanwhile."""
+        """A workspace change is on screen for the person to decide; the engine is idle meanwhile."""
         return self._waiting is not None
 
     def start(self, model: str, prompt: list, settings: dict, enabled: set[str]) -> tuple[list, dict]:
         """Begin a reply that may use ``enabled`` tools; returns what to send first."""
         self.end()
         self._model = model
-        self.session = tool_session.ToolSession(prompt, settings, agent_tools.definitions(enabled), enabled)
-        return self.session.prompt, self.session.request_settings()
+        chat, panel = self.window.reply_chat, self.window.agent_tools
+        self.session = tool_session.ToolSession(
+            prompt, settings, agent_tools.definitions(enabled), enabled, limit=panel.limit,
+            auto_approve=panel.auto_approves(chat["id"]), naming="rename_chat" in enabled and is_unnamed(chat))
+        return list(self.session.prompt), self.session.request_settings()
 
     def end(self):
         """Forget the exchange. Anything still waiting is marked as not run."""
@@ -95,14 +99,19 @@ class ToolFlow(QObject):
         session = self.session
         while self._next < len(self._records):
             record = self._records[self._next]
-            if session.exhausted:
+            free = record["name"] == "rename_chat" and session.free_naming
+            if session.exhausted and not free:
                 record.update(status="error", label="Tool limit reached",
                               result="Not run: this reply has used all its tool calls. Answer with what you have.")
                 self._next += 1
                 continue
-            session.calls += 1
-            outcome = agent_tools.prepare(record["name"], record["arguments"], self._allowed(), self._workspace)
+            outcome = agent_tools.prepare(record["name"], record["arguments"], self._allowed(), self._workspace, self._rename)
+            if free and outcome.status == "ok": session.named()
+            else: session.calls += 1
             record["label"] = outcome.label
+            if outcome.status == "approval" and self._approves_itself():
+                outcome = self._apply(outcome.change)
+                record["label"] = outcome.label
             if outcome.status == "approval":
                 self._waiting = outcome.change
                 chat = self.window.reply_chat
@@ -115,6 +124,18 @@ class ToolFlow(QObject):
             self._next += 1
         self._carry_on()
 
+    def _approves_itself(self) -> bool:
+        """"Always approve" was chosen when the reply began and still is: switching back to asking takes effect at once."""
+        return self.session.auto_approve and self.window.agent_tools.auto_approves(self.window.reply_chat["id"])
+
+    def _apply(self, change):
+        outcome = agent_tools.apply(change, self._workspace())
+        self.window.refresh_workspace_label()
+        return outcome
+
+    def _rename(self, title: str) -> str:
+        return self.window._set_chat_title(self.window.reply_chat, title)
+
     def decide(self, choice: str):
         """The person's answer to the write on screen."""
         if self.session is None or self._waiting is None: return
@@ -123,11 +144,10 @@ class ToolFlow(QObject):
         change, self._waiting = self._waiting, None
         record = self._records[self._next]
         if choice == "approve" and record["name"] in self._allowed():
-            outcome = agent_tools.apply(change, self._workspace())
+            outcome = self._apply(change)
             record.update(status=outcome.status, result=outcome.result, label=outcome.label)
-            self.window.refresh_workspace_label()
         else:
-            record.update(status="declined", result=tool_session.DECLINED, label=f"Declined: {change.kind} {change.path}")
+            record.update(status="declined", result=tool_session.DECLINED, label=f"Declined: {agent_tools.describe(change)}")
         self._next += 1
         self._advance()
 
@@ -139,7 +159,7 @@ class ToolFlow(QObject):
         self._break_text = self._break_thinking = True
         self.window._save_chats()
         self.window._render_active()
-        self.window.engine.generate(self._model, session.prompt, session.request_settings())
+        self.window.engine.generate(self._model, list(session.prompt), session.request_settings())
 
     def abort(self):
         """Stop while the engine is idle, waiting for the person: end the reply here."""

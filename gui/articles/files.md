@@ -15,7 +15,7 @@ The first launch suggests a single **TranceLLM** folder beside the portable prog
 
 - **Models** holds downloaded and trained models. **Configs** and **Datasets** hold training configurations and text.
 - **Chats** contains history, attachments and comparisons. **Training** holds run records and logs.
-- **Runtimes** contains inference engines. **Settings** stores preferences and the home marker. **Workspace** has one folder per chat for the files a model creates with the [Workspace tools](article://chat); deleting a chat leaves its folder in place. **Presets** is reserved for presets.
+- **Runtimes** contains inference engines. **Settings** stores preferences and the home marker. **Workspace** has one folder per chat for the files a model creates with the [Workspace tools](article://chat); renaming a chat renames its folder, and deleting a chat leaves the folder in place. **Presets** is reserved for presets.
 
 Use **Back up home** to make a dated copy, including models and runtimes. External model folders stay in place. To use a backup or switch homes, choose **Change home → Use existing home**, then open the app again. Switching leaves your previous home untouched.
 

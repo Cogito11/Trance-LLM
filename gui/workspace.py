@@ -17,6 +17,9 @@ import tempfile
 MAX_READ_BYTES = 1 << 20            # the largest file a model (or a utility) can open
 MAX_WRITE_BYTES = 256 * 1024        # the largest file a model can create or leave behind
 MAX_FILES = 200                     # a chat's folder stops growing here
+MAX_FOLDERS = 100
+MAX_SEARCH_BYTES = 20 << 20         # how much one search reads before it gives up
+MAX_SEARCH_MATCHES = 60
 MAX_DEPTH = 6
 MAX_COPY_BYTES = 100 << 20          # what a branched or duplicated chat takes with it
 
@@ -51,6 +54,22 @@ def folder_for(chat: dict) -> str:
     return name
 
 
+def rename_folder(base: Path, chat: dict, title: str) -> None:
+    """Rename a chat's folder to match a new title, keeping the part that identifies the chat.
+
+    Call this while ``chat`` still has its old title. A folder that does not exist yet just gets the new name. If the
+    folder cannot be renamed (open in another program, say) this raises and the chat keeps the old folder name.
+    """
+    old, new = folder_for(chat), folder_name(title, chat.get("id", ""))
+    if old == new: return
+    source, target = Path(base) / old, Path(base) / new
+    if source.is_dir() and not _is_link(source):
+        if os.path.lexists(target): raise WorkspaceError(f"A folder named {new} already exists.")
+        try: os.rename(source, target)
+        except OSError as error: raise WorkspaceError(f"Could not rename the folder: {error.strerror or error}") from error
+    chat["workspace"] = new
+
+
 def _parts(relative) -> list[str]:
     if not isinstance(relative, str) or not relative.strip():
         raise WorkspaceError("Give a file path, such as notes.md or site/index.html.")
@@ -76,11 +95,12 @@ def _is_link(path: Path) -> bool:
 
 @dataclass(frozen=True)
 class Change:
-    """A file write that has been checked but not made: what the person is asked to approve."""
-    kind: str                   # "create" or "edit"
+    """A change that has been checked but not made: what the person is asked to approve."""
+    kind: str                   # "create", "edit", "folder" or "rename"
     path: str                   # relative, with forward slashes
     before: bytes | None
     after: bytes
+    new_path: str = ""          # where "rename" puts the file
 
     @property
     def before_text(self) -> str:
@@ -133,23 +153,53 @@ class Workspace:
         except UnicodeDecodeError: raise WorkspaceError(f"'{shown}' is not UTF-8 text.") from None
         return data
 
-    def list_files(self) -> tuple[list[tuple[str, int]], bool]:
-        """(relative path, bytes) for the files in the folder, and whether there were more than the limit."""
+    def scan(self) -> tuple[list[tuple[str, int]], list[str], bool]:
+        """(files as (relative path, bytes), folders, whether there was more than the limit of either). Links are left out."""
         if _is_link(self.root): raise WorkspaceError("This chat's workspace folder is a link, so it cannot be used.")
-        found, pending = [], [(self.root, "")]
+        files, folders, truncated, pending = [], [], False, [(self.root, "")]
         while pending:
             directory, prefix = pending.pop(0)
-            try: entries = sorted(os.scandir(directory), key=lambda e: e.name.casefold())
+            try:
+                with os.scandir(directory) as found: entries = sorted(found, key=lambda e: e.name.casefold())
             except FileNotFoundError: continue
             except OSError as error: raise WorkspaceError(f"Could not list the workspace: {error.strerror or error}") from error
             for entry in entries:
                 if _is_link(Path(entry.path)): continue
                 if entry.is_dir(follow_symlinks=False):
+                    if len(folders) >= MAX_FOLDERS: truncated = True; continue
+                    folders.append(prefix + entry.name)
                     if prefix.count("/") < MAX_DEPTH - 1: pending.append((Path(entry.path), f"{prefix}{entry.name}/"))
                 elif entry.is_file(follow_symlinks=False):
-                    if len(found) >= MAX_FILES: return found, True
-                    found.append((prefix + entry.name, entry.stat(follow_symlinks=False).st_size))
-        return found, False
+                    if len(files) >= MAX_FILES: truncated = True; continue
+                    files.append((prefix + entry.name, entry.stat(follow_symlinks=False).st_size))
+        return files, folders, truncated
+
+    def list_files(self) -> tuple[list[tuple[str, int]], bool]:
+        files, _folders, truncated = self.scan()
+        return files, truncated
+
+    def search(self, query, case_sensitive: bool = False) -> tuple[list[str], bool]:
+        """Lines and file names that contain ``query`` as plain text, and whether the search stopped early.
+        Files that cannot be read as text (binary, too large, linked) are passed over."""
+        if not isinstance(query, str) or not query.strip(): raise WorkspaceError("Give the 'query' to search for.")
+        fold = (lambda text: text) if case_sensitive is True else str.casefold
+        needle, found, read = fold(query), [], 0
+        files, truncated = self.list_files()
+        for relative, size in files:
+            if needle in fold(relative): found.append(f"{relative} (file name)")
+            if size <= MAX_READ_BYTES:
+                read += size
+                if read > MAX_SEARCH_BYTES: return found[:MAX_SEARCH_MATCHES], True
+                try: text = self._read_bytes(self.root / relative, relative).decode("utf-8-sig")
+                except WorkspaceError: continue
+                for number, line in enumerate(text.split("\n"), 1):
+                    at = fold(line).find(needle)
+                    if at < 0: continue
+                    start = max(0, at - 80)
+                    found.append(f"{relative}:{number}: {'\u2026' if start else ''}{line[start:start + 200].rstrip()}")
+                    if len(found) > MAX_SEARCH_MATCHES: break
+            if len(found) > MAX_SEARCH_MATCHES: return found[:MAX_SEARCH_MATCHES], True
+        return found, truncated
 
     def read(self, relative) -> str:
         path, shown = self._locate(relative)
@@ -188,10 +238,42 @@ class Workspace:
         if before.startswith(b"\xef\xbb\xbf"): after = b"\xef\xbb\xbf" + after
         return Change("edit", shown, before, after)
 
+    def plan_folder(self, relative) -> Change:
+        path, shown = self._locate(relative)
+        if os.path.lexists(path): raise WorkspaceError(f"'{shown}' already exists.")
+        if len(self.scan()[1]) + len(shown.split("/")) > MAX_FOLDERS:
+            raise WorkspaceError(f"This workspace already holds {MAX_FOLDERS} folders.")
+        return Change("folder", shown, None, b"")
+
+    def plan_rename(self, relative, new_relative) -> Change:
+        """Rename or move one file within the workspace, never onto another."""
+        source, shown = self._locate(relative)
+        target, new_shown = self._locate(new_relative)
+        try: info = os.lstat(source)
+        except OSError: raise WorkspaceError(f"There is no file named '{shown}' in the workspace.") from None
+        if not stat.S_ISREG(info.st_mode): raise WorkspaceError(f"'{shown}' is not a file. Only files can be renamed.")
+        if info.st_nlink > 1: raise WorkspaceError("Linked files cannot be renamed.")
+        if shown == new_shown: raise WorkspaceError("The new name is the same as the old one.")
+        # "Notes.md" to "notes.md" finds itself already there on Windows and macOS; that is a rename, not an overwrite.
+        same = shown.casefold() == new_shown.casefold() and target.exists() and os.path.samefile(source, target)
+        if os.path.lexists(target) and not same: raise WorkspaceError(f"'{new_shown}' already exists. Choose another name.")
+        return Change("rename", shown, None, b"", new_shown)
+
     def apply(self, change: Change) -> None:
         """Make an approved change. Everything is checked again: time has passed since it was planned."""
         path, shown = self._locate(change.path)
         try:
+            if change.kind == "folder":
+                self.plan_folder(change.path)
+                path.mkdir(parents=True)
+                return
+            if change.kind == "rename":
+                self.plan_rename(change.path, change.new_path)          # still a file, and nothing has taken the new name
+                target = self._locate(change.new_path)[0]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                self._locate(change.new_path)
+                os.rename(path, target)
+                return
             if change.kind == "create":
                 path.parent.mkdir(parents=True, exist_ok=True)
                 self._locate(change.path)
@@ -216,10 +298,11 @@ class Workspace:
 
     def copy_to(self, other: "Workspace") -> None:
         """Give a branched or duplicated chat its own copy of these files."""
-        files, truncated = self.list_files()
-        if not files: return
+        files, folders, truncated = self.scan()
+        if not files and not folders: return
         if truncated or sum(size for _, size in files) > MAX_COPY_BYTES:
             raise WorkspaceError("The workspace is too large to copy.")
+        for relative in folders: (other.root / relative).mkdir(parents=True, exist_ok=True)
         for relative, _size in files:
             source, target = self.root / relative, other.root / relative
             if os.lstat(source).st_nlink > 1: continue             # a hard link reads as refused here, so it must not turn into a plain copy

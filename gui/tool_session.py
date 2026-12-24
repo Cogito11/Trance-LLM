@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import uuid
 
-MAX_CALLS = 8                   # tool calls one message of yours can set off
+from .agent_tools import NAMING_NOTE
+
+DEFAULT_LIMIT, LIMIT_RANGE = 10, (1, 20)     # tool calls one message of yours can set off; the person picks
 MAX_ARGUMENT_CHARS = 1 << 20
 HISTORY_CHARS = 2_000           # how much of an old result or argument later prompts carry
 DECLINED = "The user declined this request. Do not try it again unless they ask."
@@ -48,6 +50,14 @@ def call_message(text: str, records: list[dict], *, reasoning: str = "", limit: 
     return messages
 
 
+def _with_note(turn: dict, note: str) -> dict:
+    """The turn with ``note`` in front of its words; pictures, if any, stay where they are."""
+    content = turn.get("content", "")
+    if isinstance(content, list): content = [{"type": "text", "text": note.rstrip()}, *content]
+    else: content = note + content
+    return {**turn, "content": content}
+
+
 def expand_history(prompt: list[dict], replay: bool) -> list[dict]:
     """Turn the ``tools`` records that `storage.completed_context` leaves on assistant turns into real tool messages,
     or, when no tools are offered this time (or the model cannot take them), drop them."""
@@ -72,10 +82,18 @@ def expand_history(prompt: list[dict], replay: bool) -> list[dict]:
 
 
 class ToolSession:
-    def __init__(self, prompt: list[dict], settings: dict, definitions: list[dict], enabled: set[str]):
+    def __init__(self, prompt: list[dict], settings: dict, definitions: list[dict], enabled: set[str], *,
+                 limit: int = DEFAULT_LIMIT, auto_approve: bool = False, naming: bool = False):
         self.prompt = list(prompt)
         self.settings = dict(settings)
         self.definitions, self.enabled = definitions, set(enabled)
+        self.limit, self.auto_approve = limit, auto_approve
+        # While the chat has no name, the last message carries a note asking for one. Naming it then is not counted
+        # against the limit, so a low limit still leaves the calls for what was asked.
+        self.unnoted = None
+        if naming:
+            self.unnoted = (len(self.prompt) - 1, self.prompt[-1])
+            self.prompt[-1] = _with_note(self.prompt[-1], NAMING_NOTE)
         self.calls = 0                      # how many the model has made
         self.rounds = 0
         self.generated_tokens = 0
@@ -84,7 +102,17 @@ class ToolSession:
 
     @property
     def exhausted(self) -> bool:
-        return self.calls >= MAX_CALLS
+        return self.calls >= self.limit
+
+    @property
+    def free_naming(self) -> bool:
+        return self.unnoted is not None
+
+    def named(self) -> None:
+        """The chat has its name: take the note back out, and count any further renaming like other calls."""
+        if self.unnoted is None: return
+        index, original = self.unnoted
+        self.prompt[index], self.unnoted = original, None
 
     def request_settings(self) -> dict:
         """What the next request is sent with. After the last allowed call the model is told to answer in words."""
@@ -106,7 +134,7 @@ class ToolSession:
         """New records for the calls the model just made."""
         self.rounds += 1
         records = []
-        for call in calls[:MAX_CALLS * 2]:          # our own ids, not the server's: the chat may carry on with a model that is stricter about them
+        for call in calls[:self.limit * 2 + 1]:     # our own ids, not the server's: the chat may carry on with a model that is stricter about them
             records.append({"id": new_id(), "name": str(call.get("name", ""))[:80], "arguments": str(call.get("arguments", ""))[:MAX_ARGUMENT_CHARS],
                             "result": "", "status": "pending", "label": "", "round": self.rounds, "at": at})
         return records

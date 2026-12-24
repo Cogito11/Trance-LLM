@@ -1,6 +1,7 @@
-"""The popup that shows a file a model wants to write, before it is written.
+"""The popup that shows a change a model wants to make to the workspace, before it is made.
 
-A new file is shown whole; an edit as the lines it removes and adds. The window applies the change; this only asks.
+A new file is shown whole; an edit as the lines it removes and adds; a rename or a new folder by name. The window
+applies the change; this only asks.
 """
 from __future__ import annotations
 
@@ -16,8 +17,10 @@ from .workspace import Change
 
 
 def change_preview(change: Change) -> str:
-    """The whole new file, or a unified diff of an edit."""
+    """The whole new file, a unified diff of an edit, or the names a rename or new folder involves."""
     if change.kind == "create": return change.after_text
+    if change.kind == "folder": return f"New folder: {change.path}/"
+    if change.kind == "rename": return f"From: {change.path}\nTo:   {change.new_path}"
     lines = difflib.unified_diff(change.before_text.split("\n"), change.after_text.split("\n"), "before", "after", n=3, lineterm="")
     return "\n".join(lines) or "Only the line endings change."
 
@@ -62,13 +65,15 @@ class ApprovalPrompt(ModalOverlay):
         box.addLayout(row)
 
     def ask(self, change: Change, *, chat_title: str, folder: str, temporary: bool):
-        creating = change.kind == "create"
-        self.title.setText("Create this file?" if creating else "Edit this file?")
-        self.summary.setText(f"The model in \u201c{chat_title}\u201d wants to {'create' if creating else 'change'} {change.path}")
+        heading, wants = {"create": ("Create this file?", f"create {change.path}"), "edit": ("Edit this file?", f"change {change.path}"),
+                          "folder": ("Create this folder?", f"create the folder {change.path}"),
+                          "rename": ("Rename this file?", f"rename {change.path} to {change.new_path}")}[change.kind]
+        self.title.setText(heading)
+        self.summary.setText(f"The model in \u201c{chat_title}\u201d wants to {wants}")
         where = f"In Workspace/{folder}. "
-        self.note.setText(where + ("This temporary chat is not saved, but the file stays on disk." if temporary else
-                                   "Nothing is written until you approve."))
-        self.highlighter.active = not creating
+        self.note.setText(where + ("This temporary chat is not saved, but its files stay on disk." if temporary else
+                                   "Nothing changes until you approve."))
+        self.highlighter.active = change.kind == "edit"
         self.preview.setPlainText(change_preview(change))
         self.open()
         self.preview.setFocus()             # not a button: a key already on its way into the message box must not approve anything

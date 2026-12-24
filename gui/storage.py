@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import struct
 import tempfile
 import time
@@ -100,6 +101,15 @@ def new_chat(model: str = "") -> dict:
 
 def _image_names(message: dict) -> list[str]:
     return [i["file"] for i in message.get("images") or [] if isinstance(i, dict) and isinstance(i.get("file"), str)]
+
+
+def is_unnamed(chat: dict) -> bool:
+    """Whether a chat still has the name the app gave it: nobody, person or model, has named it."""
+    if chat.get("named"): return False
+    title = re.sub(r" \((?:copy|branch)(?: \d+)?\)$", "", str(chat.get("title", "")))
+    if title in ("", "New conversation", "Temporary chat", "Picture chat", "Conversation"): return True
+    first = next((m.get("content", "") for m in chat.get("messages", []) if m.get("role") == "user"), "")
+    return title == " ".join(str(first).split())[:45]           # chats from before names were marked
 
 
 def completed_context(messages: list[dict]) -> list[dict]:

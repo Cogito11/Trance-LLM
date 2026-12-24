@@ -8,9 +8,9 @@ import unittest
 
 from gui import agent_tools, tool_session, utilities
 from gui.backends.openai_stream import build_payload
-from gui.storage import completed_context, prompt_messages
+from gui.storage import completed_context, is_unnamed, prompt_messages
 from gui.utilities import ToolError
-from gui.workspace import MAX_WRITE_BYTES, Workspace, WorkspaceError, folder_for, folder_name
+from gui.workspace import MAX_FOLDERS, MAX_WRITE_BYTES, Workspace, WorkspaceError, folder_for, folder_name, rename_folder
 
 EVERY = set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES)
 
@@ -38,7 +38,8 @@ class BoundaryTests(WorkspaceCase):
     def test_paths_that_leave_or_mislead_are_refused_for_every_operation(self):
         for bad in self.BAD:
             with self.subTest(path=bad):
-                for attempt in (lambda: self.ws.read(bad), lambda: self.ws.plan_create(bad, "x"), lambda: self.ws.plan_edit(bad, "private", "y")):
+                for attempt in (lambda: self.ws.read(bad), lambda: self.ws.plan_create(bad, "x"), lambda: self.ws.plan_edit(bad, "private", "y"),
+                                lambda: self.ws.plan_folder(bad), lambda: self.ws.plan_rename(bad, "ok.txt"), lambda: self.ws.plan_rename("ok.txt", bad)):
                     with self.assertRaises(WorkspaceError):
                         attempt()
         self.assertEqual(self.outside.read_text(), "private")
@@ -170,6 +171,106 @@ class FileTests(WorkspaceCase):
         self.assertEqual(other.read("site/index.html"), "<h2>")
 
 
+class OrganizeTests(WorkspaceCase):
+    def test_search_covers_names_and_contents_and_skips_what_it_cannot_read(self):
+        self.make("notes/Plan.md", "alpha\nBuy MILK today\n" + "x" * 500 + "milk")
+        self.make("milk.txt", "nothing")
+        (self.ws.root / "bin").write_bytes(b"milk\0")
+        if os.name != "nt":
+            (self.ws.root / "link.txt").symlink_to(self.outside)
+            os.link(self.outside, self.ws.root / "hard.txt")
+        found, more = self.ws.search("milk")
+        self.assertFalse(more)
+        self.assertEqual([line.split(": ")[0] for line in found], ["milk.txt (file name)", "notes/Plan.md:2", "notes/Plan.md:3"])
+        self.assertLess(len(found[-1]), 240)
+        self.assertEqual(self.ws.search("private")[0], [])
+        self.assertEqual(self.ws.search("milk", True)[0][-1].split(":")[0], "notes/Plan.md")
+        self.make("many.txt", "milk\n" * 500)
+        found, more = self.ws.search("milk")
+        self.assertTrue(more)
+        self.assertEqual(len(found), 60)
+        with self.assertRaises(WorkspaceError):
+            self.ws.search("  ")
+
+    def test_folders_are_listed_and_copied_even_when_empty(self):
+        self.ws.apply(self.ws.plan_folder("a/b"))
+        self.make("c/d.txt", "x")
+        self.assertEqual(self.ws.scan()[1], ["a", "c", "a/b"])
+        listing = agent_tools.prepare("list_files", "{}", EVERY, lambda: self.ws).result
+        self.assertEqual(listing, "c/d.txt (1 bytes)\na/b/ (empty folder)")
+        other = Workspace(self.base, "copy-99999999")
+        self.ws.copy_to(other)
+        self.assertTrue((other.root / "a" / "b").is_dir())
+        for taken in ("a", "c/d.txt", "c/d.txt/e"):
+            with self.assertRaises(WorkspaceError):
+                self.ws.plan_folder(taken)
+        for n in range(MAX_FOLDERS - 3):
+            (self.ws.root / f"f{n}").mkdir()
+        with self.assertRaisesRegex(WorkspaceError, "folders"):
+            self.ws.plan_folder("one-more")
+
+    def test_renaming_moves_a_file_but_never_onto_another(self):
+        self.make("a.txt", "A")
+        self.make("b.txt", "B")
+        for old, new in (("a.txt", "b.txt"), ("a.txt", "a.txt"), ("missing", "c"), ("a.txt", "b.txt/c")):
+            with self.subTest(old=old, new=new), self.assertRaises(WorkspaceError):
+                self.ws.plan_rename(old, new)
+        waiting = self.ws.plan_rename("a.txt", "sub/c.txt")
+        self.make("sub/c.txt", "came first")
+        with self.assertRaisesRegex(WorkspaceError, "already exists"):
+            self.ws.apply(waiting)
+        self.assertEqual((self.ws.read("a.txt"), self.ws.read("sub/c.txt")), ("A", "came first"))
+        self.ws.apply(self.ws.plan_rename("a.txt", "deep/er/A.txt"))
+        self.ws.apply(self.ws.plan_rename("deep/er/A.txt", "deep/er/a.txt"))            # only the capitals change
+        self.assertEqual(self.ws.read("deep/er/a.txt"), "A")
+        with self.assertRaisesRegex(WorkspaceError, "Only files"):
+            self.ws.plan_rename("deep", "shallow")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra rights on Windows")
+    def test_links_cannot_be_renamed_or_used_as_a_destination(self):
+        self.make("a.txt", "A")
+        (self.ws.root / "out").symlink_to(self.top, target_is_directory=True)
+        (self.ws.root / "link.txt").symlink_to(self.outside)
+        os.link(self.outside, self.ws.root / "hard.txt")
+        for old, new in (("a.txt", "out/a.txt"), ("out/secret.txt", "got.txt"), ("link.txt", "got.txt"), ("hard.txt", "got.txt"), ("a.txt", "link.txt")):
+            with self.subTest(old=old, new=new), self.assertRaises(WorkspaceError):
+                self.ws.plan_rename(old, new)
+        with self.assertRaises(WorkspaceError):
+            self.ws.plan_folder("out/new")
+        self.assertEqual(self.outside.read_text(), "private")
+        self.assertFalse((self.top / "a.txt").exists())
+
+    def test_the_chat_folder_follows_the_title_and_keeps_the_id(self):
+        chat = {"id": "0123abcd" * 4, "title": "Old name"}
+        rename_folder(self.base, chat, "New name")                                    # no folder yet: only the name changes
+        self.assertEqual(chat["workspace"], "new-name-0123abcd")
+        ws = Workspace(self.base, chat["workspace"])
+        ws.apply(ws.plan_create("keep.txt", "k"))
+        chat["title"] = "New name"
+        rename_folder(self.base, chat, "../../Escape\\ attempt")
+        self.assertEqual(chat["workspace"], "escape-attempt-0123abcd")
+        self.assertEqual((self.base / chat["workspace"] / "keep.txt").read_text(), "k")
+        (self.base / "other-0123abcd").mkdir()
+        with self.assertRaises(WorkspaceError):
+            rename_folder(self.base, chat, "Other")
+        self.assertEqual(chat["workspace"], "escape-attempt-0123abcd")
+
+    def test_which_chats_still_need_a_name(self):
+        asked = [{"role": "user", "content": "How do   I make bread at home, the slow way with a starter?"}]
+        auto = " ".join(asked[0]["content"].split())[:45]
+        for title in ("New conversation", "Temporary chat", "Picture chat", auto, auto + " (copy)", auto + " (branch 2)"):
+            self.assertTrue(is_unnamed({"title": title, "messages": asked}), title)
+        self.assertFalse(is_unnamed({"title": "Bread", "messages": asked}))
+        self.assertFalse(is_unnamed({"title": auto, "named": True, "messages": asked}))
+
+    def test_titles_from_a_model_are_tidied(self):
+        self.assertEqual(agent_tools.clean_title('  "Trip\n to\u202e Kyoto"  '), "Trip to Kyoto")
+        self.assertEqual(len(agent_tools.clean_title("x" * 500)), agent_tools.TITLE_CHARS)
+        for bad in ("", '""', None, "\x00\x01"):
+            with self.assertRaises(ToolError):
+                agent_tools.clean_title(bad)
+
+
 class RunTests(WorkspaceCase):
     def run_tool(self, name, arguments, enabled=EVERY):
         raw = arguments if isinstance(arguments, str) else json.dumps(arguments)
@@ -217,7 +318,7 @@ class RunTests(WorkspaceCase):
     def test_bad_arguments_become_answers_not_crashes(self):
         junk = ["", "[", "[1]", "null", '"x"', "{}", '{"path": 3}', '{"path": null}', '{"expression": {}}', '{"value": [], "from_unit": 1}',
                 '{"operation": "add", "date": 5}', '{"minimum": "a", "maximum": {}}', '{"text": 5, "query": 6}', "[" * 100000,
-                '{"text": "a,b\\n1,2", "group_by": 7}', '{"path": "a", "content": 4}', '{"count": 1e999, "minimum": 1, "maximum": 2}']
+                '{"text": "a,b\\n1,2", "group_by": 7}', '{"title": {}}', '{"path": "a", "new_path": 3}', '{"query": []}', '{"path": "a", "content": 4}', '{"count": 1e999, "minimum": 1, "maximum": 2}']
         for name in EVERY:
             for raw in junk:
                 with self.subTest(tool=name, raw=raw[:40]):

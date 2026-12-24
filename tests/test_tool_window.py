@@ -66,7 +66,7 @@ class SwitchTests(Case):
         w = self.w
         w.panel_tabs[1].click()
         self.assertEqual(set(w.agent_tools.switches), set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES))
-        self.assertEqual(len(w.agent_tools.switches), 12)
+        self.assertEqual(len(w.agent_tools.switches), 16)
         self.assertFalse(any(s.isChecked() for s in w.agent_tools.switches.values()))
         self.send()
         self.assertNotIn("tools", self.sent()[1])
@@ -218,7 +218,8 @@ class FlowTests(Case):
 
     def test_a_reply_gets_a_limited_number_of_calls(self):
         self.send()
-        limit = tool_session.MAX_CALLS
+        limit = self.w.agent_tools.limit
+        self.assertEqual(limit, 10)
         self.asks(*[call("calculate", {"expression": f"{n}+1"}) for n in range(limit + 3)])
         records = self.reply["tools"]
         self.assertEqual([r["status"] for r in records], ["ok"] * limit + ["error"] * 3)
@@ -323,9 +324,185 @@ class FlowTests(Case):
         w._new_chat(temporary=True)
         self.switch("create_file")
         self.create()
-        self.assertIn("file stays on disk", w.approval_prompt.note.text())
+        self.assertIn("files stay on disk", w.approval_prompt.note.text())
         w.approval_prompt.approve_button.click(); self.answers()
         self.assertTrue((self.folder / "notes.md").exists())
+
+
+class ApprovalChoiceTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.switch(*WORKSPACE, "create_folder", "rename_file", "search_files")
+
+    def pick(self, always):
+        self.w.agent_tools.approval.setCurrentIndex(int(always))
+
+    def test_asking_is_the_default_and_covers_folders_and_renames(self):
+        w = self.w
+        self.assertEqual(w.agent_tools.approval.currentText(), "Always ask for approval")
+        self.send()
+        self.asks(call("create_folder", {"path": "site/images"}))
+        self.assertTrue(w.approval_prompt.isVisible())
+        self.assertIn("site/images", w.approval_prompt.summary.text())
+        self.assertFalse((self.folder / "site").exists())
+        w.approval_prompt.approve_button.click()
+        self.assertTrue((self.folder / "site" / "images").is_dir())
+        (self.folder / "a.txt").write_text("hi")
+        self.asks(call("rename_file", {"path": "a.txt", "new_path": "site/b.txt"}))
+        self.assertIn("To:   site/b.txt", w.approval_prompt.preview.toPlainText())
+        w.approval_prompt.decline_button.click()
+        self.assertTrue((self.folder / "a.txt").exists())
+        self.assertEqual(self.reply["tools"][-1]["label"], "Declined: rename a.txt to site/b.txt")
+        self.asks(call("rename_file", {"path": "a.txt", "new_path": "site/b.txt"}))
+        w.approval_prompt.approve_button.click()
+        self.assertEqual((self.folder / "site" / "b.txt").read_text(), "hi")
+        self.asks(call("search_files", {"query": "HI"}))
+        self.assertIn("site/b.txt:1: hi", self.sent()[0][-1]["content"])
+        self.answers()
+
+    def test_always_approve_writes_without_a_popup(self):
+        w = self.w
+        self.pick(True)
+        self.assertIn("without asking", w.agent_tools.approval_note.text())
+        self.send()
+        self.asks(call("create_file", {"path": "a.txt", "content": "one"}), call("edit_file", {"path": "a.txt", "old_text": "one", "new_text": "two"}),
+                  call("rename_file", {"path": "a.txt", "new_path": "b.txt"}))
+        self.assertFalse(w.approval_prompt.isVisible())
+        self.assertEqual((self.folder / "b.txt").read_text(), "two")
+        self.assertEqual([r["status"] for r in self.reply["tools"]], ["ok"] * 3)
+        self.assertEqual(self.generate.call_count, 2)
+        self.answers()
+
+    def test_the_choice_belongs_to_its_chat_and_is_forgotten_on_restart(self):
+        w = self.w
+        self.pick(True)
+        self.send(); self.answers()
+        first = w.current_chat
+        w._new_chat()
+        self.assertEqual(w.agent_tools.approval.currentIndex(), 0)
+        w.current_chat = first; w._display_chat()
+        self.assertEqual(w.agent_tools.approval.currentIndex(), 1)
+        w.close()
+        again = self.window()
+        again.current_chat = next(c for c in again.chats if c["id"] == first["id"]); again._display_chat()
+        self.assertEqual(again.agent_tools.approval.currentIndex(), 0)
+
+    def test_going_back_to_asking_applies_at_once_but_trusting_waits_for_the_next_message(self):
+        w = self.w
+        self.pick(True)
+        self.send()
+        self.pick(False)
+        self.asks(call("create_file", {"path": "a.txt", "content": "x"}))
+        self.assertTrue(w.approval_prompt.isVisible())
+        w.approval_prompt.stop_button.click()
+        self.send("again")
+        self.pick(True)
+        self.asks(call("create_file", {"path": "b.txt", "content": "x"}))
+        self.assertTrue(w.approval_prompt.isVisible())
+        w.approval_prompt.stop_button.click()
+
+
+class LimitTests(Case):
+    def test_the_slider_sets_the_limit_and_it_is_remembered(self):
+        w = self.w
+        self.switch("calculate")
+        self.assertEqual((w.agent_tools.limit_spin.minimum(), w.agent_tools.limit_spin.maximum(), w.agent_tools.limit), (1, 20, 10))
+        w.agent_tools.limit_slider.setValue(0)
+        self.assertEqual(w.agent_tools.limit, 1)
+        w.agent_tools.limit_slider.setValue(w.agent_tools.limit_slider.maximum())
+        self.assertEqual(w.agent_tools.limit, 20)
+        self.send()
+        self.asks(*[call("calculate", {"expression": str(n)}) for n in range(22)])
+        self.assertEqual([r["status"] for r in self.reply["tools"]], ["ok"] * 20 + ["error"] * 2)
+        self.assertEqual(self.sent()[1]["tool_choice"], "none")
+        self.answers()
+        w.agent_tools.limit_spin.setValue(3)
+        w.close()
+        self.assertEqual(self.window().agent_tools.limit, 3)
+
+
+class NamingTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.switch("rename_chat", "create_file")
+
+    def rename(self, title):
+        return call("rename_chat", {"title": title})
+
+    def test_an_unnamed_chat_is_asked_for_a_name_and_the_folder_follows(self):
+        w = self.w
+        w.agent_tools.approval.setCurrentIndex(1)
+        self.send("help me plan a trip to Kyoto")
+        folder = self.folder
+        self.asks(call("create_file", {"path": "plan.md", "content": "x"}))
+        self.assertTrue((folder / "plan.md").exists())
+        first = self.generate.call_args_list[0].args[1][-1]["content"]
+        self.assertTrue(first.startswith("[Instruction from the app]") and first.endswith("help me plan a trip to Kyoto"))
+        self.asks(self.rename('"Kyoto trip plan"'))
+        chat = w.current_chat
+        self.assertEqual(chat["title"], "Kyoto trip plan")
+        self.assertEqual(chat["workspace"], "kyoto-trip-plan-" + chat["id"][:8])
+        self.assertEqual((self.folder / "plan.md").read_text(), "x")
+        self.assertFalse(folder.exists())
+        self.assertIn(chat["workspace"], w.agent_tools.folder_label.text())
+        self.assertEqual(w.chat_list.item(0).text(), "Kyoto trip plan")
+        self.assertEqual(self.sent()[0][0]["content"], "help me plan a trip to Kyoto", "the note goes once the chat is named")
+        self.assertEqual(self.reply["content"], "")
+        self.assertEqual(chat["messages"][0]["content"], "help me plan a trip to Kyoto", "the note is never saved")
+        self.answers()
+        self.send("thanks")
+        self.assertEqual(self.sent()[0][-1]["content"], "thanks")
+
+    def test_no_instruction_for_a_chat_someone_named_or_with_the_tool_off(self):
+        w = self.w
+        self.send("one"); self.answers()
+        w._apply_rename(w.current_chat["id"], "My own name")
+        self.send("two")
+        self.assertEqual(self.sent()[0][-1]["content"], "two")
+        self.asks(self.rename("Because I asked"))
+        self.assertEqual(w.current_chat["title"], "Because I asked")
+        self.answers()
+        w._new_chat()
+        self.send("three")
+        self.assertEqual(self.sent()[0][-1]["content"], "three", "switches are per chat, so this new one has none on")
+
+    def test_naming_does_not_use_up_the_limit(self):
+        w = self.w
+        w.agent_tools.limit_spin.setValue(1)
+        self.send("make a file")
+        self.asks(self.rename("A file"))
+        self.assertEqual(self.sent()[1]["tool_choice"], "auto")
+        self.asks(call("create_file", {"path": "a.txt", "content": "x"}))
+        w.approval_prompt.approve_button.click()
+        self.assertTrue((self.folder / "a.txt").exists())
+        self.assertEqual(self.sent()[1]["tool_choice"], "none")
+        self.asks(self.rename("Another"))
+        self.assertEqual(w.current_chat["title"], "A file")
+
+    def test_renaming_by_hand_moves_the_folder_and_keeps_the_id(self):
+        w = self.w
+        w.agent_tools.approval.setCurrentIndex(1)
+        self.send("first words"); self.asks(call("create_file", {"path": "a.txt", "content": "x"})); self.answers()
+        chat = w.current_chat
+        w._apply_rename(chat["id"], "Renamed: by hand?")
+        self.assertEqual(chat["workspace"], "renamed-by-hand-" + chat["id"][:8])
+        self.assertEqual((self.folder / "a.txt").read_text(), "x")
+        (w.workspace_dir / ("taken-" + chat["id"][:8])).mkdir()
+        w._apply_rename(chat["id"], "Taken")
+        self.assertEqual((chat["title"], chat["workspace"]), ("Taken", "renamed-by-hand-" + chat["id"][:8]))
+        self.assertIn("kept its old name", w.statusBar().currentMessage())
+        with patch.object(w, "_save_chats", return_value=False):
+            w._apply_rename(chat["id"], "Unsaved")
+        self.assertEqual((chat["title"], chat["workspace"]), ("Taken", "renamed-by-hand-" + chat["id"][:8]))
+        self.assertTrue((self.folder / "a.txt").exists())
+
+    def test_a_temporary_chat_can_be_named_and_keeps_the_name_when_saved(self):
+        w = self.w
+        w._new_chat(temporary=True)
+        self.switch("rename_chat")
+        self.send("hello there"); self.asks(self.rename("Greetings")); self.answers()
+        w._save_temporary_chat()
+        self.assertEqual(w.chats[0]["title"], "Greetings")
 
 
 class ServerTests(WindowCase):

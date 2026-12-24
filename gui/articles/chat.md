@@ -73,18 +73,29 @@ Use **Turn off all** to stop sharing. Each chat has its own switches, and all re
 
 Below Shared Context, **Tools** has switches that let the model *do* things. Each starts off, belongs to one chat and resets when the app closes. A switch you turn on applies from your next message or regenerated reply; one you turn off stops working at once, even in a reply already being written.
 
-Tools need a **GGUF model**, and one trained to call them: the panel says so when a model's chat template does not mention tools. Trance and speech-only models cannot use them. The switched-on tools are described to the model with every message, which takes up context (all twelve cost roughly 1,500 tokens), so turn on what you need.
+Tools need a **GGUF model**, and one trained to call them: the panel says so when a model's chat template does not mention tools. Trance and speech-only models cannot use them. The switched-on tools are described to the model with every message, which takes up context (all sixteen cost roughly 1,800 tokens), so turn on what you need.
+
+**Tool call limit per turn** is the most calls the reply to one message can make, from 1 to 20 (10 at first). After the last one the model has to answer in words. This setting is shared by all chats and is remembered.
 
 **Workspace** gives the model one folder, `Workspace/<chat>/` in your home folder, and no way out of it. Absolute paths, `..` and links are refused.
 
-- **List files** and **Read files** work without asking. Files must be UTF-8 text of at most 1 MB; long ones are read in parts.
-- **Create files** and **Edit files** always ask first. You see the whole new file, or the lines an edit removes and adds, and choose **Approve**, **Decline** (also Escape) or **Stop reply**. Nothing is written until you approve. A new file never replaces an existing one, and an edit is refused if the file changed while you were deciding. A file can be at most 256 KB and a chat's folder 200 files.
+- **List files**, **Search files** and **Read files** work without asking. Search looks through file names and the text of files. Files must be UTF-8 text of at most 1 MB; long ones are read in parts.
+- **Create folders**, **Create files**, **Edit files** and **Rename files** change the folder. Rename moves one file to a new name or subfolder; it does not rename folders. Nothing replaces an existing file. A file can be at most 256 KB, and a chat's folder can grow to 200 files and 100 folders.
 
-There is no tool to delete, rename or run a file. There is also **no undo**: an approved edit replaces the old text, so copy anything you cannot lose. **Open folder**, under the switches, shows the files; you can put your own there for the model to read. Deleting a chat leaves its files. Branching or duplicating a chat gives the copy its own copy of the files as they are now. A temporary chat's files stay on disk after the chat is gone.
+**File changes**, under those switches, says what happens before a change:
+
+- **Always ask for approval** (the choice for every chat at first) shows you the whole new file, the lines an edit removes and adds, or the old and new name. Choose **Approve**, **Decline** (also Escape) or **Stop reply**. An edit is refused if the file changed while you were deciding.
+- **Always approve** makes each change as soon as the model asks. It applies from your next message; switching back to asking applies at once. Like the switches, it belongs to one chat and resets when the app closes.
+
+There is no tool to delete or run a file. There is also **no undo**: an edit replaces the old text, so copy anything you cannot lose, especially before choosing Always approve. **Open folder** shows the files; you can put your own there for the model to read. Deleting a chat leaves its files. Branching or duplicating a chat gives the copy its own copy of the files as they are now. A temporary chat's files stay on disk after the chat is gone.
 
 **Utilities** are exact and offline: **Calculator**, **Unit converter** (volumes are US measures), **Date arithmetic**, **Random numbers**, **Word and character counter**, **JSON formatter**, **Text search** and **CSV analysis**. The last four work on text the model passes to them, and also on workspace files while **Read files** is on.
 
-Each call appears in the reply as one line; click it to see what was asked and what came back. A reply can make up to 8 calls, after which the model has to answer in words. **Stop** ends the whole sequence. Exports list the tools a reply used.
+**Rename chat** lets the model set the chat's name. While it is on and the chat still has the name the app gave it, your message is sent with a short instruction asking the model to name the chat; the instruction is not shown or saved. That first naming does not count against the call limit.
+
+Renaming a chat, whether you do it or the model does, also renames its workspace folder. The letters and numbers at the end, which identify the chat, stay the same. If the folder cannot be renamed (because it is open in another program, say), the chat takes the new name and the folder keeps the old one.
+
+Each call appears in the reply as one line; click it to see what was asked and what came back. **Stop** ends the whole sequence. Exports list the tools a reply used.
 
 ## Reply formatting
 

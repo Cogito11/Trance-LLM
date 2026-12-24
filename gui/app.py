@@ -53,7 +53,7 @@ from .update_controller import UpdateController
 from .approval_prompt import ApprovalPrompt
 from .tool_flow import ToolFlow
 from .tool_panel import ToolSwitches
-from .workspace import Workspace, WorkspaceError, folder_for
+from .workspace import Workspace, WorkspaceError, folder_for, rename_folder
 from .widgets import (AttachmentStrip, CollapsibleSection, IMAGE_EXTENSIONS, LineIconButton, rounded_thumbnail, Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
                       LinkedSlider, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
@@ -397,7 +397,9 @@ class MainWindow(QMainWindow):
         self.panel_tabs[0].setChecked(True)
         content = QWidget(); content.setObjectName("generationContent")
         self.tools = shared_context.SharedContext(self._context_preview)
-        self.agent_tools = ToolSwitches()
+        self.agent_tools = ToolSwitches(self.preferences.get("tool_call_limit", tool_session.DEFAULT_LIMIT))
+        self.agent_tools.limit_changed.connect(self._tool_limit_changed)
+        self.agent_tools.limit_row.help_changed.connect(self._show_setting_help)
         self.tools.count_changed.connect(self._tool_count_changed)
         self.agent_tools.count_changed.connect(self._tool_count_changed)
         self.agent_tools.open_folder_requested.connect(self._open_workspace)
@@ -518,9 +520,9 @@ class MainWindow(QMainWindow):
         self.panel_tabs[1].setText(f"Tools · {count}" if count else "Tools")
 
     def _show_setting_help(self, text):
-        if self.panel_stack.currentIndex() == 1:
+        if self.panel_stack.currentIndex() == 1 and not text:
             text = ("Applies to this chat, from your next message or regenerated reply. "
-                    "All switches reset when you close the app.")
+                    "Switches and the approval choice reset when you close the app.")
         self.settings_help.setText(text or self.DEFAULT_HELP)
 
     def _gguf_info(self, path):
@@ -2002,11 +2004,33 @@ class MainWindow(QMainWindow):
     def _apply_rename(self, chat_id, title):
         chat = self._chat_by_id(chat_id)           # looked up again: the popup does not block, so the chat may have changed meanwhile
         if chat is None: return
-        previous = chat.get("title","Conversation")
-        chat["title"] = title
+        problem = self._set_chat_title(chat, title)
+        if problem: self.statusBar().showMessage(problem)
+
+    def _set_chat_title(self, chat, title) -> str:
+        """Name a chat, moving its workspace folder to match. Returns what went wrong, or "" when nothing did."""
+        previous = {key: chat[key] for key in ("title", "named", "workspace") if key in chat}
+        problem, folder = "", None
+        if chat.get("workspace") or (self.workspace_dir / folder_for(dict(chat))).is_dir():
+            folder = folder_for(chat)
+            try: rename_folder(self.workspace_dir, chat, title)
+            except WorkspaceError as error: problem = f"The workspace folder kept its old name. {error}"
+        chat["title"], chat["named"] = title, True
         # A temporary chat has no history entry yet; it keeps the new name for when it is saved.
-        if any(c is chat for c in self.chats) and not self._save_chats(): chat["title"] = previous
-        self._refresh_chats()
+        if any(c is chat for c in self.chats) and not self._save_chats():
+            moved = chat.get("workspace")
+            if folder and moved != folder and (self.workspace_dir / moved).is_dir():
+                try: (self.workspace_dir / moved).rename(self.workspace_dir / folder)
+                except OSError: previous["workspace"] = moved             # it stays where it went, so the chat must follow it
+            for key in ("title", "named", "workspace"): chat.pop(key, None)
+            chat.update(previous)
+            problem = "The new name could not be saved."
+        self._refresh_chats(); self.refresh_workspace_label()
+        return problem
+
+    def _tool_limit_changed(self, value):
+        self.preferences = {**self.preferences, "tool_call_limit": value}
+        self._sampling_save.start(600)
 
     def _delete_chat(self, chat_id):
         if chat_id == self._replying_chat_id():
@@ -2095,6 +2119,7 @@ class MainWindow(QMainWindow):
             branch.update(temporary=True, title="Temporary chat")
         else:
             branch["title"] = self._branch_title(source.get("title","Conversation"))
+            if source.get("named"): branch["named"] = True
         self._copy_workspace(source, branch)
         if not branch.get("temporary"):
             self.chats.insert(0, branch)
