@@ -239,10 +239,19 @@ class SpacingTests(unittest.TestCase):
         out = markdown.to_html("> **bold** and\n>\n> - item")
         self.assertIn("<b>", out.replace("font-weight:700", "<b>")); self.assertIn("item", text_of(out))
 
-    def test_tables_have_a_distinct_header_and_room_around_them(self):
-        self.assertIn(f'<td bgcolor="{C["raised"]}">', self.out)
-        self.assertEqual(self.out.count(f'bgcolor="{C["raised"]}"'), 2)                                  # both header cells, no body cells
-        self.assertRegex(self.out, r'<table border="1"[^>]*margin-top:4px;margin-bottom:14px')
+    def test_tables_leave_room_around_them_and_their_outline_to_the_transcript(self):
+        self.assertRegex(self.out, r'<table cellspacing="0" cellpadding="7" style="margin-top:4px;margin-bottom:14px">')
+        self.assertNotIn('border="1"', self.out)                                                          # Qt's own borders are bevelled and square
+
+    def test_the_transcript_finds_every_table_and_code_block_it_has_to_outline(self):
+        view = Transcript(); view.resize(700, 600); view.show()
+        try:
+            content = "| a | b |\n|---|---|\n| 1 | 2 |\n\n```py\nx = 1\n```\n\n> [!NOTE]\n> | c |\n> |---|\n> | 3 |\n> ```\n> y\n> ```\n\n---\n"
+            view.render([{"role": "assistant", "content": content, "thinking": "t\n\n```js\n1\n```", "thinking_open": True, "status": "complete"}])
+            self.assertEqual((len(view._tables), len(view._codes)), (2, 3))
+            grids = list(view._table_grids()); self.assertEqual(sorted((len(r), len(c)) for _box, r, c in grids), [(1, 0), (1, 1)])
+        finally:
+            view.close(); view.deleteLater(); QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
     def test_thinking_text_is_set_tighter_than_a_reply(self):
         reply, thought = margins(markdown.to_html("a\n\n## H\n\nb"), "h2")[0], margins(markdown.to_html("a\n\n## H\n\nb", "thinking"), "h2")[0]

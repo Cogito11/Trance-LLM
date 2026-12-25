@@ -10,12 +10,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal, QPoint, QPointF, QRect, QRectF, QSize
 from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QIcon, QImage, QImageReader, QPainter, QPainterPath, QPen,
-                           QPixmap, QTextCursor, QTextDocument, QTextOption)
+                           QPixmap, QTextCursor, QTextDocument, QTextTable, QTextOption)
 from PySide6.QtWidgets import (QSlider, QVBoxLayout, QComboBox, QDoubleSpinBox, QSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QToolTip, QWidget)
 
 from . import media
-from .markdown import COPY_SCHEME, mark_copied, to_html as to_markdown_html
+from .markdown import CODE_BODY_PAD, CODE_HEAD_PAD, COPY_SCHEME, TABLE_PAD, mark_copied, to_html as to_markdown_html
+from .library import format_size
 from .theme import STYLE, COLORS as C  # STYLE re-exported for existing imports
 
 
@@ -350,18 +351,20 @@ def rounded_thumbnail(image: QImage, height: int, radius: int = 10, max_width: i
 
 
 class AttachmentStrip(QWidget):
-    """The pictures attached to the message being written: small rounded thumbnails above the box, each with a close button.
+    """What is attached to the message being written: rounded thumbnails for pictures and a small card for each text
+    file, above the box, each with a close button. They wrap onto further rows when the box is narrow.
 
-    Hidden while there are none. ``set_items`` takes dicts with ``name`` and a ``thumb`` QImage; ``removed`` reports the
-    position of the one whose button was pressed.
+    Hidden while there is nothing. ``set_items`` takes dicts with ``name`` and either a ``thumb`` QImage, or
+    ``kind="file"`` and a ``detail`` line; ``removed`` reports the position of the one whose button was pressed.
     """
     removed = Signal(int)
-    GAP, CLOSE = 8, 18
+    GAP, CLOSE, FILE_WIDTH = 8, 18, 180
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._items: list[dict] = []
         self._hover = -1
+        self._rects: list[QRectF] = []
         self.setFixedHeight(THUMB + 8); self.setMouseTracking(True); self.setVisible(False)
 
     @staticmethod
@@ -373,10 +376,24 @@ class AttachmentStrip(QWidget):
 
     def set_items(self, items: list[dict]):
         self._items = [{**item, "tile": self._tile(item.get("thumb"))} for item in items]       # cut once here, not on every repaint
-        self.setVisible(bool(items)); self.update()
+        self._hover = -1
+        self.setVisible(bool(items)); self._arrange(); self.update()
+
+    def _arrange(self):
+        x, y, rects = 2, 6, []
+        for item in self._items:
+            width = self.FILE_WIDTH if item.get("kind") == "file" else THUMB
+            if rects and x + width + 6 > self.width(): x, y = 2, y + THUMB + self.GAP
+            rects.append(QRectF(x, y, width, THUMB)); x += width + self.GAP
+        self._rects = rects
+        self.setFixedHeight(y + THUMB + 2)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width(): self._arrange()
 
     def _rect(self, i: int) -> QRectF:
-        return QRectF(2 + i * (THUMB + self.GAP), 6, THUMB, THUMB)
+        return self._rects[i]
 
     def _close_rect(self, i: int) -> QRectF:
         r = self._rect(i)
@@ -387,11 +404,30 @@ class AttachmentStrip(QWidget):
             if self._close_rect(i).contains(QPointF(point)): return i
         return -1
 
+    def _paint_file(self, painter: QPainter, rect: QRectF, item: dict):
+        painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(C["control"]))
+        painter.drawRoundedRect(rect, 9, 9)
+        badge = QRectF(rect.left() + 8, rect.top() + 9, 36, rect.height() - 18)
+        painter.setBrush(QColor(C["surface"])); painter.drawRoundedRect(badge, 6, 6)
+        name = str(item.get("name", "file"))
+        kind = name.rsplit(".", 1)[-1][:4].upper() if "." in name.strip(".") else "TXT"
+        font = QFont(self.font()); font.setPixelSize(10); font.setBold(True); painter.setFont(font)
+        painter.setPen(QColor(C["accent"])); painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, kind)
+        left, width = badge.right() + 8, rect.right() - badge.right() - 18
+        font = QFont(self.font()); font.setPixelSize(12); painter.setFont(font)
+        painter.setPen(QColor(C["text"]))
+        painter.drawText(QRectF(left, rect.top() + 9, width, 19), Qt.AlignmentFlag.AlignVCenter,
+                         painter.fontMetrics().elidedText(name, Qt.TextElideMode.ElideMiddle, int(width)))
+        font.setPixelSize(10); painter.setFont(font); painter.setPen(QColor(C["text_muted"]))
+        painter.drawText(QRectF(left, rect.top() + 29, width, 17), Qt.AlignmentFlag.AlignVCenter,
+                         painter.fontMetrics().elidedText(str(item.get("detail", "")), Qt.TextElideMode.ElideRight, int(width) + 8))
+
     def paintEvent(self, event):
         painter = QPainter(self); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         for i, item in enumerate(self._items):
             rect = self._rect(i)
-            if item.get("tile") is not None: painter.drawImage(rect.topLeft(), item["tile"])
+            if item.get("kind") == "file": self._paint_file(painter, rect, item)
+            elif item.get("tile") is not None: painter.drawImage(rect.topLeft(), item["tile"])
             painter.setPen(QPen(QColor(C["border_strong"]), 1)); painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
             close = self._close_rect(i)
@@ -817,7 +853,7 @@ class NoWheelDoubleSpinBox(QDoubleSpinBox):
 
 class Composer(QPlainTextEdit):
     submitted = Signal()
-    pictures_added = Signal(list)          # pictures pasted or dropped into the box: image file paths (str) and QImages
+    files_added = Signal(list)             # what was pasted or dropped into the box to attach: file paths (str) and QImages
 
     def __init__(self, parent=None, *, auto_size=False):
         super().__init__(parent)
@@ -849,9 +885,10 @@ class Composer(QPlainTextEdit):
         if getattr(self,"_auto_size",False): self._fit_content()
 
     @staticmethod
-    def _pictures(source) -> list:
-        """The pictures a clipboard or drop holds: files with a picture extension, else the image itself (a screenshot)."""
-        files = [u.toLocalFile() for u in source.urls() if u.isLocalFile() and u.toLocalFile().lower().endswith(IMAGE_EXTENSIONS)] if source.hasUrls() else []
+    def _attachable(source) -> list:
+        """What a clipboard or drop holds that can be attached: local files, else an image (a screenshot). Whether a
+        file is a picture or text is for the window to decide."""
+        files = [u.toLocalFile() for u in source.urls() if u.isLocalFile() and Path(u.toLocalFile()).is_file()] if source.hasUrls() else []
         if files: return files
         if source.hasImage():
             image = source.imageData()
@@ -859,11 +896,11 @@ class Composer(QPlainTextEdit):
         return []
 
     def canInsertFromMimeData(self, source):
-        return bool(self._pictures(source)) or super().canInsertFromMimeData(source)
+        return bool(self._attachable(source)) or super().canInsertFromMimeData(source)
 
     def insertFromMimeData(self, source):
-        pictures = self._pictures(source)
-        if pictures: self.pictures_added.emit(pictures); return
+        attached = self._attachable(source)
+        if attached: self.files_added.emit(attached); return
         super().insertFromMimeData(source)
 
     def keyPressEvent(self, event):
@@ -888,8 +925,20 @@ BUBBLE_SHARE = 0.8                           # a bubble is at most this share of
 AUDIO_MARK = "\u2060"                       # an invisible character: it marks the line a reply's audio player is drawn on
 PLAYER_HEIGHT, PLAYER_WIDTH, PLAYER_BUTTON = 44, 440, 30     # the audio player's row: its height, its widest, and the round play button
 IMAGE_HEIGHT = 120                           # a picture in your message, in pixels tall
-MARKS = (FOOTER_MARK, BUBBLE_MARK, THINK_MARK, AUDIO_MARK)
+MORE_MARK = "\u2061"                       # an invisible character: it marks the line under reasoning that is only partly shown
+MARKS = (FOOTER_MARK, BUBBLE_MARK, THINK_MARK, AUDIO_MARK, MORE_MARK)
+# A long conversation is not laid out whole: redrawing it takes time in proportion to what is shown.
+WINDOW_CHARS, WINDOW_MESSAGES = 40_000, 40          # how much of a chat is drawn at first, and added each time you scroll back
+THINK_PAGE = 16_000                                 # characters of reasoning shown at a time
+CODE_RADIUS = 8
 PAGE_SIDE = 28                               # the text's distance from the viewport's edge: the page's margin plus the document's
+
+
+def _fragments(block):
+    """The pieces of one paragraph that share a format."""
+    iterator = block.begin()
+    while not iterator.atEnd():
+        yield iterator.fragment(); iterator += 1
 
 
 def reply_status(message: dict) -> str:
@@ -932,6 +981,12 @@ class Transcript(QTextBrowser):
         self._hover = self._pressed = None         # (message index, part) under the pointer / being pressed
         self._reply_copied = -1                    # index of the reply whose text was just copied
         self._armed = -1                           # index of the reply whose Delete button has been clicked once
+        self._first, self._window_of = 0, None     # the first message drawn, and the list it is an index into
+        self._think_pages: dict[int, int] = {}     # id(message) -> pages of its reasoning being shown
+        self._mores = []                           # (message index, document position) under partly shown reasoning
+        self._codes = []                           # document positions of the code blocks' top bars
+        self._tables = []                          # document positions inside the other tables that are outlined
+        self._loading = False                      # more of the chat is about to be drawn
         self.viewport().setMouseTracking(True)
         self.setOpenLinks(False)           # links never navigate this view; see _link_clicked
         self.setOpenExternalLinks(False)
@@ -979,6 +1034,21 @@ class Transcript(QTextBrowser):
         if not cells: return ""
         return f'<p align="right" style="margin-top:0px;margin-bottom:8px;margin-right:0px;line-height:100%">' + "&nbsp;&nbsp;".join(cells) + "</p>"
 
+    def _files_html(self, message: dict) -> str:
+        """The text files of one of your messages, listed on the right above its bubble; a click opens the app's copy."""
+        lines = []
+        for item in message.get("files") or []:
+            name = item.get("file") if isinstance(item, dict) else None
+            if not isinstance(name, str): continue
+            label = html.escape(" ".join(str(item.get("name") or "file").split()))
+            size = format_size(item["bytes"]) if isinstance(item.get("bytes"), int) else ""
+            gone = self._media_state is not None and media.path_of(self._media_state, name) is None
+            link = label if gone else f'<a href="file:{name}" style="color:{C["text"]};text-decoration:none">{label}</a>'
+            detail = "no longer available" if gone else size
+            lines.append(f'{link}<span style="color:{C["text_muted"]}">&nbsp;&nbsp;{detail}</span>')
+        if not lines: return ""
+        return f'<p align="right" style="margin-top:0px;margin-bottom:8px;margin-right:0px;font-size:12px;line-height:150%">' + "<br>".join(lines) + "</p>"
+
     @staticmethod
     def _strip(text: str) -> str:
         for mark in MARKS: text = text.replace(mark, "")
@@ -986,8 +1056,8 @@ class Transcript(QTextBrowser):
 
     @staticmethod
     def _has_input(message: dict) -> bool:
-        """Whether a message of yours has anything to answer: some text, or a picture."""
-        return bool(str(message.get("content", "")).strip()) or bool(message.get("images"))
+        """Whether a message of yours has anything to answer: some text, a picture or a file."""
+        return bool(str(message.get("content", "")).strip()) or bool(message.get("images")) or bool(message.get("files"))
 
     def follow_end(self):
         """Resume following the newest text (a new chat was opened, or a message was just sent)."""
@@ -997,6 +1067,72 @@ class Transcript(QTextBrowser):
         if self._programmatic: return
         self._restore = None                                   # the reader moved: forget any position we were holding for them
         self._stick = value >= self.verticalScrollBar().maximum() - 6
+        if not self._rendering: self._load_what_is_in_sight(value)
+
+    def wheelEvent(self, event):
+        super().wheelEvent(event)
+        if event.angleDelta().y() > 0 and self.verticalScrollBar().value() <= 0: self._load_what_is_in_sight(0)      # already at the top: the value cannot change
+
+    # ---- drawing long conversations a part at a time ----------------------------------------------------------------
+
+    @staticmethod
+    def _cost(message: dict) -> int:
+        """Roughly how much there is to lay out for one message."""
+        thinking = len(message.get("thinking", "")) if message.get("thinking_open") else 0
+        return 100 + len(message.get("content", "")) + min(thinking, THINK_PAGE) + 200 * len(message.get("tools") or [])
+
+    def _window_start(self, messages: list, end: int) -> int:
+        """Where drawing starts if it stops at `end`: one window's worth back, at least two messages, on a message of yours."""
+        start, total = end, 0
+        while start > 0:
+            total += self._cost(messages[start - 1])
+            if end - start >= 2 and (total > WINDOW_CHARS or end - start >= WINDOW_MESSAGES): break
+            start -= 1
+        if start > 0 and start < len(messages) and messages[start].get("role") != "user": start -= 1
+        return start
+
+    def _set_window(self, messages: list):
+        if messages is not self._window_of:                      # another chat (or a new list): start from its end
+            self._window_of, self._first = messages, self._window_start(messages, len(messages))
+            self._think_pages.clear()
+        elif self._stick and (len(messages) - self._first > 2 * WINDOW_MESSAGES or sum(map(self._cost, messages[self._first:])) > 2 * WINDOW_CHARS):
+            self._first = self._window_start(messages, len(messages))      # it grew while being followed: let the oldest part go
+        self._first = max(0, min(self._first, len(messages) - 1))
+
+    def _load_what_is_in_sight(self, value: int):
+        """Scrolling to the top draws earlier messages; scrolling to the end of partly shown reasoning draws more of it."""
+        if self._loading: return
+        if self._first > 0 and value <= 40:
+            self._loading = True; QTimer.singleShot(0, self.show_earlier); return
+        layout, height = self.document().documentLayout(), self.viewport().height()
+        for index, position in self._mores:
+            rect = layout.blockBoundingRect(self.document().findBlock(position))
+            if rect.bottom() - value > 0 and rect.top() - value < height:
+                self._loading = True; QTimer.singleShot(0, lambda i=index: self.show_more_reasoning(i)); return
+
+    def _redraw_keeping(self, from_bottom: bool):
+        """Redraw with the reader's place held: counted from the end when text was added above them, from the top when below."""
+        bar = self.verticalScrollBar()
+        value, distance = bar.value(), bar.maximum() - bar.value()
+        self._stick, self._restore = False, None
+        self.restyle()
+        self._programmatic = True
+        try: bar.setValue(bar.maximum() - distance if from_bottom else value)
+        finally: self._programmatic = False
+
+    def show_earlier(self):
+        self._loading = False
+        messages = getattr(self, "_last", ([],))[0]
+        if self._first <= 0 or messages is not self._window_of: return
+        self._first = self._window_start(messages, self._first)
+        self._redraw_keeping(from_bottom=True)
+
+    def show_more_reasoning(self, index: int):
+        self._loading = False
+        message = self._message(index)
+        if not message: return
+        self._think_pages[id(message)] = self._think_pages.get(id(message), 1) + 1
+        self._redraw_keeping(from_bottom=message.get("status") == "generating")     # while it is being written the newest part is shown
 
     def _range_changed(self, _low, high):
         if self._programmatic: return
@@ -1015,7 +1151,11 @@ class Transcript(QTextBrowser):
         self.render(messages, title, text)
 
     def _link_clicked(self, url):
-        if url.scheme() == "think":
+        if url.scheme() == "earlier":
+            self.show_earlier()
+        elif url.scheme() == "more":
+            if url.path().isdigit(): self.show_more_reasoning(int(url.path()))
+        elif url.scheme() == "think":
             messages = getattr(self, "_last", ([],))[0]
             try: message = messages[int(url.path())]
             except (ValueError, IndexError): return
@@ -1029,9 +1169,9 @@ class Transcript(QTextBrowser):
             except (ValueError, IndexError, KeyError): return
             record["open"] = not record.get("open")
             self.restyle()
-        elif url.scheme() == "image":
+        elif url.scheme() in ("image", "file"):
             path = media.path_of(self._media_state, url.path()) if self._media_state else None
-            if path is not None: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))      # your own picture, in the system's viewer
+            if path is not None: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))      # your own picture or file (a .txt copy), in the system's viewer
         elif url.scheme() in ("http", "https"):
             QDesktopServices.openUrl(url)        # only when the reader clicks; nothing is ever fetched automatically
         elif url.scheme() == COPY_SCHEME.rstrip(":"):
@@ -1060,7 +1200,7 @@ class Transcript(QTextBrowser):
     @staticmethod
     def _preview_text(thinking: str) -> str:
         """The line the model is writing right now, as plain text: the last line with any words in it, without markdown marks."""
-        for line in reversed(thinking.splitlines()):
+        for line in reversed(thinking[-4000:].splitlines()):
             plain = re.sub(r"^\s*(?:#{1,6}\s+|>+\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
             plain = re.sub(r"[*_`$]+", "", plain)
             plain = " ".join(plain.split())
@@ -1088,7 +1228,7 @@ class Transcript(QTextBrowser):
         if not opened and not waiting:                                                              # finished and folded: only the header, with space before the answer
             return f'<p style="font-size:12px;margin-top:0px;margin-bottom:12px">{link}</p>'
         if opened:
-            inner = to_markdown_html(thinking, "thinking")
+            inner = self._reasoning_html(index, message, thinking)
             head_gap = 6
         else:                                                                                       # still thinking, folded: the line being written, cut to one line
             room = max(40, self.viewport().width() - 2 * PAGE_SIDE - 2 * THINK_PAD - 16)
@@ -1101,6 +1241,24 @@ class Transcript(QTextBrowser):
         gap = f'<p style="margin-top:0px;margin-bottom:0px;font-size:{THINK_PAD_FONT}px">'
         return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:8px;margin-bottom:14px"><tr><td style="padding-left:{THINK_PAD}px;padding-right:{THINK_PAD}px">'
                 f'{gap}{THINK_MARK}&nbsp;</p><p style="font-size:12px;margin-top:0px;margin-bottom:{head_gap}px">{link}</p>{inner}{gap}&nbsp;</p></td></tr></table>')
+
+    def _reasoning_html(self, index: int, message: dict, thinking: str) -> str:
+        """Open reasoning. Very long reasoning is shown a page at a time: the newest part while it is being written, else from the start."""
+        limit = self._think_pages.get(id(message), 1) * THINK_PAGE
+        if len(thinking) <= limit: return to_markdown_html(thinking, "thinking")
+        link = lambda words: (f'<p style="font-size:12px;margin-top:6px;margin-bottom:6px"><a href="more:{index}" style="color:{C["accent"]};'
+                              f'text-decoration:none">{words}</a></p>')
+        if message.get("status") == "generating":
+            start = len(thinking) - limit
+            found = thinking.find("\n", start, start + 2000)
+            if found >= 0: start = found + 1
+            shown = thinking[start:]
+            if thinking[:start].count("```") % 2: shown = "```\n" + shown      # the cut fell inside a code block
+            return link("Show earlier reasoning") + to_markdown_html(shown, "thinking")
+        end = thinking.rfind("\n\n", limit - 4000, limit)
+        if end < 0: end = thinking.rfind("\n", limit - 4000, limit)
+        if end < 0: end = limit
+        return to_markdown_html(thinking[:end], "thinking") + link(f"{MORE_MARK}Show more reasoning ({100 * end // len(thinking)}% shown)")
 
     def _tool_html(self, index: int, number: int, record: dict) -> str:
         """One tool call as a quiet line in the reply; a click shows what was asked and what came back."""
@@ -1139,17 +1297,23 @@ class Transcript(QTextBrowser):
         self._think_width = 0                                  # set again below if a thinking box is drawn
         bar = self.verticalScrollBar()
         target = self._restore if self._restore is not None else bar.value()      # where the reader was, before this redraw
+        if messages: self._set_window(messages)
+        else: self._window_of, self._first = None, 0
         if not messages:
             body = f'<h2 style="color:{C["text"]}">{html.escape(empty_title)}</h2><p style="color:{C["text_muted"]}">{html.escape(empty_text)}</p>' if empty_title or empty_text else ""
         else:
             blocks, muted = [], C["text_muted"]
-            for index, m in enumerate(messages):
+            if self._first:
+                blocks.append(f'<p align="center" style="font-size:12px;margin-top:0px;margin-bottom:18px"><a href="earlier:" style="color:{muted}">'
+                              f'Show earlier messages ({self._first})</a></p>')
+            for index in range(self._first, len(messages)):
+                m = messages[index]
                 user = m["role"] == "user"
                 role = "You" if user else (m.get("model_name") or "Trance")
                 color = C["text_subtle"] if user else C["accent"]
                 content = self._strip(m.get("content", ""))
                 bubble = user and self._actions                                                # your messages sit in a bubble beside the replies
-                pictures = self._images_html(m) if bubble else ""
+                pictures = self._images_html(m) + self._files_html(m) if bubble else ""
                 if bubble and not content.strip(): text = ""                                   # pictures with no words: no empty bubble
                 elif bubble:
                     left, right = self._bubble_margins(content)
@@ -1202,7 +1366,7 @@ class Transcript(QTextBrowser):
         try:
             self.setHtml('<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>')
             self.document().idealWidth()                       # lay the whole document out now instead of lazily
-            self._find_footers(order); self._find_bubbles(); self._find_thinks(); self._find_players(players)
+            self._find_footers(order); self._find_bubbles(); self._find_thinks(); self._find_players(players); self._find_mores(); self._find_cards()
             bar.setRange(0, max(0, round(self.document().size().height()) - viewport.height()))
             if self._stick:
                 bar.setValue(bar.maximum()); self._restore = None
@@ -1300,6 +1464,93 @@ class Transcript(QTextBrowser):
             yield QRectF(left, top, rect.width() + 2 * BUBBLE_PAD_X, bottom - top)
 
     # ---- the outlined boxes around thinking ------------------------------------------------------------------------
+
+    def _find_mores(self):
+        """Remember where each "Show more reasoning" line landed, so that scrolling to it can load the next part."""
+        self._mores = []
+        document, cursor = self.document(), QTextCursor(self.document())
+        while True:
+            cursor = document.find(MORE_MARK, cursor)
+            if cursor.isNull(): break
+            block = cursor.block()
+            anchor = next((f.charFormat().anchorHref() for f in _fragments(block) if f.charFormat().anchorHref().startswith("more:")), "")
+            if anchor[5:].isdigit(): self._mores.append((int(anchor[5:]), cursor.selectionStart()))
+
+    def _find_cards(self):
+        """Remember where the code blocks and markdown tables are. A code block is known by the Copy link in its top right
+        cell; a markdown table by its cell padding (the tables that only lay the page out have none)."""
+        self._codes, self._tables = [], []
+        pending = [self.document().rootFrame()]
+        while pending:
+            frame = pending.pop()
+            pending.extend(frame.childFrames())
+            if not isinstance(frame, QTextTable): continue
+            if frame.format().toTableFormat().cellPadding() in TABLE_PAD:
+                self._tables.append(frame.cellAt(0, 0).firstPosition())
+            elif frame.rows() == 2 and frame.columns() == 2:
+                corner = frame.cellAt(0, 1).firstCursorPosition().block()
+                if any(f.charFormat().anchorHref().startswith(COPY_SCHEME) for f in _fragments(corner)):
+                    self._codes.append(frame.cellAt(0, 0).firstPosition())
+
+    def _table_grids(self):
+        """(outline, row edges, column edges) for the tables on screen now, in viewport coordinates."""
+        document, layout = self.document(), self.document().documentLayout()
+        offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        height = self.viewport().height()
+        for position in self._tables:
+            cursor = QTextCursor(document); cursor.setPosition(position)
+            table = cursor.currentTable()
+            if table is None: continue
+            pad = table.format().cellPadding()
+            box = lambda row, column, last=False: layout.blockBoundingRect((table.cellAt(row, column).lastCursorPosition() if last
+                                                                           else table.cellAt(row, column).firstCursorPosition()).block()).translated(offset)
+            top = box(0, 0).top() - pad
+            if top > height: continue
+            bottom = max(box(table.rows() - 1, c, True).bottom() for c in range(table.columns())) + pad
+            if bottom < 0: continue
+            rows = [box(r, 0).top() - pad for r in range(1, table.rows())]
+            columns = [box(0, c).left() - pad for c in range(1, table.columns())]
+            left, right = box(0, 0).left() - pad, box(0, table.columns() - 1).right() + pad
+            yield QRectF(left, top, right - left, bottom - top), rows, columns
+
+    def _paint_tables(self, painter: QPainter):
+        for rect, rows, columns in self._table_grids():
+            card = rect.adjusted(0.5, 0.5, -0.5, -0.5)
+            shape = QPainterPath(); shape.addRoundedRect(card, CODE_RADIUS, CODE_RADIUS)
+            if rows:                                                                  # the header row stands apart
+                head = QPainterPath(); head.addRect(QRectF(card.left(), card.top(), card.width(), rows[0] - card.top()))
+                painter.fillPath(shape.intersected(head), QColor(C["table_header"]))
+            painter.setPen(QPen(QColor(C["border_strong"]), 1)); painter.setBrush(Qt.BrushStyle.NoBrush)
+            for y in rows: painter.drawLine(QPointF(card.left(), round(y) + 0.5), QPointF(card.right(), round(y) + 0.5))
+            for x in columns: painter.drawLine(QPointF(round(x) + 0.5, card.top()), QPointF(round(x) + 0.5, card.bottom()))
+            painter.drawPath(shape)
+
+    def _code_cards(self):
+        """(card, height of its top bar) for the code blocks on screen now, in viewport coordinates."""
+        document, layout = self.document(), self.document().documentLayout()
+        offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        height = self.viewport().height()
+        for position in self._codes:
+            cursor = QTextCursor(document); cursor.setPosition(position)
+            table = cursor.currentTable()
+            if table is None: continue
+            head = layout.blockBoundingRect(cursor.block()).translated(offset)
+            first = layout.blockBoundingRect(table.cellAt(1, 0).firstCursorPosition().block()).translated(offset)
+            last = layout.blockBoundingRect(table.cellAt(1, 0).lastCursorPosition().block()).translated(offset)
+            top, bottom = head.top() - CODE_HEAD_PAD, last.bottom() + CODE_BODY_PAD
+            if bottom < 0 or top > height: continue
+            yield QRectF(first.left() - 16, top, first.width() + 32, bottom - top), head.bottom() + CODE_HEAD_PAD - top
+
+    def _paint_codes(self, painter: QPainter):
+        """A rounded card with one even outline: the top bar in its own tint, the code below it."""
+        for rect, bar in self._code_cards():
+            card = rect.adjusted(0.5, 0.5, -0.5, -0.5)
+            shape = QPainterPath(); shape.addRoundedRect(card, CODE_RADIUS, CODE_RADIUS)
+            painter.fillPath(shape, QColor(C["control"]))
+            top = QPainterPath(); top.addRect(QRectF(card.left(), card.top(), card.width(), bar))
+            painter.fillPath(shape.intersected(top), QColor(C["hover"]))
+            painter.setPen(QPen(QColor(C["border_strong"]), 1)); painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(shape)
 
     def _find_thinks(self):
         """Remember where each thinking box's header landed, as document positions that stay valid until the next render."""
@@ -1563,7 +1814,7 @@ class Transcript(QTextBrowser):
         return self._player_hit(point)
 
     def paintEvent(self, event):
-        if self._bubbles or self._thinks:                                              # behind the text, which Qt draws next
+        if self._bubbles or self._thinks or self._codes or self._tables:               # behind the text, which Qt draws next
             back = QPainter(self.viewport()); back.setRenderHint(QPainter.RenderHint.Antialiasing); back.setClipRegion(event.region())
             if self._bubbles:
                 back.setPen(QPen(QColor(C["bubble_border"]), 1)); back.setBrush(QColor(C["bubble"]))
@@ -1571,6 +1822,8 @@ class Transcript(QTextBrowser):
             if self._thinks:                                                           # an outline only: the reasoning stays quieter than the answer
                 back.setPen(QPen(QColor(C["border_strong"]), 1)); back.setBrush(Qt.BrushStyle.NoBrush)
                 for rect in self._think_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), THINK_RADIUS, THINK_RADIUS)
+            if self._codes: self._paint_codes(back)
+            if self._tables: self._paint_tables(back)
             back.end()
         super().paintEvent(event)
         if not self._footers and not self._players: return

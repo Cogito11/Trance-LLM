@@ -524,6 +524,60 @@ class AboutCard(QFrame):
         return rule
 
 
+class _BoxLabel(QLabel):
+    """The words beside a check box, when they are too long for the box itself (which cannot wrap): a click ticks it."""
+    def __init__(self, text: str, box: QCheckBox):
+        super().__init__(text)
+        self._box = box
+        self.setWordWrap(True); self.setCursor(Qt.CursorShape.PointingHandCursor); self.setBuddy(box)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()): self._box.click()
+
+
+class AttachmentsCard(QFrame):
+    """How attached text files reach the model."""
+    inline_toggled = Signal(bool)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("settingsCard")
+        box = QVBoxLayout(self); box.setContentsMargins(18, 16, 18, 16); box.setSpacing(8)
+        wording = "Add text documents directly to model context if small enough"
+        self.inline = QCheckBox()
+        self.inline.setObjectName("filterCheck"); self.inline.setChecked(True); self.inline.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.inline.setAccessibleName(wording)
+        self.inline.toggled.connect(self.inline_toggled)
+        row = QHBoxLayout(); row.setSpacing(4)
+        row.addWidget(self.inline, 0, Qt.AlignmentFlag.AlignTop); row.addWidget(_BoxLabel(wording, self.inline), 1)
+        box.addLayout(row)
+        note = QLabel("Attached files are always copied into the chat\u2019s workspace folder, under attachments. Small ones are also "
+                      "written into the prompt, so the model reads them without any tool. Larger ones, or all of them with this off, "
+                      "are only named to the model, which opens them with the Read files tool.")
+        note.setObjectName("muted"); note.setWordWrap(True); box.addWidget(note)
+
+
+class WorkspacesCard(QFrame):
+    """How much the chats' workspace folders hold, and the way to them."""
+    manage_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("settingsCard")
+        box = QVBoxLayout(self); box.setContentsMargins(18, 16, 18, 16); box.setSpacing(8)
+        self.summary = QLabel(); self.summary.setWordWrap(True); box.addWidget(self.summary)
+        note = QLabel("The folders where chats keep their files and attachments. Deleting a chat leaves its folder unless you say otherwise.")
+        note.setObjectName("muted"); note.setWordWrap(True); box.addWidget(note)
+        row = QHBoxLayout()
+        self.manage_button = QPushButton("View and manage\u2026"); self.manage_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.manage_button.clicked.connect(lambda _checked=False: self.manage_requested.emit())
+        row.addWidget(self.manage_button); row.addStretch(1); box.addLayout(row)
+        self.set_summary("")
+
+    def set_summary(self, text: str):
+        self.summary.setText(text or "No workspace folders yet.")
+
+
 def _scrolling_page(page: QWidget, title: str, trailing: QWidget | None = None) -> QVBoxLayout:
     """Give a page the standard scrolling form layout with its title; returns the layout to fill.
     ``trailing`` is an optional widget shown at the right end of the title row."""
@@ -563,6 +617,10 @@ class SettingsPage(QWidget):
         heading = QLabel("MODELS"); heading.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(heading)
         self.default_model_card = DefaultModelCard(); layout.addWidget(self.default_model_card)
         self.default_model_card.choose_requested.connect(self.default_model_requested)
+        attachments = QLabel("ATTACHMENTS"); attachments.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(attachments)
+        self.attachments_card = AttachmentsCard(); layout.addWidget(self.attachments_card)
+        workspaces = QLabel("WORKSPACES"); workspaces.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(workspaces)
+        self.workspaces_card = WorkspacesCard(); layout.addWidget(self.workspaces_card)
         storage_title = QLabel("STORAGE"); storage_title.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(storage_title)
         self.storage_card = StorageCard(storage.ROOT); layout.addWidget(self.storage_card)
         layout.addStretch(1)

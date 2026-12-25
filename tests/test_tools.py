@@ -10,7 +10,7 @@ from gui import agent_tools, tool_session, utilities
 from gui.backends.openai_stream import build_payload
 from gui.storage import completed_context, is_unnamed, prompt_messages
 from gui.utilities import ToolError
-from gui.workspace import MAX_FOLDERS, MAX_WRITE_BYTES, Workspace, WorkspaceError, folder_for, folder_name, rename_folder
+from gui.workspace import MAX_FOLDERS, MAX_READ_BYTES, MAX_WRITE_BYTES, Workspace, WorkspaceError, folder_for, folder_name, rename_folder
 
 EVERY = set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES)
 
@@ -155,7 +155,7 @@ class FileTests(WorkspaceCase):
         self.ws.root.mkdir(parents=True)
         (self.ws.root / "bin").write_bytes(b"a\0b")
         (self.ws.root / "latin").write_bytes(b"\xff\xfe")
-        (self.ws.root / "big").write_bytes(b"a" * (2 << 20))
+        (self.ws.root / "big").write_bytes(b"a" * (MAX_READ_BYTES + 1))
         for name in ("bin", "latin", "big", "missing"):
             with self.assertRaises(WorkspaceError):
                 self.ws.read(name)

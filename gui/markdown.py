@@ -28,6 +28,8 @@ from .latex import to_text
 from .theme import COLORS as C
 
 COPY_SCHEME = "copy:"                          # the Copy link of a code block: ``copy:<the code, percent-encoded>``
+CODE_HEAD_PAD, CODE_BODY_PAD = 7, 12           # a code block's padding above and below its top bar and its code
+TABLE_PAD = (7, 5)                             # a table's cell padding in a reply, and in reasoning
 
 _OPEN, _CLOSE = "\ue000", "\ue001"            # private-use markers that carry a placeholder through the markdown reader
 _FENCE = re.compile(r"^\s*(```+|~~~+)")
@@ -265,15 +267,16 @@ def _code_html(info: str, code: str, style: str) -> str:
     size, bar = ("12px", "11px") if quiet else ("13px", "12px")
     payload = quote(code, safe="")
     mono = "font-family:'DejaVu Sans Mono','Menlo','Consolas',monospace"
-    return (f'<table width="100%" cellspacing="0" cellpadding="0" border="1" style="{_gap("code", style)};border-collapse:collapse;{C["table_edge"]}'
-            f'border-color:{C["border_strong"]};font-style:normal"><tr><td>'
-            f'<table width="100%" cellspacing="0" cellpadding="0"><tr>'
-            f'<td bgcolor="{C["hover"]}" style="padding:6px 14px"><span style="color:{C["text_muted"]};font-size:{bar};font-weight:600">'
-            f'{html.escape(label)}</span></td>'
-            f'<td bgcolor="{C["hover"]}" align="right" style="padding:6px 14px"><span style="font-size:{bar}">{_copy_link(payload)}</span></td></tr>'
-            f'<tr><td colspan="2" bgcolor="{C["control"]}" style="padding:12px 16px">'
+    # No borders or backgrounds here: Qt can only draw square, bevelled ones. The transcript paints a rounded card behind
+    # this table (see Transcript._code_cards), from where its first and last paragraphs land.
+    edge = 'margin-top:0px;margin-bottom:0px'
+    return (f'<table width="100%" cellspacing="0" cellpadding="0" style="{_gap("code", style)};font-style:normal"><tr>'
+            f'<td style="padding:{CODE_HEAD_PAD}px 14px"><p style="{edge}"><span style="color:{C["text_muted"]};font-size:{bar};font-weight:600">'
+            f'{html.escape(label)}</span></p></td>'
+            f'<td align="right" style="padding:{CODE_HEAD_PAD}px 14px"><p align="right" style="{edge}"><span style="font-size:{bar}">{_copy_link(payload)}</span></p></td></tr>'
+            f'<tr><td colspan="2" style="padding:{CODE_BODY_PAD}px 16px">'
             f'<pre style="margin:0;white-space:pre-wrap;line-height:135%"><span style="{mono};font-size:{size};color:{C["text"]};font-style:normal">'
-            f'{highlight_html(code, key)}</span></pre></td></tr></table></td></tr></table>')
+            f'{highlight_html(code, key)}</span></pre></td></tr></table>')
 
 
 def mark_copied(markup: str, code: str) -> str:
@@ -289,7 +292,6 @@ _PARAGRAPH = re.compile(r'(<p style=" )margin-top:6px; margin-bottom:6px;')     
 _LIST = re.compile(r'<(ul|ol) style="margin-top:\s*\d+px; margin-bottom:\s*\d+px;([^"]*?)-qt-list-indent:\s*(\d+);')
 _ITEM = re.compile(r'(<li\b[^>]*? style=" )margin-top:\s*\d+px; margin-bottom:\s*\d+px;')
 _TABLE = re.compile(r"<table\b[^>]*>.*?</table>", re.DOTALL)
-_ROW = re.compile(r"<tr>.*?</tr>", re.DOTALL)
 _ZERO_MARGINS = re.compile(r"margin-top:\s*\d+px; margin-bottom:\s*\d+px;")
 _HR = re.compile(r"<hr\s*/?>")
 
@@ -313,15 +315,11 @@ def _heading_html(match: re.Match, style: str) -> str:
 
 
 def _table_html(markup: str, style: str) -> str:
-    """Tables: a header row that stands apart, even padding, and space above and below."""
-    pad = 5 if style == "thinking" else 7
-    opening = (f'<table border="1" cellspacing="0" cellpadding="{pad}" style="{_gap("table", style)};'
-               f'border-collapse:collapse; {C["table_edge"]} border-color:{C["border_strong"]};">')
+    """Tables: even padding and space above and below. Like code blocks, their outline, grid and header tint are painted by
+    the transcript (see Transcript._paint_tables), which knows them by their padding."""
+    pad = TABLE_PAD[style == "thinking"]
+    opening = f'<table cellspacing="0" cellpadding="{pad}" style="{_gap("table", style)}">'
     markup = _ZERO_MARGINS.sub("margin-top:0px; margin-bottom:0px;", markup)        # padding does the spacing, not paragraph margins
-    first = _ROW.search(markup)
-    if first:
-        header = re.sub(r"<td(?=[\s>])", f'<td bgcolor="{C["table_header"]}"', first.group(0))          # one pass: <td> and <td align=...> alike
-        markup = markup[:first.start()] + header + markup[first.end():]
     return opening + markup[markup.index(">") + 1:]
 
 
@@ -379,8 +377,7 @@ def _body(text: str, style: str, depth: int = 0) -> str:
     return _PLACEHOLDER_ANY.sub(anything, _PLACEHOLDER_BLOCK.sub(block, result))
 
 
-@lru_cache(maxsize=256)
-def _render(text: str, signature: tuple, style: str) -> str:
+def _render_uncached(text: str, signature: tuple, style: str) -> str:
     inner = _FIRST_TOP.sub("margin-top:0px", _body(text, style), count=1)      # the label above the reply provides the space
     if style == "thinking":
         inner = _trim_edges(inner)                                              # the box around the reasoning pads it evenly: no stray space under its last block
@@ -390,7 +387,13 @@ def _render(text: str, signature: tuple, style: str) -> str:
     return f'<div style="{wrap}">{inner}</div>'
 
 
+_render = lru_cache(maxsize=256)(_render_uncached)
+# Very long texts are kept in a much smaller cache: every redraw of one still being written adds an entry.
+_render_long = lru_cache(maxsize=6)(_render_uncached)
+
+
 def to_html(text: str, style: str = "reply") -> str:
     """Themed HTML for a model reply ("reply") or its reasoning ("thinking"); cached, since a transcript is
     re-drawn for every streamed chunk."""
-    return _render(text, _signature(), style) if text.strip() else ""
+    if not text.strip(): return ""
+    return (_render if len(text) <= 24_000 else _render_long)(text, _signature(), style)

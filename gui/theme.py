@@ -274,6 +274,8 @@ QListWidget::item {{ padding: 11px 8px; border-radius: 6px; color: {text_subtle}
 QListWidget::item:hover {{ background: {hover}; }}
 QListWidget[locked="true"]::item:hover:!selected {{ background: transparent; }}
 QListWidget::item:selected {{ background: {accent_wash}; color: {text}; }}
+QListWidget#workspaceList {{ background: {control}; border: 1px solid {border}; border-radius: 8px; padding: 4px; }}
+QListWidget#workspaceList::item {{ padding: 7px 8px; }}
 QProgressBar {{ background: {control}; border: none; border-radius: 6px; min-height: 12px; text-align: center; }}
 QProgressBar::chunk {{ background: {grad_progress}; border-radius: 6px; }}
 QStatusBar {{ background: {surface}; color: {text_muted}; }}

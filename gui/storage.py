@@ -103,11 +103,23 @@ def _image_names(message: dict) -> list[str]:
     return [i["file"] for i in message.get("images") or [] if isinstance(i, dict) and isinstance(i.get("file"), str)]
 
 
+def file_entries(message: dict) -> list[dict]:
+    """The text files a message carries (history is data from disk, so anything malformed is skipped)."""
+    return [{"file": f["file"], "name": str(f.get("name") or "file"), "chars": f["chars"] if isinstance(f.get("chars"), int) else 0,
+             "path": f["path"] if isinstance(f.get("path"), str) else ""}
+            for f in message.get("files") or [] if isinstance(f, dict) and isinstance(f.get("file"), str)]
+
+
+def _picture_paths(message: dict) -> list[str]:
+    """Where the pictures of a message were copied to in the chat's workspace."""
+    return [i["path"] for i in message.get("images") or [] if isinstance(i, dict) and isinstance(i.get("path"), str)]
+
+
 def is_unnamed(chat: dict) -> bool:
     """Whether a chat still has the name the app gave it: nobody, person or model, has named it."""
     if chat.get("named"): return False
     title = re.sub(r" \((?:copy|branch)(?: \d+)?\)$", "", str(chat.get("title", "")))
-    if title in ("", "New conversation", "Temporary chat", "Picture chat", "Conversation"): return True
+    if title in ("", "New conversation", "Temporary chat", "Picture chat", "File chat", "Conversation"): return True
     first = next((m.get("content", "") for m in chat.get("messages", []) if m.get("role") == "user"), "")
     return title == " ".join(str(first).split())[:45]           # chats from before names were marked
 
@@ -123,13 +135,16 @@ def completed_context(messages: list[dict]) -> list[dict]:
     The result may end with a question that has no reply yet; `prompt_messages` joins that to the new message.
 
     A message of yours may carry pictures. A turn that has any gets an ``images`` list of the stored file names, in
-    order; the window turns those into what the model reads (or leaves them out for a model that cannot see). A
+    order; the window turns those into what the model reads (or leaves them out for a model that cannot see). Text
+    files are carried the same way, as ``files`` (see gui.documents), with ``picture_paths`` for workspace copies. A
     reply that is only speech (a text-to-speech model's) has no text to carry forward, so it is left out like a failed one."""
     turns: list[list] = []                       # [role, [parts]]; roles alternate; a part is (message index, text, image names, tool records)
+    attached: dict[int, tuple[list, list]] = {}  # message index -> (its files, where its pictures were copied)
     for i, message in enumerate(messages):
         role, text, images = message.get("role"), message.get("content"), _image_names(message)
         if role == "user":
-            if not text and not images: continue
+            attached[i] = (file_entries(message), _picture_paths(message))
+            if not text and not images and not attached[i][0]: continue
             if turns and turns[-1][0] == "user": turns[-1][1].append((i, text or "", images, []))
             else: turns.append(["user", [(i, text or "", images, [])]])
         elif role == "assistant":
@@ -145,6 +160,9 @@ def completed_context(messages: list[dict]) -> list[dict]:
         turn = {"role": role, "content": "\n\n".join(text for _, text, _, _ in parts if text)}
         images = [name for _, _, names, _ in parts for name in names]
         if images: turn["images"] = images
+        for key, position in (("files", 0), ("picture_paths", 1)):
+            found = [item for i, _, _, _ in parts if i in attached for item in attached[i][position]]
+            if found: turn[key] = found
         records, offset = [], 0                  # tool records say where in their own reply they happened; joined replies shift
         for n, (_, text, _, tools) in enumerate(parts):
             records += [{**r, "at": offset + min(r.get("at", 0), len(text)), "round": f"{n}.{r.get('round', 0)}"} for r in tools]
@@ -158,19 +176,20 @@ def completed_context(messages: list[dict]) -> list[dict]:
     return context
 
 
-def prompt_messages(messages: list[dict], text: str, images: list[str] = ()) -> list[dict]:
-    """What is sent to the model for a new message: the history, then `text` (and any `images`, as stored file names),
-    still alternating and ending on a user turn."""
+def prompt_messages(messages: list[dict], text: str, images: list[str] = (), files: list[dict] = (), picture_paths: list[str] = ()) -> list[dict]:
+    """What is sent to the model for a new message: the history, then `text` (and any `images`, as stored file names,
+    and `files`, as the message records them), still alternating and ending on a user turn."""
     context = completed_context(messages)
     if context and context[-1]["role"] == "user":    # a question still waiting for its reply joins the new one
         last = context[-1]
         joined = {"role": "user", "content": "\n\n".join(t for t in (last["content"], text) if t)}
-        pictures = [*last.get("images", []), *images]
-        if pictures: joined["images"] = pictures
+        for key, new in (("images", images), ("files", files), ("picture_paths", picture_paths)):
+            if last.get(key) or new: joined[key] = [*last.get(key, []), *new]
         context[-1] = joined
         return context
     turn = {"role": "user", "content": text}
-    if images: turn["images"] = list(images)
+    for key, new in (("images", images), ("files", files), ("picture_paths", picture_paths)):
+        if new: turn[key] = list(new)
     return context + [turn]
 
 

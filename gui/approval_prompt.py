@@ -70,7 +70,7 @@ class ApprovalPrompt(ModalOverlay):
                           "rename": ("Rename this file?", f"rename {change.path} to {change.new_path}")}[change.kind]
         self.title.setText(heading)
         self.summary.setText(f"The model in \u201c{chat_title}\u201d wants to {wants}")
-        where = f"In Workspace/{folder}. "
+        where = f"In {folder}. "
         self.note.setText(where + ("This temporary chat is not saved, but its files stay on disk." if temporary else
                                    "Nothing changes until you approve."))
         self.highlighter.active = change.kind == "edit"

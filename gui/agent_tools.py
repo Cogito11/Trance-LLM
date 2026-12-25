@@ -10,7 +10,7 @@ import json
 
 from . import utilities
 from .utilities import ToolError
-from .workspace import Change, Workspace, WorkspaceError
+from .workspace import PICTURE_SUFFIXES, Change, Workspace, WorkspaceError
 
 # key -> (title, what the switch says). The key is also the function name the model calls.
 WORKSPACE = {
@@ -57,7 +57,7 @@ def _boolean(description): return {"type": "boolean", "description": description
 _PATH = _string("File path relative to the workspace, such as notes.md or site/index.html")
 
 
-def _definition(name: str, can_read: bool) -> dict:
+def _definition(name: str, can_read: bool, sees: bool = False) -> dict:
     if name == "list_files":
         return _function(name, "List the files in this chat's workspace folder.", {}, [])
     if name == "search_files":
@@ -73,7 +73,8 @@ def _definition(name: str, can_read: bool) -> dict:
         return _function(name, "Give this conversation a new name. Its workspace folder is renamed to match.",
                          {"title": _string("A short title, 2 to 6 words")}, ["title"])
     if name == "read_file":
-        return _function(name, "Read a text file from the workspace. Long files come in parts.",
+        return _function(name, "Read a text file from the workspace. Long files come in parts."
+                               + (" For a picture file, you are shown the picture." if sees else ""),
                          {"path": _PATH, "start_line": _integer("First line to return, starting at 1")}, ["path"])
     if name == "create_file":
         return _function(name, "Create a new text file in the workspace. It cannot replace an existing file.",
@@ -115,17 +116,18 @@ def _definition(name: str, can_read: bool) -> dict:
     raise KeyError(name)
 
 
-def definitions(enabled) -> list[dict]:
-    """The `tools` list for a request, in a fixed order."""
-    return [_definition(name, "read_file" in enabled) for name in (*WORKSPACE, *UTILITIES) if name in enabled]
+def definitions(enabled, sees: bool = False) -> list[dict]:
+    """The `tools` list for a request, in a fixed order. ``sees`` is whether the model can be shown pictures."""
+    return [_definition(name, "read_file" in enabled, sees) for name in (*WORKSPACE, *UTILITIES) if name in enabled]
 
 
 @dataclass
 class Outcome:
     label: str                      # one line for the conversation: what was done
     result: str = ""                # what the model is told
-    status: str = "ok"              # "ok", "error", or "approval" when `change` is waiting for the person
+    status: str = "ok"              # "ok", "error", "approval" when `change` is waiting for the person, or "picture"
     change: Change | None = None
+    path: str = ""                  # for "picture": the workspace file the model is to be shown
 
 
 def _clip(text: str, limit: int = RESULT_CHARS) -> str:
@@ -169,7 +171,7 @@ def _source(arguments: dict, enabled, workspace) -> str:
     return text
 
 
-def prepare(name: str, raw_arguments: str, enabled, workspace, rename=None) -> Outcome:
+def prepare(name: str, raw_arguments: str, enabled, workspace, rename=None, sees: bool = False) -> Outcome:
     """Run one call. ``workspace`` is a function returning this chat's Workspace, called only if a file is needed.
     ``rename`` renames the chat and returns anything the model should also be told.
 
@@ -201,6 +203,10 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, rename=None) -> O
             return Outcome(f"Listed {len(files)} file{'s' if len(files) != 1 else ''}", _clip(body + ("\n(More files not shown.)" if more else "")))
         if name == "read_file":
             path, start = _need(arguments, "path"), utilities._whole(arguments.get("start_line", 1), "start_line")
+            if path.strip().lower().endswith(PICTURE_SUFFIXES):
+                if not sees: raise ToolError("That is a picture, and this model cannot see pictures.")
+                shown = workspace().picture(path)[1]
+                return Outcome(f"Viewed {_short(shown)}", status="picture", path=shown)
             lines = workspace().read(path).split("\n")
             start = max(1, start)
             if start > len(lines): raise ToolError(f"The file has only {len(lines)} lines.")

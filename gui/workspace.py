@@ -1,6 +1,7 @@
-"""One chat's folder inside the home's Workspace folder: the only files a model can reach. No Qt here.
+"""A chat's workspace folder: the only files a model can reach. No Qt here.
 
-Every path a model names is relative to that folder. Absolute paths, "..", links, and names that Windows would
+It is a folder inside the home's Workspace folder, the chat's own unless the person picked another one there, or a
+folder elsewhere on the computer that they chose. Every path a model names is relative to it. Absolute paths, "..", links, and names that Windows would
 read as something else are refused here, whatever the model or the chat history says.
 """
 from __future__ import annotations
@@ -13,8 +14,10 @@ import re
 import shutil
 import stat
 import tempfile
+import unicodedata
+import zipfile
 
-MAX_READ_BYTES = 1 << 20            # the largest file a model (or a utility) can open
+MAX_READ_BYTES = 4 << 20            # the largest file a model (or a utility) can open, and the largest that can be attached
 MAX_WRITE_BYTES = 256 * 1024        # the largest file a model can create or leave behind
 MAX_FILES = 200                     # a chat's folder stops growing here
 MAX_FOLDERS = 100
@@ -22,6 +25,12 @@ MAX_SEARCH_BYTES = 20 << 20         # how much one search reads before it gives 
 MAX_SEARCH_MATCHES = 60
 MAX_DEPTH = 6
 MAX_COPY_BYTES = 100 << 20          # what a branched or duplicated chat takes with it
+ATTACHMENTS = "attachments"         # where the person's attached files are copied; the model may read them but not change them
+MAX_PICTURE_BYTES = 20 << 20
+PICTURE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+# A folder the person chose elsewhere is often a project: bigger and deeper than one made here.
+EXTERNAL_FILES, EXTERNAL_FOLDERS, EXTERNAL_DEPTH = 2_000, 500, 12
+EXTERNAL_SKIPPED = ("node_modules", "__pycache__", "venv")       # left out of listings and searches of such a folder
 
 _RESERVED = {"con", "prn", "aux", "nul", "conin$", "conout$", *(f"{port}{n}" for port in ("com", "lpt") for n in "0123456789\u00b9\u00b2\u00b3")}
 # Not allowed in a name: what Windows refuses, control characters, and the marks that reorder text on screen (which
@@ -45,13 +54,164 @@ def _suffix(chat_id: str) -> str:
     return text[:8] if re.fullmatch(r"[0-9a-f]{8,}", text) else hashlib.sha256(text.encode()).hexdigest()[:8]
 
 
+def valid_name(name) -> bool:
+    """Whether ``name`` can be a folder directly inside Workspace."""
+    return (isinstance(name, str) and 0 < len(name) <= 120 and name not in (".", "..") and name == name.rstrip(" .")
+            and not re.search(r"[\\/]", name) and not _UNUSABLE.search(name) and name.split(".")[0].casefold() not in _RESERVED)
+
+
+def own_folder(chat: dict, name) -> bool:
+    """Whether ``name`` is a folder made for this chat, going by the part of its id in the name."""
+    return isinstance(name, str) and bool(re.fullmatch(r"[\w-]{1,80}", name)) and name.endswith("-" + _suffix(chat.get("id", "")))
+
+
 def folder_for(chat: dict) -> str:
-    """The chat's folder name. The one saved with the chat wins, so renaming the chat does not move its files; a saved
-    name that is not a plain folder belonging to this chat is replaced (history is data from disk)."""
+    """The chat's folder name inside Workspace. The one saved with the chat wins, so renaming the chat does not move its
+    files. A saved name that is neither this chat's own folder nor one the person picked (``workspace_chosen``) is
+    replaced, as is anything that is not a plain folder name (history is data from disk)."""
     name, chat_id = chat.get("workspace"), chat.get("id", "")
+    if chat.get("workspace_chosen"):
+        if valid_name(name): return name
+        chat.pop("workspace_chosen")
     if not (isinstance(name, str) and re.fullmatch(r"[\w-]{1,80}", name) and name.endswith("-" + _suffix(chat_id))):
         name = chat["workspace"] = folder_name(chat.get("title", ""), chat_id)
     return name
+
+
+def _same(one: Path, other: Path) -> bool:
+    try: return os.path.samefile(one, other)
+    except (OSError, ValueError): return False
+
+
+def _within(path: Path, folder: Path) -> bool:
+    """Whether ``path`` is ``folder`` or inside it, however either is spelled (``/users`` for ``/Users`` on macOS)."""
+    return path.is_relative_to(folder) or any(_same(part, folder) for part in (path, *path.parents))
+
+
+def folder_problem(path, protected=()) -> str:
+    """Why a folder elsewhere on the computer cannot be a workspace, or "" when it can. ``protected`` are the app's own
+    folders; nothing that holds them, or lies inside them, may be handed to a model."""
+    if str(path).replace("/", "\\").startswith("\\\\"): return "Network and device paths cannot be used."
+    try:
+        real = Path(path).resolve(strict=True)
+        if not Path(path).is_absolute() or not real.is_dir(): return "That is not a folder."
+    except (OSError, RuntimeError, ValueError): return "That folder cannot be opened."
+    if real.parent == real: return "A whole drive is too broad. Choose a folder."
+    home = Path.home().resolve()
+    if _within(home, real): return "Your home folder is too broad. Choose a folder inside it."
+    if any(part.startswith(".") for part in real.parts[1:]): return "Hidden folders often hold keys and settings, so they cannot be used."
+    for kept in protected:
+        kept = Path(kept).resolve()
+        if _within(real, kept) or _within(kept, real): return "That folder holds the app\u2019s own files. Choose another."
+    if os.name == "nt":
+        system = [os.environ.get(k) for k in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA")]
+    else:
+        system = ["/bin", "/boot", "/dev", "/etc", "/lib", "/proc", "/run", "/sbin", "/sys", "/usr", "/var", "/private",
+                  "/System", "/Library", "/Applications", str(home / "Library")]
+    # The temporary folder, removable drives and on some systems the home folder sit under one of these, and are
+    # ordinary places for files. (A listed folder that is itself inside one of these stays refused.)
+    allowed = [Path(tempfile.gettempdir()).resolve(), Path("/run/media"), home]
+    for folder in filter(None, system):
+        folder = Path(folder).resolve()
+        if _within(folder, real) or (_within(real, folder) and not any(_within(real, ok) and not _within(folder, ok) for ok in allowed)):
+            return "That folder belongs to the system or to installed programs."
+    return ""
+
+
+def create_workspace(base: Path, wanted: str) -> str:
+    """Make a new, empty folder in Workspace named after ``wanted``; returns the name it got."""
+    words = re.sub(r"[^\w-]+", "-", str(wanted or "")).strip("-_").lower()
+    words = words.encode("utf-8")[:60].decode("utf-8", "ignore").strip("-_") or "workspace"
+    if words.split(".")[0] in _RESERVED: words += "-folder"
+    Path(base).mkdir(parents=True, exist_ok=True)
+    for number in range(1, 1000):
+        name = words if number == 1 else f"{words}-{number}"
+        try: (Path(base) / name).mkdir()
+        except FileExistsError: continue
+        except OSError as error: raise WorkspaceError(f"Could not create the folder: {error.strerror or error}") from error
+        return name
+    raise WorkspaceError("There are too many folders with that name.")
+
+
+def _walk(root: Path):
+    """Every ordinary file under ``root`` as (path, stat), never following a link."""
+    pending = [root]
+    while pending:
+        try:
+            with os.scandir(pending.pop()) as found: entries = list(found)
+        except OSError: continue
+        for entry in entries:
+            path = Path(entry.path)
+            if _is_link(path): continue
+            if entry.is_dir(follow_symlinks=False): pending.append(path)
+            elif entry.is_file(follow_symlinks=False):
+                try: yield path, entry.stat(follow_symlinks=False)
+                except OSError: continue
+
+
+def measure(folder: Path) -> tuple[int, int, float]:
+    """(files, bytes, when the newest was written) of a workspace folder."""
+    count, size, newest = 0, 0, 0.0
+    for _path, info in _walk(Path(folder)):
+        count += 1; size += info.st_size; newest = max(newest, info.st_mtime)
+    return count, size, newest
+
+
+def list_workspaces(base: Path) -> list[dict]:
+    """The folders in Workspace, most recently written first."""
+    out = []
+    try:
+        with os.scandir(base) as found: entries = list(found)
+    except OSError: return []
+    for entry in entries:
+        path = Path(entry.path)
+        if _is_link(path) or not entry.is_dir(follow_symlinks=False) or not valid_name(entry.name): continue
+        count, size, newest = measure(path)
+        out.append({"name": entry.name, "files": count, "bytes": size, "modified": newest})
+    return sorted(out, key=lambda row: (-row["modified"], row["name"].casefold()))
+
+
+def _remove_tree(folder: Path) -> None:
+    with os.scandir(folder) as found: entries = list(found)
+    for entry in entries:
+        path = Path(entry.path)
+        if _is_link(path):                      # remove the link itself, never what it points at
+            try: path.unlink()
+            except OSError: path.rmdir()
+        elif entry.is_dir(follow_symlinks=False): _remove_tree(path)
+        else:
+            try: path.unlink()
+            except PermissionError: os.chmod(path, stat.S_IWRITE | stat.S_IREAD); path.unlink()
+    folder.rmdir()
+
+
+def delete_workspace(base: Path, name: str) -> None:
+    """Permanently delete one folder of Workspace and everything in it."""
+    if not valid_name(name): raise WorkspaceError("That is not a workspace folder.")
+    folder = Path(base) / name
+    if _is_link(folder): raise WorkspaceError(f"{name} is a link, so it was left alone.")
+    try:
+        if folder.is_dir(): _remove_tree(folder)
+    except OSError as error: raise WorkspaceError(f"Could not delete all of {name}: {error.strerror or error}") from error
+
+
+def export_workspaces(base: Path, names: list[str], target: Path) -> int:
+    """Write the chosen workspace folders into one zip file; returns how many files went in."""
+    folders = [(name, Path(base) / name) for name in names if valid_name(name)]
+    target, count = Path(target), 0
+    temporary = target.with_name(target.name + ".part")
+    try:
+        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
+            for name, folder in folders:
+                if _is_link(folder): continue
+                for path, info in _walk(folder):
+                    if info.st_nlink > 1 or path.resolve() in (temporary.resolve(), target.resolve()): continue
+                    archive.write(path, f"{name}/{path.relative_to(folder).as_posix()}"); count += 1
+        temporary.replace(target)
+    except (OSError, ValueError) as error:
+        temporary.unlink(missing_ok=True)
+        raise WorkspaceError(f"Could not export: {getattr(error, 'strerror', None) or error}") from error
+    return count
 
 
 def rename_folder(base: Path, chat: dict, title: str) -> None:
@@ -70,7 +230,14 @@ def rename_folder(base: Path, chat: dict, title: str) -> None:
     chat["workspace"] = new
 
 
-def _parts(relative) -> list[str]:
+def _listed(folder: Path, name: str) -> bool:
+    """Whether ``folder`` holds an entry really called ``name`` (case and accent encoding aside)."""
+    wanted = unicodedata.normalize("NFC", name).casefold()
+    with os.scandir(folder) as found:
+        return any(unicodedata.normalize("NFC", entry.name).casefold() == wanted for entry in found)
+
+
+def _parts(relative, depth: int = MAX_DEPTH) -> list[str]:
     if not isinstance(relative, str) or not relative.strip():
         raise WorkspaceError("Give a file path, such as notes.md or site/index.html.")
     text = relative.strip().replace("\\", "/")
@@ -78,7 +245,7 @@ def _parts(relative) -> list[str]:
         raise WorkspaceError("Use a path inside the workspace, such as notes.md. Absolute paths are not allowed.")
     parts = [part for part in text.split("/") if part not in ("", ".")]
     if not parts: raise WorkspaceError("Give a file name.")
-    if len(parts) > MAX_DEPTH: raise WorkspaceError(f"Use at most {MAX_DEPTH - 1} folders in a path.")
+    if len(parts) > depth: raise WorkspaceError(f"Use at most {depth - 1} folders in a path.")
     for part in parts:
         if part == "..": raise WorkspaceError("Paths cannot leave the workspace ('..' is not allowed).")
         if _UNUSABLE.search(part) or part != part.rstrip(" ."):
@@ -87,6 +254,17 @@ def _parts(relative) -> list[str]:
             raise WorkspaceError(f"'{part}' is a reserved name on Windows. Choose another.")
         if len(part.encode("utf-8")) > 120: raise WorkspaceError("That file name is too long.")
     return parts
+
+
+def safe_name(name: str) -> str:
+    """A file name for an attached file: the person's own name, changed only where the workspace would refuse it."""
+    name = _UNUSABLE.sub("_", str(name or "").replace("\\", "/").rsplit("/", 1)[-1]).strip().strip(".").strip() or "file"
+    stem, dot, suffix = name.rpartition(".")
+    if not dot: stem, suffix = name, ""
+    if stem.split(".")[0].rstrip().casefold() in _RESERVED: stem = f"{stem}_"
+    suffix = suffix.encode("utf-8")[:20].decode("utf-8", "ignore")
+    stem = stem.encode("utf-8")[:90].decode("utf-8", "ignore").rstrip(" .") or "file"
+    return f"{stem}.{suffix}" if suffix else stem
 
 
 def _is_link(path: Path) -> bool:
@@ -112,14 +290,33 @@ class Change:
 
 
 class Workspace:
+    external = False
+
     def __init__(self, base: Path, name: str):
-        if not re.fullmatch(r"[\w-]{1,80}", name or ""): raise WorkspaceError("This chat has no usable workspace folder.")
+        if not valid_name(name): raise WorkspaceError("This chat has no usable workspace folder.")
         # The person may keep Workspace itself on another drive through a link; nothing below it may be a link.
         self.root = Path(base).resolve() / name
         self.name = name
 
+    @classmethod
+    def at(cls, folder) -> "Workspace":
+        """A folder elsewhere that the person chose (check it with `folder_problem` first). Hidden files and folders in it
+        stay out of reach, and it is never created, renamed or deleted here."""
+        self = cls.__new__(cls)
+        self.external = True
+        self.root = Path(folder).resolve()
+        self.name = self.root.name
+        return self
+
+    @property
+    def max_files(self) -> int:
+        return EXTERNAL_FILES if self.external else MAX_FILES
+
     def _locate(self, relative) -> tuple[Path, str]:
-        parts = _parts(relative)
+        parts = _parts(relative, EXTERNAL_DEPTH if self.external else MAX_DEPTH)
+        if self.external:
+            if any(part.startswith(".") for part in parts): raise WorkspaceError("Hidden files and folders cannot be used in this workspace.")
+            if not self.root.is_dir(): raise WorkspaceError("The chosen workspace folder is no longer there.")
         current = self.root
         try:
             if _is_link(current): raise WorkspaceError("This chat's workspace folder is a link, so it cannot be used.")
@@ -128,11 +325,61 @@ class Workspace:
                     raise WorkspaceError(f"'{current.name}' is a file, not a folder.")
                 current = current / part
                 if _is_link(current): raise WorkspaceError("Links cannot be opened from the workspace.")
+                # Windows short names ("ATTACH~1") and characters macOS ignores are second spellings of a real name,
+                # which would slip past the rules about names. Only a name as the folder lists it is accepted.
+                if ("~" in part or not part.isascii()) and os.path.lexists(current) and not _listed(current.parent, part):
+                    raise WorkspaceError(f"Use '{part}' exactly as list_files shows it.")
             if not current.resolve().is_relative_to(self.root):
                 raise WorkspaceError("Paths cannot leave the workspace.")
         except (OSError, RuntimeError) as error:
             raise WorkspaceError(f"That path cannot be used: {getattr(error, 'strerror', None) or error}") from error
         return current, "/".join(parts)
+
+    def _locate_for_writing(self, relative) -> tuple[Path, str]:
+        path, shown = self._locate(relative)
+        if shown.split("/")[0].rstrip().casefold() == ATTACHMENTS:
+            raise WorkspaceError(f"Files in '{ATTACHMENTS}' are the user's originals and cannot be changed. Save your own version outside that folder.")
+        return path, shown
+
+    def add_attachment(self, name: str, data: bytes) -> str:
+        """Keep a copy of a file the person attached; returns its path. An identical copy already there is used again,
+        and a different file of the same name is left alone."""
+        wanted = safe_name(name)
+        stem, dot, suffix = wanted.rpartition(".")
+        if not dot: stem, suffix = wanted, ""
+        for number in range(1, 1000):
+            candidate = wanted if number == 1 else f"{stem}-{number}{dot}{suffix}"
+            path, shown = self._locate(f"{ATTACHMENTS}/{candidate}")
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self._locate(shown)
+                try:
+                    with path.open("xb") as target: target.write(data)
+                    return shown
+                except FileExistsError:
+                    info = os.lstat(path)
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == len(data) and path.read_bytes() == data:
+                        return shown
+            except OSError as error:
+                raise WorkspaceError(f"Could not save '{candidate}': {error.strerror or error}") from error
+        raise WorkspaceError(f"There are too many files named like '{wanted}'.")
+
+    def has_file(self, relative) -> bool:
+        """Whether ``relative`` is an ordinary file the workspace tools could be pointed at."""
+        try:
+            info = os.lstat(self._locate(relative)[0])
+        except (OSError, WorkspaceError): return False
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+    def picture(self, relative) -> tuple[Path, str]:
+        """The file behind a picture the model asked to see, checked like any other read."""
+        path, shown = self._locate(relative)
+        try: info = os.lstat(path)
+        except OSError: raise WorkspaceError(f"There is no file named '{shown}' in the workspace.") from None
+        if not stat.S_ISREG(info.st_mode): raise WorkspaceError(f"'{shown}' is not a file.")
+        if info.st_nlink > 1: raise WorkspaceError("Linked files cannot be opened from the workspace.")
+        if info.st_size > MAX_PICTURE_BYTES: raise WorkspaceError(f"'{shown}' is larger than {MAX_PICTURE_BYTES >> 20} MB.")
+        return path, shown
 
     def _read_bytes(self, path: Path, shown: str) -> bytes:
         try:
@@ -165,12 +412,14 @@ class Workspace:
             except OSError as error: raise WorkspaceError(f"Could not list the workspace: {error.strerror or error}") from error
             for entry in entries:
                 if _is_link(Path(entry.path)): continue
+                if self.external and entry.name.startswith("."): continue
                 if entry.is_dir(follow_symlinks=False):
-                    if len(folders) >= MAX_FOLDERS: truncated = True; continue
+                    if self.external and entry.name in EXTERNAL_SKIPPED: continue
+                    if len(folders) >= (EXTERNAL_FOLDERS if self.external else MAX_FOLDERS): truncated = True; continue
                     folders.append(prefix + entry.name)
-                    if prefix.count("/") < MAX_DEPTH - 1: pending.append((Path(entry.path), f"{prefix}{entry.name}/"))
+                    if prefix.count("/") < (EXTERNAL_DEPTH if self.external else MAX_DEPTH) - 1: pending.append((Path(entry.path), f"{prefix}{entry.name}/"))
                 elif entry.is_file(follow_symlinks=False):
-                    if len(files) >= MAX_FILES: truncated = True; continue
+                    if len(files) >= self.max_files: truncated = True; continue
                     files.append((prefix + entry.name, entry.stat(follow_symlinks=False).st_size))
         return files, folders, truncated
 
@@ -215,17 +464,17 @@ class Workspace:
 
     def plan_create(self, relative, content) -> Change:
         if not isinstance(content, str): raise WorkspaceError("'content' must be text.")
-        path, shown = self._locate(relative)
+        path, shown = self._locate_for_writing(relative)
         if path.exists():
             raise WorkspaceError(f"'{shown}' already exists. Change it with edit_file, or choose another name.")
-        if len(self.list_files()[0]) >= MAX_FILES:
+        if not self.external and len(self.list_files()[0]) >= MAX_FILES:
             raise WorkspaceError(f"This workspace already holds {MAX_FILES} files.")
         return Change("create", shown, None, self._encode(content))
 
     def plan_edit(self, relative, old_text, new_text) -> Change:
         if not isinstance(old_text, str) or not isinstance(new_text, str) or not old_text:
             raise WorkspaceError("Give 'old_text' (copied exactly from the file) and 'new_text'.")
-        path, shown = self._locate(relative)
+        path, shown = self._locate_for_writing(relative)
         before = self._read_bytes(path, shown)
         text = before.decode("utf-8-sig")
         newline = "\r\n" if "\r\n" in text else "\n"
@@ -239,16 +488,16 @@ class Workspace:
         return Change("edit", shown, before, after)
 
     def plan_folder(self, relative) -> Change:
-        path, shown = self._locate(relative)
+        path, shown = self._locate_for_writing(relative)
         if os.path.lexists(path): raise WorkspaceError(f"'{shown}' already exists.")
-        if len(self.scan()[1]) + len(shown.split("/")) > MAX_FOLDERS:
+        if not self.external and len(self.scan()[1]) + len(shown.split("/")) > MAX_FOLDERS:
             raise WorkspaceError(f"This workspace already holds {MAX_FOLDERS} folders.")
         return Change("folder", shown, None, b"")
 
     def plan_rename(self, relative, new_relative) -> Change:
         """Rename or move one file within the workspace, never onto another."""
-        source, shown = self._locate(relative)
-        target, new_shown = self._locate(new_relative)
+        source, shown = self._locate_for_writing(relative)
+        target, new_shown = self._locate_for_writing(new_relative)
         try: info = os.lstat(source)
         except OSError: raise WorkspaceError(f"There is no file named '{shown}' in the workspace.") from None
         if not stat.S_ISREG(info.st_mode): raise WorkspaceError(f"'{shown}' is not a file. Only files can be renamed.")
@@ -261,7 +510,7 @@ class Workspace:
 
     def apply(self, change: Change) -> None:
         """Make an approved change. Everything is checked again: time has passed since it was planned."""
-        path, shown = self._locate(change.path)
+        path, shown = self._locate_for_writing(change.path)
         try:
             if change.kind == "folder":
                 self.plan_folder(change.path)

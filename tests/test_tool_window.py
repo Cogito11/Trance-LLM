@@ -316,6 +316,8 @@ class FlowTests(Case):
         self.assertEqual((folder / "notes.md").read_text(), "# Notes\n")
         w.current_chat = original; w._display_chat()
         w._delete_chat(original["id"])
+        self.assertTrue(w.chat_delete_prompt.isVisible()); self.assertIn(original, w.chats)        # it asks first
+        w.chat_delete_prompt.keep_button.click()
         self.assertNotIn(original, w.chats)
         self.assertEqual((folder / "notes.md").read_text(), "# Notes\n")
 
@@ -444,7 +446,7 @@ class NamingTests(Case):
         self.assertEqual(chat["workspace"], "kyoto-trip-plan-" + chat["id"][:8])
         self.assertEqual((self.folder / "plan.md").read_text(), "x")
         self.assertFalse(folder.exists())
-        self.assertIn(chat["workspace"], w.agent_tools.folder_label.text())
+        self.assertIn(chat["workspace"], w.agent_tools.folder_name())
         self.assertEqual(w.chat_list.item(0).text(), "Kyoto trip plan")
         self.assertEqual(self.sent()[0][0]["content"], "help me plan a trip to Kyoto", "the note goes once the chat is named")
         self.assertEqual(self.reply["content"], "")

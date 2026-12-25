@@ -114,9 +114,10 @@ class AttachTests(WindowCase):
     def test_the_attach_button_follows_what_the_loaded_model_can_read(self):
         w = self.w
         self.assertFalse(w.attach_button.isEnabled()); self.assertIn("Load a model", w.attach_button.toolTip())   # nothing loaded
-        self.load("plain"); self.assertFalse(w.attach_button.isEnabled()); self.assertIn("can\u2019t read pictures", w.attach_button.toolTip())
-        self.load("vl"); self.assertTrue(w.attach_button.isEnabled())
-        self.load("audio"); self.assertFalse(w.attach_button.isEnabled())                                          # hears and speaks, does not see
+        self.load("plain"); self.assertTrue(w.attach_button.isEnabled())                                           # text files work with any model that writes
+        self.assertIn("can\u2019t read pictures", w.attach_button.toolTip())
+        self.load("vl"); self.assertTrue(w.attach_button.isEnabled()); self.assertIn("pictures or text files", w.attach_button.toolTip())
+        self.load("tts"); self.assertFalse(w.attach_button.isEnabled())                                            # only speaks: nothing to attach
 
     def test_a_model_that_cannot_see_refuses_pictures_and_stores_nothing(self):
         self.load("plain")
@@ -292,8 +293,9 @@ class SpeechWindowTests(WindowCase):
         self.assertEqual(len(self.media_files()), 1)
         w._branch_chat(1)                                                                                           # a branch shares the picture
         branch_id = w.current_chat["id"]; original = next(c for c in w.chats if c["id"] != branch_id)
-        w._delete_chat(original["id"]); self.assertEqual(len(self.media_files()), 1)                               # still used by the branch
-        w._delete_chat(branch_id); self.assertEqual(self.media_files(), [])
+        w._delete_chat(original["id"]); w.chat_delete_prompt.keep_button.click()       # the picture was also copied to its workspace
+        self.assertEqual(len(self.media_files()), 1)                                                                # still used by the branch
+        w._delete_chat(branch_id); w.chat_delete_prompt.keep_button.click(); self.assertEqual(self.media_files(), [])
 
     def test_downloading_a_reply_saves_an_identical_file(self):
         w = self.w; self.load("audio"); reply = self.send("hello")[1]
@@ -518,7 +520,7 @@ class PanelSectionTests(WindowCase):
 
     def test_the_attach_button_is_a_circle_with_a_plus(self):
         b = self.w.attach_button
-        self.assertEqual((b._kind, b._circle, b.width(), b.height()), ("plus", True, 28, 28)); self.assertEqual(b.accessibleName(), "Attach pictures")
+        self.assertEqual((b._kind, b._circle, b.width(), b.height()), ("plus", True, 28, 28)); self.assertEqual(b.accessibleName(), "Attach files")
         self.load("vl"); self.assertTrue(b.isEnabled()); image = b.grab().toImage()
         self.assertEqual(image.pixelColor(0, 0).alpha() if image.hasAlphaChannel() else 0, 0)                      # the corner is outside the circle: nothing is drawn there
 

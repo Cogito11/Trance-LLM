@@ -1,9 +1,10 @@
-"""Pictures attached to messages and speech a model produced: where they are kept and how they are read.
+"""Pictures and text files attached to messages, and speech a model produced: where they are kept and how they are read.
 
 No Qt in here (``prepare_image`` is in ``gui/attachments.py``). Media never goes into ``chats.json``: each file lives in
 ``<state>/media/`` under a random name and a message only remembers that name, as
 
-* a message of yours: ``"images": [{"file": "3fa9.jpg", "name": "cat.jpg", "width": 800, "height": 600}]``
+* a message of yours: ``"images": [{"file": "3fa9.jpg", "name": "cat.jpg", "width": 800, "height": 600}]`` and
+  ``"files": [{"file": "9c1d.txt", "name": "data.csv", "chars": 1234}]`` (see ``gui/documents.py``)
 * a reply: ``"audio": {"file": "b7e1.wav", "seconds": 3.2, "voice": "female"}``
 
 Files are never changed after they are written, so a duplicated or branched chat simply points at the same files, and
@@ -53,7 +54,7 @@ def data_url(state: Path, name: str) -> str | None:
 def message_files(message: dict) -> set[str]:
     """The media names one message refers to."""
     names = set()
-    for item in message.get("images") or []:
+    for item in [*(message.get("images") or []), *(message.get("files") or [])]:
         if isinstance(item, dict) and isinstance(item.get("file"), str): names.add(item["file"])
     audio = message.get("audio")
     if isinstance(audio, dict) and isinstance(audio.get("file"), str): names.add(audio["file"])

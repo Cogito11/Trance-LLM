@@ -19,6 +19,7 @@ MAX_ARGUMENT_CHARS = 1 << 20
 HISTORY_CHARS = 2_000           # how much of an old result or argument later prompts carry
 DECLINED = "The user declined this request. Do not try it again unless they ask."
 NOT_RUN = "Not run: the reply was stopped."
+SHOWN = "The picture {path} is now shown with the user's message above. Read it again if you need to see it in a later reply."
 
 
 def new_id() -> str:
@@ -85,6 +86,8 @@ class ToolSession:
     def __init__(self, prompt: list[dict], settings: dict, definitions: list[dict], enabled: set[str], *,
                  limit: int = DEFAULT_LIMIT, auto_approve: bool = False, naming: bool = False):
         self.prompt = list(prompt)
+        self.question = len(self.prompt) - 1          # the message being answered: pictures the model asks for go with it
+        self.pictures: dict[str, str] = {}            # workspace path -> data URL, shown for the rest of this reply
         self.settings = dict(settings)
         self.definitions, self.enabled = definitions, set(enabled)
         self.limit, self.auto_approve = limit, auto_approve
@@ -117,6 +120,19 @@ class ToolSession:
     def request_settings(self) -> dict:
         """What the next request is sent with. After the last allowed call the model is told to answer in words."""
         return {**self.settings, "tools": self.definitions, "tool_choice": "none" if self.exhausted else "auto"}
+
+    def messages(self) -> list[dict]:
+        """The prompt to send. A picture the model asked to see is added to the message being answered: unlike a tool
+        result, a message of the person's can hold a picture with every chat template."""
+        out = list(self.prompt)
+        if self.pictures:
+            turn = out[self.question]
+            content = turn.get("content", "")
+            parts = list(content) if isinstance(content, list) else ([{"type": "text", "text": content}] if content else [])
+            for path, url in self.pictures.items():
+                parts += [{"type": "text", "text": f"[Picture from the workspace: {path}]"}, {"type": "image_url", "image_url": {"url": url}}]
+            out[self.question] = {**turn, "content": parts}
+        return out
 
     def count(self, event: dict) -> None:
         tokens, elapsed = event.get("generated_tokens", 0) or 0, event.get("elapsed_seconds", 0) or 0

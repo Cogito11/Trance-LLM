@@ -31,11 +31,22 @@ The **Think** toggle turns on a model's thinking mode. It works only for GGUF mo
 
 Some models have several levels (a template that takes `reasoning_effort`, as gpt-oss does). For those, **Think** opens a list with **Low**, **Medium** and **High**, plus **Off** and **Minimal** when the template allows them.
 
+## Attaching files
+
+The round **+** button beside **Think** attaches files to your next message. You can also paste them (**Ctrl+V**) or drop them into the message box. They wait above the box, each with a button to remove it, and a message can be sent with files and no text.
+
+- **Text files** work with any model that writes: plain text, Markdown, code, CSV, JSON, logs and any other file that is really text, up to 4 MB and ten per message. PDFs, Word documents and other binary files are refused.
+- **Pictures** need a vision model (see below).
+- **A copy goes into the chat's workspace**, in its `attachments/` folder, and the model is told it is there. The model can read these copies but cannot edit or rename them. A temporary chat only writes them when a workspace tool is on, or when you save the chat.
+- **Small text files also go straight into the model's context**, so no tool is needed. "Small" depends on the context window: one file up to about 30% of it, all files together about 40%, newest first (at the usual 8192 tokens, roughly 7,000 characters per file). Larger files are only named to the model, which opens them with **Read files**; if that is off, the status bar says the model did not see the file. To name files only and never paste them in, turn off **Settings → Add text documents directly to model context if small enough**.
+
+Files stay part of the conversation for later questions. The figure beside a waiting file is a rough estimate of the tokens it would take.
+
 ## Pictures and speech
 
 What a model can take in and put out depends on the files it comes with, and the app follows whatever the running llama.cpp server reports for the loaded model. The picker's list hints at it before you load anything: **Vision**, **Hears speech**, **Speaks** or **Text to speech** after a model's details.
 
-- **Pictures (vision models).** A vision model comes with a projector file named `mmproj-*.gguf` in the same folder. The app finds it and starts the model with it. When the loaded model can read pictures, the round **+** button beside **Think** is active: click it, or paste a picture (**Ctrl+V**) or drop picture files into the message box. Up to six pictures wait above the box as thumbnails, each with a button to remove it. They go with your next message and appear above it in the chat; click one to open it full size. A picture can be sent without any text. Pictures are scaled down to at most 1568 pixels on the long side, and WebP files are converted, because llama.cpp cannot read WebP. Pictures stay part of the conversation for later questions. If you continue the chat with a model that cannot see, the pictures are left out and the reply says how many.
+- **Pictures (vision models).** A vision model comes with a projector file named `mmproj-*.gguf` in the same folder. The app finds it and starts the model with it. When the loaded model can read pictures, attach them with the round **+** button, or paste or drop them into the message box. Up to six pictures wait above the box as thumbnails, each with a button to remove it. They go with your next message and appear above it in the chat; click one to open it full size. A picture can be sent without any text. Pictures are scaled down to at most 1568 pixels on the long side, and WebP files are converted, because llama.cpp cannot read WebP. Pictures stay part of the conversation for later questions. If you continue the chat with a model that cannot see, the pictures are left out and the reply says how many.
 - **Speech (text-to-speech and audio models).** A model that can speak is told apart by what the server reports: a **speech-only** model (a text-to-speech model) turns each message you send into audio, and the box asks for "the text to be spoken". A model that writes *and* speaks, such as LFM3-Audio, gets a speaker button beside Think: with it on, the reply is written first and then spoken, so you can read it while the audio is made; with it off you get an ordinary text reply. The **Voice** row in the generation panel picks among the voices the model offers, and each model remembers its own.
 - **Speech options.** The **Speech** section of the generation panel has what a speech model can take beyond the voice, and each model remembers its own. **Reference voice** is a short recording (wav or mp3, 30 seconds or less) of a voice to copy, and **Reference text** is what is said in it; models such as Qwen3-TTS and Chatterbox clone a voice this way, and a few (Pocket TTS) need one to speak at all. A reference replaces the predefined **Voice**. A model with no voice of its own, such as the Qwen3-TTS Base model, makes one up for each request and can even change it between sentences. When a model offers no voices and you have not chosen a reference clip, the app speaks it one sentence at a time and gives it the first sentence's audio as the voice to follow, so the whole reply stays in one voice; a model that refuses a reference is spoken to in the ordinary way instead. Choosing your own reference clip is still the way to get a particular voice. **Language** is a code such as `en`, `de` or `zh`, and **Speed** is relative to the model's own pace. Models differ in what they accept, so an option a model does not support is refused by the server and the message is shown under the reply, which keeps its written text. A model's written reply is spoken without its Markdown marks, with code blocks and addresses summarised. Long text is sent in pieces of a few sentences, because a speech model stops after a fixed number of audio frames (around 40 seconds), and the audio is joined, so nothing is cut off.
 - **Which models.** The model must be a llama.cpp speech model: a GGUF with its `mmproj-*.gguf` beside it. Find models downloads the projector together with the model (the row says "with projector"). Files that belong to other programs, such as the `qwen-tokenizer-*` codec of the `qwentts.cpp` project, are not llama.cpp models and are hidden from the list.
@@ -77,9 +88,9 @@ Tools need a **GGUF model**, and one trained to call them: the panel says so whe
 
 **Tool call limit per turn** is the most calls the reply to one message can make, from 1 to 20 (10 at first). After the last one the model has to answer in words. This setting is shared by all chats and is remembered.
 
-**Workspace** gives the model one folder, `Workspace/<chat>/` in your home folder, and no way out of it. Absolute paths, `..` and links are refused.
+**Workspace** gives the model one folder and no way out of it: at first `Workspace/<chat>/` in your home folder, or one you choose (see below). Absolute paths, `..` and links are refused.
 
-- **List files**, **Search files** and **Read files** work without asking. Search looks through file names and the text of files. Files must be UTF-8 text of at most 1 MB; long ones are read in parts.
+- **List files**, **Search files** and **Read files** work without asking. Search looks through file names and the text of files. Files must be UTF-8 text of at most 4 MB; long ones are read in parts. A vision model can also use **Read files** to look at a picture in the folder again.
 - **Create folders**, **Create files**, **Edit files** and **Rename files** change the folder. Rename moves one file to a new name or subfolder; it does not rename folders. Nothing replaces an existing file. A file can be at most 256 KB, and a chat's folder can grow to 200 files and 100 folders.
 
 **File changes**, under those switches, says what happens before a change:
@@ -87,19 +98,38 @@ Tools need a **GGUF model**, and one trained to call them: the panel says so whe
 - **Always ask for approval** (the choice for every chat at first) shows you the whole new file, the lines an edit removes and adds, or the old and new name. Choose **Approve**, **Decline** (also Escape) or **Stop reply**. An edit is refused if the file changed while you were deciding.
 - **Always approve** makes each change as soon as the model asks. It applies from your next message; switching back to asking applies at once. Like the switches, it belongs to one chat and resets when the app closes.
 
-There is no tool to delete or run a file. There is also **no undo**: an edit replaces the old text, so copy anything you cannot lose, especially before choosing Always approve. **Open folder** shows the files; you can put your own there for the model to read. Deleting a chat leaves its files. Branching or duplicating a chat gives the copy its own copy of the files as they are now. A temporary chat's files stay on disk after the chat is gone.
+There is no tool to delete or run a file. There is also **no undo**: an edit replaces the old text, so copy anything you cannot lose, especially before choosing Always approve. Nothing in `attachments/` can be changed by the model.
+
+### Choosing a chat's workspace
+
+The button under **Workspace folder** names the folder the chat works in. Click it to:
+
+- **Pick an existing workspace**, for example to carry on with the files of a chat you deleted. Two chats can share one.
+- **Create a new workspace** with a name of your own.
+- **Choose a folder** anywhere on your computer, such as a project. Hidden files and folders (names starting with a dot, like `.git` or `.env`) stay out of the model's reach, `node_modules`, `venv` and `__pycache__` are left out of listings and searches, and listings stop at 2,000 files. Your home folder itself, whole drives, system folders, hidden folders and the app's own folders cannot be chosen. Remember that the model can then read your files there, and change them with your approval.
+- **Open folder** to see the files. You can put your own there for the model to read.
+
+Switching moves no files, and the chat goes back to asking before every change. You cannot switch while a reply is being written.
+
+### Files when chats are copied or deleted
+
+Branching or duplicating a chat gives the copy its own copy of the files, except that a workspace you picked or a folder you chose stays shared. Deleting a chat whose workspace has files asks whether to keep them or delete them too; a workspace another chat uses is kept, and a folder you chose elsewhere is never deleted. **Settings → Workspaces → View and manage** lists every folder in `Workspace/`, with the chats using it, and can open, export (as a zip) or delete them. A temporary chat's files stay on disk after the chat is gone.
 
 **Utilities** are exact and offline: **Calculator**, **Unit converter** (volumes are US measures), **Date arithmetic**, **Random numbers**, **Word and character counter**, **JSON formatter**, **Text search** and **CSV analysis**. The last four work on text the model passes to them, and also on workspace files while **Read files** is on.
 
 **Rename chat** lets the model set the chat's name. While it is on and the chat still has the name the app gave it, your message is sent with a short instruction asking the model to name the chat; the instruction is not shown or saved. That first naming does not count against the call limit.
 
-Renaming a chat, whether you do it or the model does, also renames its workspace folder. The letters and numbers at the end, which identify the chat, stay the same. If the folder cannot be renamed (because it is open in another program, say), the chat takes the new name and the folder keeps the old one.
+Renaming a chat, whether you do it or the model does, also renames its own workspace folder (not one you picked or chose, or one another chat shares). The letters and numbers at the end, which identify the chat, stay the same. If the folder cannot be renamed (because it is open in another program, say), the chat takes the new name and the folder keeps the old one.
 
 Each call appears in the reply as one line; click it to see what was asked and what came back. **Stop** ends the whole sequence. Exports list the tools a reply used.
 
 ## Reply formatting
 
-Replies are drawn from markdown: headings, lists, tables, quotes, links and callouts (`> [!NOTE]`, `TIP`, `WARNING` and the common Obsidian types). Code blocks name their language, carry a **Copy** link and use simple syntax colors. Math written as `$...$` or `$$...$$` is shown as readable Unicode, a text approximation rather than typesetting; anything it does not understand stays as the original LaTeX. Raw HTML in a reply is shown as text, never interpreted, and links open in your browser only when you click them.
+Replies are drawn from markdown: headings, lists, tables, quotes, links and callouts (`> [!NOTE]`, `TIP`, `WARNING` and the common Obsidian types). Code blocks name their language, carry a **Copy** link and are colored for that language: comments, strings, numbers, keywords, types, built-in names and more, for well over a hundred languages and formats (an unknown label gets general coloring). Math written as `$...$` or `$$...$$` is shown as readable Unicode, a text approximation rather than typesetting; anything it does not understand stays as the original LaTeX. Raw HTML in a reply is shown as text, never interpreted, and links open in your browser only when you click them.
+
+## Long conversations
+
+To stay responsive, a long chat shows its latest messages. Scroll to the top (or click **Show earlier messages**) to load more. A very long stretch of reasoning opens in pages too: scroll to its end, or click the link there, for the next part.
 
 ## Layout and shortcuts
 

@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
 import base64
 import shutil
 
-from . import agent_tools, capabilities, media, shared_context, tool_session
+from . import agent_tools, capabilities, documents, media, shared_context, tool_session
 from .home_ui import HomeOverlay
 from .home import partial_downloads, relocate_preferences
 from .attachments import MAX_PICTURES, load_picture
@@ -47,13 +47,15 @@ from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager, discover as discover_release
 from . import APP_NAME, hardware
 from . import storage
-from .storage import atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, model_info, validate_config
+from .storage import atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, file_entries, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .update_controller import UpdateController
 from .approval_prompt import ApprovalPrompt
 from .tool_flow import ToolFlow
 from .tool_panel import ToolSwitches
-from .workspace import Workspace, WorkspaceError, folder_for, rename_folder
+from .workspace import (PICTURE_SUFFIXES, Workspace, WorkspaceError, create_workspace, delete_workspace, export_workspaces, folder_for,
+                        folder_problem, list_workspaces, measure, own_folder, rename_folder)
+from .workspace_prompt import ChatDeletePrompt, WorkspacePrompt
 from .widgets import (AttachmentStrip, CollapsibleSection, IMAGE_EXTENSIONS, LineIconButton, rounded_thumbnail, Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
                       LinkedSlider, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
 from .model_picker import ModelPicker
@@ -211,7 +213,7 @@ class MainWindow(QMainWindow):
         self.section_last = {0: 0, 1: 2, 2: 5}  # last page opened in each sidebar section
         self._busy = False
         self._tool_templates = {}       # model -> whether its chat template mentions tools
-        self._last_render = 0.0
+        self._last_render, self._render_cost = 0.0, 0.0
         self._think_started = 0.0
         self._render_timer = QTimer(self); self._render_timer.setSingleShot(True); self._render_timer.setInterval(40)
         self._render_timer.timeout.connect(self._render_active)
@@ -224,6 +226,8 @@ class MainWindow(QMainWindow):
         self.audio.fell_back.connect(lambda why: self.statusBar().showMessage(f"{why}, so the clip opened in your default audio player instead"))
         self.pending_images = []                  # pictures attached to the message being written: {"file", "name", "width", "height", "thumb"}
         self._draft_images = {}                   # the same, put away for each chat that is not open
+        self.pending_files = []                   # text files attached to the message being written: {"file", "name", "chars", "bytes"}
+        self._draft_files = {}
         self.runtimes = RuntimeManager(self.state_dir, lambda: self.preferences.get("llama_server_path", ""), self._set_llama_path, self,
                                        runtime_dir=None if state_dir else storage.ROOT / "Runtimes",
                                        get_active=lambda: self.preferences.get("llama_runtime", ""), set_active=self._set_llama_runtime,
@@ -355,6 +359,10 @@ class MainWindow(QMainWindow):
         storage_card.maintenance_requested.connect(self._storage_maintenance)
         self.settings_page.theme_selected.connect(self._set_theme)
         self.settings_page.default_model_requested.connect(self._choose_default_model)
+        attachments_card = self.settings_page.attachments_card
+        attachments_card.inline.setChecked(self.preferences.get("inline_documents", True) is not False)
+        attachments_card.inline_toggled.connect(self._inline_documents_toggled)
+        self.settings_page.workspaces_card.manage_requested.connect(self._manage_workspaces)
         self.updater = UpdateController(self.state_dir, self)               # looks for updates only when Check for updates is pressed
         self.settings_page.update_card.bind(self.updater)
         self.settings_page.update_card.restart_requested.connect(self._restart_to_update)
@@ -402,7 +410,7 @@ class MainWindow(QMainWindow):
         self.agent_tools.limit_row.help_changed.connect(self._show_setting_help)
         self.tools.count_changed.connect(self._tool_count_changed)
         self.agent_tools.count_changed.connect(self._tool_count_changed)
-        self.agent_tools.open_folder_requested.connect(self._open_workspace)
+        self.agent_tools.workspace_requested.connect(self._choose_workspace)
         tools_page = QWidget(); tools_page.setObjectName("generationContent")
         tools_box = QVBoxLayout(tools_page); tools_box.setContentsMargins(0,0,0,0); tools_box.setSpacing(0)
         tools_box.addWidget(self.tools); tools_box.addWidget(self.agent_tools); tools_box.addStretch()
@@ -696,25 +704,180 @@ class MainWindow(QMainWindow):
             except (ValueError, OSError): self._tool_templates[model] = True          # unreadable: no grounds to warn
         return self._tool_templates[model]
 
+    # ---- workspaces: which folder each chat works in ---------------------------------------------------------------
+    def _protected_folders(self) -> list[Path]:
+        """What may never be handed to a model as a workspace: the app's settings, home and program folders."""
+        return [self.state_dir, storage.ROOT, Path(__file__).resolve().parents[1]]
+
+    def _workspace_of(self, chat) -> Workspace:
+        """The chat's workspace. Raises WorkspaceError when a folder chosen elsewhere cannot (or may no longer) be used."""
+        external = chat.get("workspace_path")
+        if external:
+            problem = folder_problem(str(external), self._protected_folders())
+            if problem: raise WorkspaceError(problem)
+            return Workspace.at(str(external))
+        return Workspace(self.workspace_dir, folder_for(chat))
+
+    def _workspace_name(self, chat) -> tuple[str, str]:
+        """(what to call the chat's workspace, where it is)."""
+        external = chat.get("workspace_path")
+        if external: return str(external), str(external)
+        folder = folder_for(chat)
+        return f"Workspace/{folder}", str(self.workspace_dir / folder)
+
     def refresh_workspace_label(self):
         chat = self.current_chat
-        name = chat.get("workspace", "") if chat else ""
-        self.agent_tools.set_folder(folder_for(chat) if name else "")
+        if chat and (chat.get("workspace") or chat.get("workspace_path")):
+            name, path = self._workspace_name(chat)
+            self.agent_tools.set_folder(name.removeprefix("Workspace/"), path)        # the caption above it already says so
+        else: self.agent_tools.set_folder("")
 
-    def _open_workspace(self):
-        chat = self.current_chat
-        if not chat: return
-        folder = self.workspace_dir / folder_for(chat)
-        try: folder.mkdir(parents=True, exist_ok=True)
-        except OSError as error: self.statusBar().showMessage(f"Could not open the folder: {error}"); return
+    def _open_folder(self, folder: Path):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
-    def _copy_workspace(self, source, target):
-        """A branched or duplicated chat gets its own folder, holding a copy of the files as they are now."""
-        target.pop("workspace", None)
-        if not source.get("workspace"): return
+    def _open_workspace(self, chat=None):
+        chat = chat or self.current_chat
+        if not chat: return
         try:
-            old = Workspace(self.workspace_dir, folder_for(source))
+            workspace = self._workspace_of(chat)
+            if not workspace.external: workspace.root.mkdir(parents=True, exist_ok=True)
+        except (WorkspaceError, OSError) as error:
+            self.statusBar().showMessage(f"Could not open the folder: {error}"); return
+        self._open_folder(workspace.root)
+        self.refresh_workspace_label()
+
+    def _workspace_users(self, folder: str, excluding=None) -> list[dict]:
+        """The chats, other than ``excluding``, that work in Workspace/``folder``."""
+        chats, _keep = self._media_in_use()
+        # Ignoring case, as Windows and macOS do: "Proj" and "proj" are one folder there, and nothing shared may be deleted.
+        return [c for c in chats if c is not excluding and str(c.get("workspace") or "").casefold() == folder.casefold() and not c.get("workspace_path")]
+
+    def _folder_details(self, files: int, size: int) -> str:
+        return f"{files:,} file{'s' if files != 1 else ''}, {format_size(size)}" if files else "empty"
+
+    def _workspace_rows(self, chat=None) -> list[dict]:
+        current = chat.get("workspace") if chat and not chat.get("workspace_path") else None
+        rows = []
+        for found in list_workspaces(self.workspace_dir):
+            titles = [c.get("title") or "Conversation" for c in self._workspace_users(found["name"])]
+            used = ""
+            if titles: used = f" \u00b7 used by \u201c{titles[0]}\u201d" + (f" and {len(titles) - 1} more" if len(titles) > 1 else "")
+            else: used = " \u00b7 no chat uses it"
+            rows.append({"name": found["name"], "title": found["name"], "detail": self._folder_details(found["files"], found["bytes"]) + used,
+                         "used": bool(titles), "current": found["name"] == current})
+        if chat is not None:
+            if chat.get("workspace_path"):
+                rows.insert(0, {"name": "/", "title": str(chat["workspace_path"]), "detail": "a folder on your computer", "used": True, "current": True})
+            if not any(own_folder(chat, row["name"]) for row in rows):
+                rows.insert(1 if chat.get("workspace_path") else 0,
+                            {"name": "", "title": "This chat\u2019s own folder", "detail": "made when it is first needed", "used": False,
+                             "current": not chat.get("workspace_path") and not chat.get("workspace_chosen")})
+        return rows
+
+    def _workspace_locked(self, chat) -> bool:
+        """A folder is not swapped under a reply that is being written."""
+        if chat is not None and chat is self.reply_chat and (self.engine.busy or self._busy):
+            self.statusBar().showMessage("Wait for the reply to finish before changing its workspace"); return True
+        return False
+
+    def _choose_workspace(self):
+        chat = self.current_chat
+        if not chat or self._workspace_locked(chat): return
+        self.workspace_prompt.ask(chat["id"], chat.get("title") or "Conversation", self._workspace_rows(chat))
+
+    def _set_workspace(self, chat, *, name: str = "", path: str = ""):
+        """Point a chat at another folder: ``path`` elsewhere, ``name`` inside Workspace, or neither for its own."""
+        previous = {key: chat[key] for key in ("workspace", "workspace_chosen", "workspace_path") if key in chat}
+        for key in previous: chat.pop(key)
+        if path: chat["workspace_path"] = path
+        elif name:
+            chat["workspace"] = name
+            if not own_folder(chat, name): chat["workspace_chosen"] = True
+        if any(c is chat for c in self.chats) and not self._save_chats():
+            for key in ("workspace", "workspace_chosen", "workspace_path"): chat.pop(key, None)
+            chat.update(previous); return
+        self.agent_tools.reset_approval(chat["id"])
+        self.refresh_workspace_label()
+        shown = self._workspace_name(chat)[0] if path or name else "its own folder"
+        self.statusBar().showMessage(f"This chat now works in {shown}. File changes will ask for approval")
+
+    def _workspace_picked(self, chat_id, name):
+        chat = self._chat_by_id(chat_id)
+        if chat is None or self._workspace_locked(chat): return
+        rows = {row["name"] for row in self._workspace_rows(chat) if row["current"]}
+        if name in rows: return                                   # already there ("/" stands for the chosen folder itself)
+        if name and not (self.workspace_dir / name).is_dir():
+            self.statusBar().showMessage("That folder is no longer there"); return
+        self._set_workspace(chat, name=name)
+
+    def _workspace_created(self, chat_id, wanted):
+        chat = self._chat_by_id(chat_id)
+        if chat is None or self._workspace_locked(chat): return
+        try: name = create_workspace(self.workspace_dir, wanted)
+        except (WorkspaceError, OSError) as error: self.statusBar().showMessage(str(error)); return
+        self._set_workspace(chat, name=name)
+
+    def _workspace_folder_requested(self, chat_id):
+        chat = self._chat_by_id(chat_id)
+        if chat is None or self._workspace_locked(chat): return
+        path = QFileDialog.getExistingDirectory(self, "Choose a folder for this chat to work in", str(chat.get("workspace_path") or Path.home()))
+        if path: self._use_external_folder(chat, path)
+
+    def _use_external_folder(self, chat, path):
+        real = Path(path).resolve()
+        if real.parent == self.workspace_dir.resolve():           # one of ours, picked through the file dialog
+            self._set_workspace(chat, name=real.name); return
+        problem = folder_problem(path, self._protected_folders())
+        if problem: self.statusBar().showMessage(problem); return
+        self._set_workspace(chat, path=str(real))
+
+    def _workspace_open_requested(self, chat_id, name):
+        if name and name != "/": self._open_folder(self.workspace_dir / name); return
+        chat = self._chat_by_id(chat_id) if chat_id else None
+        if chat: self._open_workspace(chat)
+        else: self._open_folder(self.workspace_dir)
+
+    # -- the folders as a whole (Settings)
+    def _refresh_workspace_summary(self):
+        found = list_workspaces(self.workspace_dir)
+        files, size = sum(f["files"] for f in found), sum(f["bytes"] for f in found)
+        self.settings_page.workspaces_card.set_summary(
+            f"{len(found)} folder{'s' if len(found) != 1 else ''} holding {self._folder_details(files, size) if files else 'no files'}." if found else "")
+
+    def _manage_workspaces(self):
+        self.workspace_prompt.manage(self._workspace_rows())
+
+    def _export_workspaces(self, names):
+        if not names: return
+        suggested = Path.home() / (f"{names[0]}.zip" if len(names) == 1 else "workspaces.zip")
+        target, _ = QFileDialog.getSaveFileName(self, "Export workspaces", str(suggested), "Zip archive (*.zip)")
+        if not target: return
+        if not target.lower().endswith(".zip"): target += ".zip"
+        try: count = export_workspaces(self.workspace_dir, names, Path(target))
+        except WorkspaceError as error: self.statusBar().showMessage(str(error)); return
+        self.statusBar().showMessage(f"Exported {count:,} file{'s' if count != 1 else ''} to {target}")
+
+    def _delete_workspaces(self, names):
+        replying = str(self.reply_chat.get("workspace") or "").casefold() if self.reply_chat is not None and (self.engine.busy or self._busy) else ""
+        deleted, problem = 0, ""
+        for name in names:
+            if name.casefold() == replying: problem = f"{name} is in use by the reply being written."; continue
+            try: delete_workspace(self.workspace_dir, name); deleted += 1
+            except WorkspaceError as error: problem = str(error)
+        self.statusBar().showMessage(problem or f"Deleted {deleted} workspace folder{'s' if deleted != 1 else ''}")
+        self.workspace_prompt.manage(self._workspace_rows())
+        self._refresh_workspace_summary()
+
+    def _copy_workspace(self, source, target):
+        """A branched or duplicated chat gets its own folder, holding a copy of the files as they are now. A chat that
+        works in a folder the person picked keeps working there, and so does its copy."""
+        for key in ("workspace", "workspace_chosen", "workspace_path"): target.pop(key, None)
+        if source.get("workspace_path"): target["workspace_path"] = source["workspace_path"]; return
+        if not source.get("workspace"): return
+        name = folder_for(source)
+        if source.get("workspace_chosen"): target.update(workspace=name, workspace_chosen=True); return
+        try:
+            old = Workspace(self.workspace_dir, name)
             if old.list_files()[0]:
                 old.copy_to(Workspace(self.workspace_dir, folder_for(target)))
         except (WorkspaceError, OSError) as error:
@@ -761,11 +924,16 @@ class MainWindow(QMainWindow):
     def _update_media_controls(self):
         """Bring the attach button, the Voice switch and the Voice setting in line with the loaded model."""
         caps, model = self.abilities, self.active_model
-        if not model: attach, tip = False, "Attach pictures. Load a model that can read pictures first."
-        elif not caps["vision"]: attach, tip = False, "This model can\u2019t read pictures. Load a vision model (one with an mmproj file beside it) to attach them."
-        else: attach, tip = True, "Attach pictures (or paste or drop them into the message box)"
-        self.attach_button.setEnabled(attach); self.attach_button.setToolTip(tip)
-        if not attach and self.pending_images: self._clear_pictures()
+        reads_files = bool(model and caps["text_out"])           # a speech-only model would only read a file out loud
+        sees = bool(model and caps["vision"])
+        if not model: tip = "Attach files. Load a model first."
+        elif sees and reads_files: tip = "Attach pictures or text files (or paste or drop them into the message box)"
+        elif reads_files: tip = "Attach text files (or paste or drop them into the message box). This model can\u2019t read pictures."
+        elif sees: tip = "Attach pictures (or paste or drop them into the message box)"
+        else: tip = "This model turns messages into speech and can\u2019t read attachments."
+        self.attach_button.setEnabled(sees or reads_files); self.attach_button.setToolTip(tip)
+        if not sees and self.pending_images: self._clear_pictures()
+        if model and not reads_files and self.pending_files: self.pending_files = []; self._refresh_strip()
         # Voice: a model that writes and speaks gets a switch; a speech-only model always speaks; any other has nothing to switch
         self.voice_button.blockSignals(True)
         if not model: on, enabled, tip = False, False, "Have replies read out loud, for models that can speak. Load a model first."
@@ -878,12 +1046,21 @@ class MainWindow(QMainWindow):
             if saved.get("ref_text"): plan["speaker_ref_text"] = saved["ref_text"]
         return plan
 
-    # -- pictures waiting in the message box
-    def _choose_pictures(self):
-        start = str(Path.home() / "Pictures") if (Path.home() / "Pictures").is_dir() else str(Path.home())
-        patterns = " ".join("*" + e for e in IMAGE_EXTENSIONS)
-        paths, _ = QFileDialog.getOpenFileNames(self, "Attach pictures", start, f"Pictures ({patterns});;All files (*)")
-        if paths: self._attach_pictures(paths)
+    # -- pictures and text files waiting in the message box
+    def _choose_files(self):
+        pictures = " ".join("*" + e for e in IMAGE_EXTENSIONS)
+        filters = ["All files (*)", "Text and data (*.txt *.md *.markdown *.csv *.tsv *.json *.jsonl *.xml *.yaml *.yml *.log)"]
+        if self.abilities["vision"]: filters.append(f"Pictures ({pictures})")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Attach files", str(Path.home()), ";;".join(filters))
+        if paths: self._attach(paths)
+
+    def _attach(self, sources):
+        """Add what was chosen, pasted or dropped: pictures for a model that sees, anything else as a text file."""
+        if not self.active_model: self.statusBar().showMessage("Load a model first"); return
+        pictures = [s for s in sources if not isinstance(s, str) or s.lower().endswith(IMAGE_EXTENSIONS)]
+        files = [s for s in sources if isinstance(s, str) and not s.lower().endswith(IMAGE_EXTENSIONS)]
+        if pictures: self._attach_pictures(pictures)
+        if files: self._attach_files(files)
 
     def _attach_pictures(self, sources):
         """Add pictures (file paths, or images pasted from the clipboard) to the message being written."""
@@ -903,15 +1080,75 @@ class MainWindow(QMainWindow):
         self._refresh_strip()
         self.composer.setFocus()
 
-    def _remove_picture(self, index):
-        if 0 <= index < len(self.pending_images):
-            self.pending_images.pop(index); self._refresh_strip(); self._collect_media()
+    def _attach_files(self, sources):
+        """Add text files to the message being written. The app keeps its own copy from this moment."""
+        if not self.abilities["text_out"]:
+            self.statusBar().showMessage("This model turns messages into speech and can\u2019t read attached files"); return
+        for source in sources:
+            if len(self.pending_files) >= documents.MAX_DOCUMENTS:
+                self.statusBar().showMessage(f"At most {documents.MAX_DOCUMENTS} files can go with one message"); break
+            try:
+                document = documents.load_document(source)
+                name = media.store(self.chat_dir, document["data"], "txt")
+            except (ValueError, OSError) as error:
+                self.statusBar().showMessage(str(error)); continue
+            self.pending_files.append({"file": name, "name": document["name"], "chars": document["chars"], "bytes": len(document["data"])})
+        self._refresh_strip()
+        self.composer.setFocus()
+
+    def _remove_attachment(self, index):
+        """The strip shows the pictures first, then the files."""
+        if 0 <= index < len(self.pending_images): self.pending_images.pop(index)
+        elif 0 <= index - len(self.pending_images) < len(self.pending_files): self.pending_files.pop(index - len(self.pending_images))
+        else: return
+        self._refresh_strip(); self._collect_media()
 
     def _clear_pictures(self):
         self.pending_images = []; self._refresh_strip()
 
     def _refresh_strip(self):
-        self.attachment_strip.set_items([{"name": i["name"], "thumb": i["thumb"]} for i in self.pending_images])
+        items = [{"name": i["name"], "thumb": i["thumb"]} for i in self.pending_images]
+        items += [{"name": f["name"], "kind": "file", "detail": f"{format_size(f['bytes'])} \u00b7 {documents.tokens(f['chars'])}"} for f in self.pending_files]
+        self.attachment_strip.set_items(items)
+
+    # -- attached files: the copies in the chat's workspace, and what the model is sent
+    def _save_attachments(self, chat):
+        """Copy what was attached into the chat's workspace folder, once. Whatever goes wrong is said, never fatal."""
+        for message in chat.get("messages", []):
+            waiting = [item for item in [*(message.get("images") or []), *(message.get("files") or [])]
+                       if isinstance(item, dict) and "path" not in item]
+            for item in waiting:
+                source = media.path_of(self.chat_dir, item.get("file"))
+                if source is None: continue
+                name = str(item.get("name") or "file")
+                if source.suffix != ".txt" and not name.lower().endswith(PICTURE_SUFFIXES): name += source.suffix
+                elif source.suffix != ".txt" and Path(name).suffix.lower() != source.suffix:
+                    name = str(Path(name).with_suffix(source.suffix))          # the picture may have been converted on the way in
+                try: item["path"] = self._workspace_of(chat).add_attachment(name, source.read_bytes())
+                except (WorkspaceError, OSError) as error:
+                    self.statusBar().showMessage(f"Could not copy {name} into the workspace: {error}")
+        if any("path" in item for m in chat.get("messages", []) for item in [*(m.get("images") or []), *(m.get("files") or [])] if isinstance(item, dict)):
+            self.refresh_workspace_label()
+
+    def _read_document(self, entry: dict):
+        source = media.path_of(self.chat_dir, entry.get("file"))
+        try: return source.read_bytes().decode("utf-8-sig") if source else None
+        except (OSError, UnicodeDecodeError): return None
+
+    def _attachment_window(self, model) -> int:
+        """The context window a request to ``model`` will have, which decides what counts as a small file."""
+        if backend_kind(model) == "gguf":
+            key, info = self._gguf_info(model)
+            return self._chosen_context(key, (info or {}).get("context_length") or 0)
+        info = next((m for m in self.models if m["path"] == model), None)
+        return (info or {}).get("context_length") or 1024
+
+    def _prompt_for_reply(self, chat) -> list:
+        """The history, then the message the empty reply (the last one) is answering."""
+        messages = chat["messages"]; asked = messages[-2]
+        pictures = [i for i in asked.get("images") or [] if isinstance(i, dict) and "file" in i]
+        return prompt_messages(messages[:-2], asked.get("content", ""), [i["file"] for i in pictures], file_entries(asked),
+                               [i["path"] for i in pictures if isinstance(i.get("path"), str)])
 
     def _expand_pictures(self, prompt: list, vision: bool):
         """Turn the stored picture names in a prompt into what the model reads: ``image_url`` parts with the picture inline.
@@ -929,15 +1166,15 @@ class MainWindow(QMainWindow):
         return out, left_out
 
     def _media_in_use(self):
-        keep = {i["file"] for i in self.pending_images}
-        for images in self._draft_images.values(): keep |= {i["file"] for i in images}
+        keep = {i["file"] for i in [*self.pending_images, *self.pending_files]}
+        for waiting in [*self._draft_images.values(), *self._draft_files.values()]: keep |= {i["file"] for i in waiting}
         chats = list(self.chats)
         for extra in (self.current_chat, self.reply_chat):
             if extra is not None and not any(extra is c for c in chats): chats.append(extra)
         return chats, keep
 
     def _collect_media(self):
-        """Delete pictures and speech files that no chat refers to any more (a deleted chat or message, a discarded temporary chat)."""
+        """Delete pictures, attached files and speech that no chat refers to any more (a deleted chat or message, a discarded temporary chat)."""
         chats, keep = self._media_in_use()
         media.collect_garbage(self.chat_dir, chats, keep=keep)
 
@@ -1034,8 +1271,8 @@ class MainWindow(QMainWindow):
         panel = QVBoxLayout(self.composer_panel); panel.setContentsMargins(12,10,12,10); panel.setSpacing(6)
         self.composer = Composer(auto_size=True); self.composer.setObjectName("messageInput"); self.composer.setPlaceholderText("Enter a Message…")
         self.composer.submitted.connect(self._send_chat)
-        self.attachment_strip = AttachmentStrip(); self.attachment_strip.removed.connect(self._remove_picture)
-        self.composer.pictures_added.connect(self._attach_pictures)
+        self.attachment_strip = AttachmentStrip(); self.attachment_strip.removed.connect(self._remove_attachment)
+        self.composer.files_added.connect(self._attach)
         panel.addWidget(self.attachment_strip); panel.addWidget(self.composer)
         self.response_controls = QWidget(); self.response_controls.setObjectName("responseControls")
         actions = QHBoxLayout(self.response_controls); actions.setContentsMargins(0,0,0,0); actions.setSpacing(6)
@@ -1051,7 +1288,7 @@ class MainWindow(QMainWindow):
         self.think_button.toggled.connect(lambda _on: self._sync_thinking_combo())      # Medium -> High does not toggle the button
         # Always on screen: the share of the model's context window the chat uses, with the exact count on hover.
         self.context_label = ShrinkableLabel("Context 0% Used"); self.context_label.setObjectName("composerHint"); self._engine_context = {}   # gives up width before the buttons do in a narrow window
-        self.attach_button = LineIconButton("plus", 28, circle=True); self.attach_button.setAccessibleName("Attach pictures"); self.attach_button.clicked.connect(self._choose_pictures)
+        self.attach_button = LineIconButton("plus", 28, circle=True); self.attach_button.setAccessibleName("Attach files"); self.attach_button.clicked.connect(self._choose_files)
         self.voice_button = LineIconButton("speaker", 28); self.voice_button.setCheckable(True); self.voice_button.setAccessibleName("Read replies out loud")
         self.voice_button.toggled.connect(self._voice_toggled)
         # The three choices about the next reply sit together on the left. They cost the message box no minimum width: the buttons are
@@ -1097,6 +1334,15 @@ class MainWindow(QMainWindow):
         self.close_prompt.confirmed.connect(self._close_anyway)
         self.approval_prompt = ApprovalPrompt(self); self.approval_prompt.setGeometry(self.rect())
         self.approval_prompt.decided.connect(self.flow.decide)
+        self.workspace_prompt = WorkspacePrompt(self); self.workspace_prompt.setGeometry(self.rect())
+        self.workspace_prompt.picked.connect(self._workspace_picked)
+        self.workspace_prompt.create_requested.connect(self._workspace_created)
+        self.workspace_prompt.folder_requested.connect(self._workspace_folder_requested)
+        self.workspace_prompt.open_requested.connect(self._workspace_open_requested)
+        self.workspace_prompt.export_requested.connect(self._export_workspaces)
+        self.workspace_prompt.delete_requested.connect(self._delete_workspaces)
+        self.chat_delete_prompt = ChatDeletePrompt(self); self.chat_delete_prompt.setGeometry(self.rect())
+        self.chat_delete_prompt.decided.connect(lambda chat_id, too: self._delete_chat(chat_id, files=too))
 
     def _build_compare(self):
         _, box = self._page("Compare models")
@@ -1169,6 +1415,7 @@ class MainWindow(QMainWindow):
         for i, seg in enumerate(self.sections): seg.setChecked(i==section)
         self.section_stack.setCurrentIndex(section)
         if section == 1: self._refresh_runs()
+        if self.pages.currentWidget() is getattr(self, "settings_page", None): self._refresh_workspace_summary()
         for i, nav in self.nav.items(): nav.setChecked(i==index)
         temporary = bool(self.current_chat and self.current_chat.get("temporary"))
         new = bool(self.current_chat and not self.current_chat.get("messages"))
@@ -1785,8 +2032,11 @@ class MainWindow(QMainWindow):
             else: self._drafts.pop(previous, None)
             if self.pending_images: self._draft_images[previous] = self.pending_images
             else: self._draft_images.pop(previous, None)
+            if self.pending_files: self._draft_files[previous] = self.pending_files
+            else: self._draft_files.pop(previous, None)
         self._draft_chat_id = self.current_chat["id"] if self.current_chat else None
         self.pending_images = self._draft_images.pop(self._draft_chat_id, []) if self._draft_chat_id else []
+        self.pending_files = self._draft_files.pop(self._draft_chat_id, []) if self._draft_chat_id else []
         self._refresh_strip()
         self.composer.setPlainText(self._drafts.pop(self._draft_chat_id, "") if self._draft_chat_id else "")
         self.composer.moveCursor(QTextCursor.MoveOperation.End)
@@ -1930,7 +2180,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "settings"): self._fit_generation_panel()          # the generation panel steps aside when the window is too narrow for it
-        for overlay in (self.home_overlay, getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None), getattr(self, "edit_prompt", None), getattr(self, "delete_prompt", None), getattr(self, "close_prompt", None), getattr(self, "approval_prompt", None)):
+        for overlay in (self.home_overlay, getattr(self, "model_picker", None), getattr(self, "runtime_prompt", None), getattr(self, "rename_prompt", None), getattr(self, "edit_prompt", None), getattr(self, "delete_prompt", None), getattr(self, "close_prompt", None), getattr(self, "approval_prompt", None), getattr(self, "workspace_prompt", None), getattr(self, "chat_delete_prompt", None)):
             if overlay is not None: overlay.setGeometry(self.rect())
         if hasattr(self, "suggestion_row") and self._welcome_active: self._fill_suggestions()
 
@@ -2011,7 +2261,9 @@ class MainWindow(QMainWindow):
         """Name a chat, moving its workspace folder to match. Returns what went wrong, or "" when nothing did."""
         previous = {key: chat[key] for key in ("title", "named", "workspace") if key in chat}
         problem, folder = "", None
-        if chat.get("workspace") or (self.workspace_dir / folder_for(dict(chat))).is_dir():
+        chosen = chat.get("workspace_path") or chat.get("workspace_chosen")
+        if not chosen and (chat.get("workspace") or (self.workspace_dir / folder_for(dict(chat))).is_dir()) \
+                and not self._workspace_users(folder_for(dict(chat)), excluding=chat):
             folder = folder_for(chat)
             try: rename_folder(self.workspace_dir, chat, title)
             except WorkspaceError as error: problem = f"The workspace folder kept its old name. {error}"
@@ -2028,31 +2280,57 @@ class MainWindow(QMainWindow):
         self._refresh_chats(); self.refresh_workspace_label()
         return problem
 
+    def _inline_documents_toggled(self, on):
+        self.preferences = {**self.preferences, "inline_documents": bool(on)}
+        self._save_preferences()
+
     def _tool_limit_changed(self, value):
         self.preferences = {**self.preferences, "tool_call_limit": value}
         self._sampling_save.start(600)
 
-    def _delete_chat(self, chat_id):
+    def _delete_chat(self, chat_id, *, files=None):
+        """Delete a chat. ``files`` says whether its workspace folder goes too; None asks first if there is anything in it."""
         if chat_id == self._replying_chat_id():
             self.statusBar().showMessage("Stop the current response before deleting this chat"); return
         index = next((i for i,chat in enumerate(self.chats) if chat["id"] == chat_id),None)
+        doomed = self._chat_by_id(chat_id)
+        if doomed is None: return
+        folder = self._removable_folder(doomed)
+        if folder and files is None:
+            count, size, _newest = measure(self.workspace_dir / folder)
+            if count:
+                self.chat_delete_prompt.ask(chat_id, doomed.get("title") or "Conversation", folder, self._folder_details(count, size)); return
         if index is None:
             if self.current_chat and self.current_chat["id"] == chat_id and self.current_chat.get("temporary"):
                 self._new_chat(force=True)           # a temporary chat is only in memory: deleting it discards it
+                if files and folder: self._delete_chat_folder(folder)
             return
         deleted = self.chats.pop(index)
         if not self._save_chats():
             self.chats.insert(index,deleted)
             return
-        self._drafts.pop(chat_id, None); self._draft_images.pop(chat_id, None)
+        self._drafts.pop(chat_id, None); self._draft_images.pop(chat_id, None); self._draft_files.pop(chat_id, None)
         if self._draft_chat_id == chat_id: self._draft_chat_id = None
         if self.current_chat and self.current_chat["id"] == chat_id:
             if self.chats: self._select_chat(min(index,len(self.chats)-1),force=True)
             else: self._new_chat(force=True)
         else: self._refresh_chats()
         self._collect_media()
-        if deleted.get("workspace") and (self.workspace_dir / folder_for(deleted)).is_dir():        # files are the person's: never deleted with the chat
+        if files and folder: self._delete_chat_folder(folder)
+        elif deleted.get("workspace") and not deleted.get("workspace_path") and (self.workspace_dir / folder_for(deleted)).is_dir():
             self.statusBar().showMessage(f"Chat deleted. Its files are still in Workspace/{folder_for(deleted)}")
+
+    def _removable_folder(self, chat) -> str:
+        """The folder in Workspace that could go with this chat: one it uses that no other chat does, else ""."""
+        if chat.get("workspace_path") or not chat.get("workspace"): return ""
+        folder = folder_for(chat)
+        if self._workspace_users(folder, excluding=chat) or not (self.workspace_dir / folder).is_dir(): return ""
+        return folder
+
+    def _delete_chat_folder(self, folder):
+        try: delete_workspace(self.workspace_dir, folder)
+        except WorkspaceError as error: self.statusBar().showMessage(f"Chat deleted, but not all of its files: {error}"); return
+        self.statusBar().showMessage(f"Chat deleted, along with Workspace/{folder}")
 
     # ---- the buttons under a message: Edit, Branch, Delete, Regenerate and Generate response (Copy is handled by the transcript itself) --
 
@@ -2153,6 +2431,8 @@ class MainWindow(QMainWindow):
         if not self._save_chats():                   # could not write the history: stay temporary
             self.chats.pop(0); chat["temporary"] = True; chat["title"] = previous
             return
+        if not (self._busy and self.reply_chat is chat):
+            self._save_attachments(chat); self._save_chats()
         self._refresh_chats(); self._show_page(0)
 
     def _select_chat(self,index,*,force=False):
@@ -2223,15 +2503,16 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(note)
             return
         text = self.composer.toPlainText().strip(); model = self.active_model
-        pictures = list(self.pending_images)
-        if not text and not pictures: return
+        pictures, files = list(self.pending_images), list(self.pending_files)
+        if not text and not pictures and not files: return
         if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
         caps = self.abilities
         if pictures and not caps["vision"]:
             self.statusBar().showMessage(f"{self._model_name(model)} can\u2019t read pictures. Remove them or load a vision model"); return
         if not text and not caps["text_out"]:
             self.statusBar().showMessage("Type the text you want this model to speak"); return
-        prompt, left_out = self._expand_pictures(prompt_messages(self.current_chat["messages"], text, [i["file"] for i in pictures]), caps["vision"])
+        if files and not caps["text_out"]:
+            self.statusBar().showMessage("This model can\u2019t read attached files. Remove them or load another model"); return
         self.current_chat["model"]=model
         settings = self._generation_settings(model)
         try: plan = self._speech_plan(caps)
@@ -2239,14 +2520,15 @@ class MainWindow(QMainWindow):
         if plan: settings["speech"] = plan
         user = {"role":"user","content":text}
         if pictures: user["images"] = [{k: i[k] for k in ("file", "name", "width", "height")} for i in pictures]
+        if files: user["files"] = [dict(f) for f in files]
         reply = self._new_reply(model, settings, plan)
-        if left_out: reply["pictures_left_out"] = left_out
         self.current_chat["messages"].extend([user, reply])
-        if self.current_chat["title"]=="New conversation": self.current_chat["title"]=" ".join(text.split())[:45] or "Picture chat"
+        if self.current_chat["title"]=="New conversation": self.current_chat["title"]=" ".join(text.split())[:45] or ("Picture chat" if pictures else "File chat")
         if not self.current_chat.get("temporary") and not any(c["id"]==self.current_chat["id"] for c in self.chats):
             self.chats.insert(0,self.current_chat)
-        self.composer.clear(); self._drafts.pop(self.current_chat["id"], None); self._clear_pictures()
-        self._run_reply(model, prompt, settings)
+        self.composer.clear(); self._drafts.pop(self.current_chat["id"], None)
+        self.pending_files = []; self._clear_pictures()
+        self._run_reply(model, settings)
 
     def _new_reply(self, model, settings, plan):
         """The empty reply that is written into while the model works."""
@@ -2288,20 +2570,33 @@ class MainWindow(QMainWindow):
             values["conversation"] = shared_context.conversation_info(len(history), self.current_chat.get("created_at"))
         return values
 
-    def _run_reply(self, model, prompt, settings):
+    def _run_reply(self, model, settings):
         """Start the reply that was just added (as the last, \"generating\" message) to the open chat."""
+        chat, caps = self.current_chat, self.abilities
+        offered = self.agent_tools.enabled_keys
+        if backend_kind(model) != "gguf" or settings.get("speech", {}).get("mode") == "speak": offered = set()
+        # A temporary chat leaves no files behind unless it has been given the workspace tools.
+        if not chat.get("temporary") or offered & set(agent_tools.WORKSPACE): self._save_attachments(chat)
+        try: present = self._workspace_of(dict(chat)).has_file     # a copy: looking must not give the chat a folder
+        except WorkspaceError: present = lambda _path: False
+        prompt, unseen = documents.expand(
+            self._prompt_for_reply(chat), self._read_document, inline=self.preferences.get("inline_documents", True) is not False,
+            window=self._attachment_window(model), can_read="read_file" in offered, present=present,
+            pictures_can_be_read=caps["vision"])
+        chat["messages"][-1].pop("files_unseen", None)
+        if unseen: chat["messages"][-1]["files_unseen"] = unseen
+        prompt, left_out = self._expand_pictures(prompt, caps["vision"])
+        if left_out: chat["messages"][-1]["pictures_left_out"] = left_out
         keys = self.tools.enabled_keys
         if keys and settings.get("speech", {}).get("mode") != "speak":
             # The new question and empty reply are already in history. Count the preceding turns only.
             values = self._shared_values(keys, model, settings, self.current_chat["messages"][:-2])
             prompt = shared_context.with_context(prompt, values)
         self.operation="chat"; self.reply_chat=self.current_chat
-        offered = self.agent_tools.enabled_keys
-        if backend_kind(model) != "gguf" or settings.get("speech", {}).get("mode") == "speak": offered = set()
         prompt = tool_session.expand_history(prompt, replay=bool(offered))     # earlier tool use, as the model can take it
         if offered:
             prompt, settings = self.flow.start(model, prompt, settings, offered)
-            if offered & set(agent_tools.WORKSPACE): folder_for(self.current_chat); self.refresh_workspace_label()
+            if offered & set(agent_tools.WORKSPACE) and not chat.get("workspace_path"): folder_for(chat); self.refresh_workspace_label()
         else: self.flow.end()
         self._refresh_chats(); self._save_chats()
         self._show_page(0)
@@ -2322,13 +2617,11 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage({"chat": "Stop the current response first", "load": "Wait for the model to finish loading"}.get(self.operation, "Wait for the current task to finish")); return
         if not messages or index != len(messages) - 1: return                          # only the end of the chat can be answered again
         asked = index - 1 if messages[index].get("role") == "assistant" else index
-        if asked < 0 or messages[asked].get("role") != "user" or not (str(messages[asked].get("content", "")).strip() or messages[asked].get("images")): return
+        if asked < 0 or messages[asked].get("role") != "user" or not (str(messages[asked].get("content", "")).strip() or messages[asked].get("images") or messages[asked].get("files")): return
         model = self.active_model
         if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
         text, caps = messages[asked].get("content", ""), self.abilities
-        names = [i["file"] for i in messages[asked].get("images") or [] if isinstance(i, dict) and "file" in i]
         if not text.strip() and not caps["text_out"]: self.statusBar().showMessage("This model needs text to speak"); return
-        prompt, left_out = self._expand_pictures(prompt_messages(messages[:asked], text, names), caps["vision"])
         chat["model"] = model
         settings = self._generation_settings(model)
         try: plan = self._speech_plan(caps)
@@ -2336,10 +2629,9 @@ class MainWindow(QMainWindow):
         if plan: settings["speech"] = plan
         del messages[asked + 1:]                                                       # the reply being replaced, if there is one
         reply = self._new_reply(model, settings, plan)
-        if left_out: reply["pictures_left_out"] = left_out
         messages.append(reply)
         self._collect_media()                                                          # the audio of the reply that was thrown away
-        self._run_reply(model, prompt, settings)
+        self._run_reply(model, settings)
 
     def _start_compare(self):
         if self.engine.busy or self._busy or self.training_active: return
@@ -2372,15 +2664,19 @@ class MainWindow(QMainWindow):
         return None
 
     def _render_active(self):
-        self._render_timer.stop(); self._last_render = time.monotonic()
+        self._render_timer.stop(); started = time.monotonic()
         if self.operation=="chat":
             if self._viewing_reply(): self.transcript.render(self.current_chat["messages"])     # another chat is open: it is drawn when this one is opened again
         elif self.operation=="compare": self.compare_views[self.compare_index].render([self._active_message()])
+        self._last_render = time.monotonic(); self._render_cost = self._last_render - started
 
     def _request_render(self):
-        wait = 0.04 - (time.monotonic() - self._last_render)     # at most ~25 redraws a second, however fast tokens arrive
-        if wait <= 0: self._render_active()
-        elif not self._render_timer.isActive(): self._render_timer.start(int(wait * 1000) + 1)
+        if self._render_timer.isActive(): return                 # the redraw already due will include these tokens
+        # At most ~25 redraws a second, and never more than a third of the time spent redrawing, however fast tokens arrive.
+        # It is always queued, so tokens already waiting are taken in first: redrawing once for each of them froze the window.
+        gap = max(0.04, 2 * self._render_cost)
+        wait = max(0.0, gap - (time.monotonic() - self._last_render))
+        self._render_timer.start(int(wait * 1000) + 1)
 
     def _delta(self,text):
         message=self._active_message()
@@ -2444,7 +2740,12 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0,self._compare_next); return
         elif self.operation=="compare":
             self._save_comparison()
-        self.operation=None; self._set_busy(False); self.statusBar().showMessage("Response stopped" if reason=="cancelled" else "Ready")
+        self.operation=None; self._set_busy(False)
+        unseen = message.get("files_unseen") if message is not None else None
+        if unseen:
+            names = ", ".join(unseen[:3]) + ("\u2026" if len(unseen) > 3 else "")
+            self.statusBar().showMessage(f"The model did not see {names}. Turn on Read files in Tools so it can open attached files")
+        else: self.statusBar().showMessage("Response stopped" if reason=="cancelled" else "Ready")
         if away is not None: self.statusBar().showMessage(f"{'Stopped replying' if reason=='cancelled' else 'Finished replying'} in \u201c{away.get('title') or 'Conversation'}\u201d")
 
     def _failed(self,error):

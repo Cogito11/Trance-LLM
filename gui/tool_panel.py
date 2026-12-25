@@ -5,8 +5,8 @@ the app turns every tool off again and asks again. The call limit is an ordinary
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal, QSignalBlocker
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, Qt, Signal, QSignalBlocker
+from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from . import agent_tools, tool_session
 from .shared_context import Switch
@@ -19,7 +19,7 @@ GROUPS = {"tool_workspace": ("WORKSPACE", agent_tools.WORKSPACE), "tool_utilitie
 
 class ToolSwitches(QWidget):
     count_changed = Signal()
-    open_folder_requested = Signal()
+    workspace_requested = Signal()
     limit_changed = Signal(int)
 
     def __init__(self, limit: int = tool_session.DEFAULT_LIMIT):
@@ -77,19 +77,16 @@ class ToolSwitches(QWidget):
         self.approval_note.setWordWrap(True)
         self.sections["tool_workspace"].body.addWidget(self.approval_note)
         self._describe_approval()
-        folder = QHBoxLayout()
-        folder.setSpacing(6)
-        self.folder_label = QLabel()
+        self.folder_label = QLabel("Workspace folder")
         self.folder_label.setObjectName("parameterDescription")
-        self.folder_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.folder_label.setWordWrap(True)
-        folder.addWidget(self.folder_label, 1)
-        self.folder_button = QPushButton("Open folder")
-        self.folder_button.setObjectName("linkButton")
+        self.sections["tool_workspace"].body.addWidget(self.folder_label)
+        self.folder_button = QPushButton()
         self.folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.folder_button.clicked.connect(self.open_folder_requested)
-        folder.addWidget(self.folder_button, 0, Qt.AlignmentFlag.AlignTop)
-        self.sections["tool_workspace"].body.addLayout(folder)
+        self.folder_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)      # a long name must not widen the panel
+        self.folder_button.clicked.connect(self.workspace_requested)
+        self.folder_button.installEventFilter(self)
+        self.sections["tool_workspace"].body.addWidget(self.folder_button)
+        self._folder = ""
         self.set_folder("")
         self._changed()
 
@@ -158,7 +155,27 @@ class ToolSwitches(QWidget):
             widget.setToolTip(blocked if widget in self.switches.values() else "")
         self.count_changed.emit()
 
-    def set_folder(self, name: str):
-        """Name the open chat's folder; "" until it has one."""
-        self.folder_label.setText(f"Files are kept in Workspace/{name}" if name else "Each chat keeps its files in its own folder.")
-        self.folder_button.setVisible(bool(name))
+    def set_folder(self, name: str, path: str = ""):
+        """Name the open chat's workspace on the button that changes it; "" until it has one."""
+        self._folder = name
+        self.folder_button.setToolTip((path + "\n" if path else "") + "Choose which folder this chat works in")
+        self.folder_button.setAccessibleName(f"Workspace folder: {name or 'its own folder'}. Change it")
+        self._fit_folder_name()
+
+    def folder_name(self) -> str:
+        return self._folder
+
+    def _fit_folder_name(self):
+        text = self._folder or "This chat\u2019s own folder"
+        self.folder_button.setText(self.folder_button.fontMetrics().elidedText(text, Qt.TextElideMode.ElideMiddle, max(60, self.folder_button.width() - 48)))
+
+    def eventFilter(self, watched, event):
+        if watched is self.folder_button and event.type() == QEvent.Type.Resize: self._fit_folder_name()
+        return super().eventFilter(watched, event)
+
+    def reset_approval(self, chat_id):
+        """A chat that changes folders asks before changing files again."""
+        self._auto.discard(chat_id)
+        if chat_id == self._chat_id:
+            with QSignalBlocker(self.approval): self.approval.setCurrentIndex(0)
+            self._describe_approval()

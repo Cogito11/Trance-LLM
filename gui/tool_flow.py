@@ -8,8 +8,9 @@ from __future__ import annotations
 from PySide6.QtCore import QObject
 
 from . import agent_tools, tool_session
+from .attachments import MAX_PICTURES, load_picture, picture_url
 from .storage import is_unnamed
-from .workspace import Workspace, folder_for
+from .workspace import Workspace, WorkspaceError
 
 
 class ToolFlow(QObject):
@@ -36,10 +37,11 @@ class ToolFlow(QObject):
         self.end()
         self._model = model
         chat, panel = self.window.reply_chat, self.window.agent_tools
+        self._sees = bool(self.window.abilities["vision"])
         self.session = tool_session.ToolSession(
-            prompt, settings, agent_tools.definitions(enabled), enabled, limit=panel.limit,
+            prompt, settings, agent_tools.definitions(enabled, self._sees), enabled, limit=panel.limit,
             auto_approve=panel.auto_approves(chat["id"]), naming="rename_chat" in enabled and is_unnamed(chat))
-        return list(self.session.prompt), self.session.request_settings()
+        return self.session.messages(), self.session.request_settings()
 
     def end(self):
         """Forget the exchange. Anything still waiting is marked as not run."""
@@ -88,7 +90,7 @@ class ToolFlow(QObject):
         return totals
 
     def _workspace(self) -> Workspace:
-        return Workspace(self.window.workspace_dir, folder_for(self.window.reply_chat))
+        return self.window._workspace_of(self.window.reply_chat)
 
     def _allowed(self) -> set[str]:
         """What was on when the reply began, less anything switched off since."""
@@ -105,7 +107,8 @@ class ToolFlow(QObject):
                               result="Not run: this reply has used all its tool calls. Answer with what you have.")
                 self._next += 1
                 continue
-            outcome = agent_tools.prepare(record["name"], record["arguments"], self._allowed(), self._workspace, self._rename)
+            outcome = agent_tools.prepare(record["name"], record["arguments"], self._allowed(), self._workspace, self._rename, self._sees)
+            if outcome.status == "picture": outcome = self._show(outcome)
             if free and outcome.status == "ok": session.named()
             else: session.calls += 1
             record["label"] = outcome.label
@@ -118,7 +121,7 @@ class ToolFlow(QObject):
                 self.window._render_active()
                 self.window.statusBar().showMessage("Waiting for your approval\u2026")
                 self.window.approval_prompt.ask(outcome.change, chat_title=chat.get("title") or "Conversation",
-                                                folder=folder_for(chat), temporary=bool(chat.get("temporary")))
+                                                folder=self.window._workspace_name(chat)[0], temporary=bool(chat.get("temporary")))
                 return
             record.update(status=outcome.status, result=outcome.result)
             self._next += 1
@@ -132,6 +135,17 @@ class ToolFlow(QObject):
         outcome = agent_tools.apply(change, self._workspace())
         self.window.refresh_workspace_label()
         return outcome
+
+    def _show(self, outcome):
+        """Load a picture the model asked to see, so the next request carries it."""
+        shown, pictures = outcome.path, self.session.pictures
+        if shown not in pictures:
+            if len(pictures) >= MAX_PICTURES:
+                return agent_tools.Outcome("Could not view another picture", f"Error: at most {MAX_PICTURES} pictures can be viewed in one reply.", "error")
+            try: pictures[shown] = picture_url(load_picture(str(self._workspace().picture(shown)[0])))
+            except (ValueError, OSError, WorkspaceError) as error:
+                return agent_tools.Outcome(f"Could not view {shown}", f"Error: {error}", "error")
+        return agent_tools.Outcome(outcome.label, tool_session.SHOWN.format(path=shown))
 
     def _rename(self, title: str) -> str:
         return self.window._set_chat_title(self.window.reply_chat, title)
@@ -159,7 +173,7 @@ class ToolFlow(QObject):
         self._break_text = self._break_thinking = True
         self.window._save_chats()
         self.window._render_active()
-        self.window.engine.generate(self._model, list(session.prompt), session.request_settings())
+        self.window.engine.generate(self._model, session.messages(), session.request_settings())
 
     def abort(self):
         """Stop while the engine is idle, waiting for the person: end the reply here."""

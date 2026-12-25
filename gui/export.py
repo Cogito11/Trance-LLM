@@ -66,6 +66,8 @@ def chat_markdown(chat: dict) -> str:
         if used: blocks.append("\n".join(["> **Tools used**", ">", *(f"> - {line}" for line in used)]))
         pictures = [str(i.get("name") or "picture") for i in message.get("images") or [] if isinstance(i, dict)]
         if pictures: blocks.append("*" + (f"Picture: {pictures[0]}" if len(pictures) == 1 else f"{len(pictures)} pictures: " + ", ".join(pictures)) + "*")
+        files = [str(f.get("name") or "file") for f in message.get("files") or [] if isinstance(f, dict)]
+        if files: blocks.append("*" + (f"File: {files[0]}" if len(files) == 1 else f"{len(files)} files: " + ", ".join(files)) + "*")
         content = str(message.get("content") or "").strip("\n")
         if content.strip(): blocks.append(_close_fences(_demote_headings(content)))
         audio = message.get("audio")
