@@ -1,6 +1,6 @@
 """One JSON document per conversation. Directory membership comes from disk.
 
-The optional sidebar index stores only order, expansion state and folder identities.
+The sidebar index stores order, expansion state, folder identities and rebuildable chat summaries.
 All file names are single path components. User data never supplies a full path.
 """
 from __future__ import annotations
@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 
-from . import chat_order
+from . import chat_order, media
 from .storage import atomic_json, read_json
 from .workspace import safe_name, valid_name
 
@@ -34,6 +34,33 @@ def _valid_chat(chat):
             and isinstance(chat.get("title", ""), str) and isinstance(chat.get("messages"), list)
             and all(isinstance(m, dict) and m.get("role") in ("user", "assistant")
                     and isinstance(m.get("content", ""), str) for m in chat["messages"]))
+
+
+def _signature(stat):
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ino]
+
+
+def _summary(chat, stat):
+    files = set()
+    for message in chat["messages"]:
+        files.update(media.message_files(message))
+    return dict(signature=_signature(stat), files=sorted(files),
+                header={k: chat[k] for k in ("id", "title", "workspace", "workspace_path") if k in chat},
+                interrupted=any(m.get("status") == "generating" for m in chat["messages"]))
+
+
+def _cached_header(record, entry):
+    if not isinstance(record, dict) or record.get("interrupted") is not False:
+        return None
+    header, files = record.get("header"), record.get("files")
+    if (not isinstance(header, dict) or not header.get("id")
+            or not header.keys() <= {"id", "title", "workspace", "workspace_path"}
+            or not all(isinstance(v, str) for v in header.values())
+            or not isinstance(files, list) or not all(isinstance(v, str) for v in files)):
+        return None
+    if record.get("signature") == _signature(entry.stat(follow_symlinks=False)):
+        return header.copy()
+    return None
 
 
 def _filename(chat):
@@ -61,6 +88,8 @@ class ChatStore:
         self.dirs = {"": root}
         self.problems = []
         self._titles = {}
+        self.summaries = {}
+        self.index_dirty = False
 
     def _check(self, path):
         if not path.is_relative_to(self.root):
@@ -80,7 +109,38 @@ class ChatStore:
             self.problems.append(f"{path.name}: {exc}")
             return default
 
-    def load(self):
+    def read_chat(self, key, path):
+        """Read a snapshot without changing any store state. Also used by the search worker."""
+        self._check(path)
+        try:
+            with path.open(encoding="utf-8") as source:
+                chat = json.load(source)
+        except RecursionError as exc:
+            raise ValueError(f"Invalid chat: {path.name}") from exc
+        if not _valid_chat(chat) or (key is not None and key != chat["id"]):
+            raise ValueError(f"Invalid or replaced chat: {path.name}")
+        chat.pop("pinned", None)
+        return chat
+
+    def hydrate(self, chat):
+        if "messages" in chat:
+            return
+        key = chat["id"]
+        path = self.paths[key]
+        full = self.read_chat(key, path)
+        stat = path.stat()
+        if _signature(stat) != self.summaries[key]["signature"]:
+            self.summaries[key] = _summary(full, stat)
+            self._titles[key] = full.get("title")
+            self.index_dirty = True
+        chat_order.place(full, chat.get("sidebar_folder", ""))
+        chat.clear()
+        chat.update(full)
+
+    def load(self, *, lazy=False):
+        """With lazy loading, only interrupted chats need their messages for startup recovery."""
+        self.summaries.clear()
+        self.index_dirty = False
         self.paths.clear()
         self._titles.clear()
         self.dirs = {"": self.root}
@@ -93,6 +153,9 @@ class ChatStore:
         index = self._read(self.root / _INDEX, {})
         if not isinstance(index, dict):
             index = {}
+        catalog = index.get("catalog", {})
+        if not isinstance(catalog, dict):
+            catalog = {}
         order = index.get("order", [])
         order = [key for key in order if isinstance(key, str)] if isinstance(order, list) else []
         saved = index.get("folders", [])
@@ -125,18 +188,24 @@ class ChatStore:
                 elif path.suffix.lower() == ".json" and entry.is_file(follow_symlinks=False):
                     if not parent and path.name.casefold() in _RESERVED_FILES:
                         continue
+                    record = catalog.get(path.relative_to(self.root).as_posix())
                     try:
-                        with path.open(encoding="utf-8") as source:
-                            chat = json.load(source)
-                    except (OSError, ValueError, RecursionError) as exc:
+                        chat = _cached_header(record, entry) if lazy else None
+                        if chat is None:
+                            chat = self.read_chat(None, path)
+                            if not chat["messages"]:
+                                continue
+                            record = _summary(chat, entry.stat(follow_symlinks=False))
+                            self.index_dirty = True
+                            if lazy and not record["interrupted"]:
+                                chat = record["header"].copy()
+                    except (OSError, ValueError) as exc:
                         self.problems.append(f"{path.name}: {exc}")
                         continue
-                    if not _valid_chat(chat) or chat["id"] in self.paths:
+                    if chat["id"] in self.paths:
                         self.problems.append(f"Skipped invalid or duplicate chat: {path.name}")
                         continue
-                    if not chat["messages"]:
-                        continue
-                    chat.pop("pinned", None)
+                    self.summaries[chat["id"]] = record
                     chat_order.place(chat, parent)
                     chats.append(chat)
                     self.paths[chat["id"]] = path
@@ -193,6 +262,7 @@ class ChatStore:
                     undo.callback(self.paths[key].unlink)
                     undo.callback(self.paths.pop, key)
                     undo.callback(self._titles.pop, key)
+                    undo.callback(self.summaries.pop, key)
                     imported.append(chat)
                 for source in (history, groups):
                     if source.exists():
@@ -206,14 +276,21 @@ class ChatStore:
         except (OSError, ValueError) as exc:
             self.problems.append(f"History import incomplete: {exc}")
 
-    def save_order(self, chats, folders, dirs=None):
+    def save_order(self, chats, folders, dirs=None, paths=None):
         self._check(self.root)
         if dirs is None:
             dirs = self.dirs
         rows = [dict(id=f["id"], open=f["open"], path=dirs[f["id"]].relative_to(self.root).as_posix()) for f in folders]
-        atomic_json(self.root / _INDEX, dict(order=[c["id"] for c in chats], folders=rows))
+        paths = self.paths if paths is None else paths
+        order = [c["id"] for c in chats]
+        catalog = {paths[key].relative_to(self.root).as_posix(): self.summaries[key]
+                   for key in order if key in paths and key in self.summaries}
+        atomic_json(self.root / _INDEX, dict(order=order, folders=rows, catalog=catalog))
+        self.index_dirty = False
 
     def _write(self, chat):
+        if "messages" not in chat:
+            raise ValueError("Open the conversation before saving it.")
         key = chat["id"]
         old = self.paths.get(key)
         directory = self.dirs[chat.get("sidebar_folder", "")]
@@ -236,6 +313,8 @@ class ChatStore:
                 path.unlink()
                 raise
         self.paths[key], self._titles[key] = path, chat.get("title")
+        self.summaries[key] = _summary(chat, path.stat())
+        self.index_dirty = True
 
     def save(self, chat, chats, folders):
         key = chat["id"]
@@ -247,6 +326,7 @@ class ChatStore:
             except (OSError, ValueError):
                 self.paths.pop(key).unlink()
                 self._titles.pop(key)
+                self.summaries.pop(key, None)
                 raise
 
     def delete(self, key, chats, folders):
@@ -265,6 +345,7 @@ class ChatStore:
                 staged.rename(path)
                 raise
             del self.paths[key], self._titles[key]
+            self.summaries.pop(key, None)
 
     def organise(self, chats, folders):
         """Apply one sidebar operation. Reverse physical moves if any step fails."""
@@ -318,7 +399,7 @@ class ChatStore:
                 old = paths[key]
                 folder = chat.get("sidebar_folder", "")
                 directory = dirs[folder]
-                if old.parent != self.dirs[folder]:
+                if old.parent != self.dirs.get(folder):
                     name = _filename(chat) if old.name.casefold() in _RESERVED_FILES else old.name
                     paths[key] = _available(directory, name)
                     move(old, paths[key])
@@ -329,6 +410,6 @@ class ChatStore:
                 self._check(old)
                 old.rmdir()  # never recursively delete unknown files
                 undo.callback(old.mkdir)
-            self.save_order(chats, folders, dirs)
+            self.save_order(chats, folders, dirs, paths)
             undo.pop_all()
         self.paths, self.dirs = paths, dirs

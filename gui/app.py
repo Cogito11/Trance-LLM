@@ -2,32 +2,32 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime
-import copy
 import json
 import math
 import os
 import sys
 import random
+import shutil
 import re
 from pathlib import Path
 import time
 import uuid
 import tempfile
 
-from PySide6.QtCore import Qt, QTimer, QLockFile, QPoint, QEventLoop
-from PySide6.QtGui import QFont, QDesktopServices, QGuiApplication, QIcon, QImage, QKeySequence, QShortcut, QTextCursor
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import Qt, QTimer, QLockFile, QEventLoop, QUrl
+from PySide6.QtGui import QFont, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame,
-    QLabel, QPushButton, QComboBox, QListWidgetItem, QStackedWidget, QDoubleSpinBox,
-    QSpinBox, QScrollArea, QFileDialog, QPlainTextEdit, QProgressBar, QSplitter, QMessageBox,
+    QLabel, QPushButton, QComboBox, QListWidgetItem, QStackedWidget,
+    QScrollArea, QFileDialog, QPlainTextEdit, QProgressBar, QSplitter, QMessageBox,
     QMenu, QLineEdit, QListWidget, QGridLayout, QSizePolicy, QLayout)
 
-import base64
-import shutil
-
-from . import agent_tools, capabilities, chat_order, documents, media, shared_context, tool_session
-from .chat_store import ChatStore
+from . import agent_tools, capabilities, documents, media, shared_context, tool_session
+from .chat_history import ChatHistory
+from .chat_search import ChatSearch
+from .chat_sidebar import ChatSidebarMixin
+from .chat_actions import ChatActionsMixin
 from .home_ui import HomeOverlay
 from .home import partial_downloads, relocate_preferences
 from .attachments import MAX_PICTURES, load_picture
@@ -44,12 +44,11 @@ from .rename_prompt import RenamePrompt
 from .close_prompt import ClosePrompt
 from .delete_prompt import DeletePrompt
 from .downloads import DownloadsPage
-from .export import chat_markdown
 from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager, discover as discover_release
 from . import APP_NAME, hardware
 from . import storage
-from .storage import atomic_json, atomic_text, read_json, new_chat, completed_context, prompt_messages, discover_models, file_entries, model_info, validate_config
+from .storage import atomic_json, read_json, completed_context, prompt_messages, discover_models, file_entries, model_info, validate_config
 from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
 from .update_controller import UpdateController
 from .approval_prompt import ApprovalPrompt
@@ -57,10 +56,17 @@ from .tool_flow import ToolFlow
 from .ticks import MessageTicks
 from .tool_panel import ToolSwitches
 from .workspace import (PICTURE_SUFFIXES, Workspace, WorkspaceError, create_workspace, delete_workspace, export_workspaces, folder_for,
-                        folder_problem, list_workspaces, measure, own_folder, rename_folder)
+                        folder_problem, list_workspaces, own_folder)
 from .workspace_prompt import ChatDeletePrompt, WorkspacePrompt
-from .widgets import (AttachmentStrip, CollapsibleSection, DEPTH_ROLE, IMAGE_EXTENSIONS, KIND_ROLE, LineIconButton, OPEN_ROLE, sidebar_icon, rounded_thumbnail, Composer, Transcript, LossChart, ConversationList, DropdownButton, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox, PageStack, PaneToggle,
-                      LinkedSlider, ReflowRow, REPLYING_ROLE, SendStopButton, SettingRow, ShrinkableLabel, SidePanel, ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE)
+from .composer import AttachmentStrip, Composer, IMAGE_EXTENSIONS
+from .conversation_list import ConversationList
+from .icons import LineIconButton, sidebar_icon
+from .transcript import Transcript
+from .widgets import (
+    CollapsibleSection, DropdownButton, LinkedSlider, LossChart, NoWheelComboBox, NoWheelDoubleSpinBox,
+    NoWheelSpinBox, PageStack, PaneToggle, ReflowRow, SendStopButton, SettingRow, ShrinkableLabel, SidePanel,
+    ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE,
+)
 from .model_picker import ModelPicker
 from . import theme
 from .config_builder import ConfigBuilder, parameter_count
@@ -141,7 +147,12 @@ def duration(seconds):
     return f"{hours}h {mins:02d}m" if hours else f"{mins}m {secs:02d}s"
 
 
-class MainWindow(QMainWindow):
+class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
+    def _chat_menu(self):
+        menu = QMenu(self)
+        round_popup(menu)
+        return menu
+
     def __init__(self, *, state_dir=None, binary=None, setup_error=None):
         super().__init__()
         self.home_overlay = None
@@ -185,22 +196,17 @@ class MainWindow(QMainWindow):
         self.state_dir = Path(state_dir or storage.STATE)
         self.chat_dir = Path(state_dir or storage.CHATS)
         self.workspace_dir = Path(state_dir) / "Workspace" if state_dir else storage.ROOT / "Workspace"
-        self.chat_store = ChatStore(self.chat_dir)
-        self.chats, self.folders = self.chat_store.load()
-        self._unsaved = set()
+        self.history = ChatHistory(self.chat_dir)
+        self.chat_store = self.history.store
+        self.search_index = ChatSearch(self.chat_store, self)
+        self.search_index.matches.connect(self._show_chat_matches)
+        self.chats, self.folders = self.history.chats, self.history.folders
         self.preferences = self._read_state(self.state_dir / "settings.json", {})
         if not isinstance(self.preferences, dict): self.preferences = {}
         relocate_preferences(self.preferences, storage.ROOT)
         self._theme_name = self.preferences.get("theme") if self.preferences.get("theme") in theme.THEMES else theme.DEFAULT_PALETTE
         self._apply_stylesheet(self._theme_name)
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._system_scheme_changed)
-        for chat in self.chats:
-            for message in chat.get("messages", []):
-                if message.get("status") == "generating":
-                    self._unsaved.add(chat["id"])
-                    message.update(status="cancelled", note="Interrupted when the application closed")
-                    for record in message.get("tools") or []:
-                        if record.get("status") == "pending": record["status"] = "cancelled"
         self.current_chat = None
         self._temporary_id = None
         self.operation = None
@@ -225,6 +231,7 @@ class MainWindow(QMainWindow):
         self._loading_model = ""        # the model being loaded right now, or ""
         self._runtime_model = ""        # the GGUF model waiting for a llama.cpp runtime to finish installing
         self.models = []
+        self.memory_estimates = memory_use.EstimateCache()
         self.audio = AudioPlayback(self)          # plays the speech a model produced (see gui/audio.py)
         self.audio.fell_back.connect(lambda why: self.statusBar().showMessage(f"{why}, so the clip opened in your default audio player instead"))
         self.pending_images = []                  # pictures attached to the message being written: {"file", "name", "width", "height", "thumb"}
@@ -257,7 +264,7 @@ class MainWindow(QMainWindow):
         self._collect_media()
         if self.chats:
             self._select_chat(0)
-        else:
+        if self.current_chat is None:
             self._new_chat()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll_training)
@@ -673,7 +680,7 @@ class MainWindow(QMainWindow):
         else: note = ""
         info = next((m for m in self.models if m["path"] == (str(Path(path).resolve()) if path else "")), None)
         if info:
-            need = lambda window: memory_use.rounded(memory_use.estimate(info, window))
+            need = lambda window: memory_use.rounded(self.memory_estimates.estimate(info, window))
             now = f" (now {need(running)})" if changed else ""
             guess = f"About {need(pending or running)} of memory with this window{now}."
             note = f"{note}\n{guess}" if note else guess
@@ -1202,6 +1209,7 @@ class MainWindow(QMainWindow):
         """Delete pictures, attached files and speech that no chat refers to any more (a deleted chat or message, a discarded temporary chat)."""
         if self.chat_store.problems: return  # unreadable chats may still reference files
         chats, keep = self._media_in_use()
+        keep.update(self.history.unopened_media())
         media.collect_garbage(self.chat_dir, chats, keep=keep)
 
     def _engine_state(self, text):
@@ -1528,6 +1536,7 @@ class MainWindow(QMainWindow):
                 "max_new_tokens":self.max_tokens.value(),"seed":self.seed.value()}
 
     def refresh_models(self):
+        self.memory_estimates.clear()
         existing = {m["path"]:m for m in self.models}
         existing.update({m["path"]:m for m in discover_models()})
         folders = [Path(folder) for folder in self.settings_page.storage_card.paths]
@@ -1610,7 +1619,7 @@ class MainWindow(QMainWindow):
                 title = None if info.get("kind") == "gguf" else friendly(info["path"])
                 entry = library_record(info, project_models=storage.ROOT / "Models", download_folder=self.download_folder, saved=saved, title=title)
                 context = self._chosen_context(info["path"], info["context_length"]) if info.get("kind") == "gguf" else info["context_length"]
-                memory = memory_use.short(info, context)
+                memory = self.memory_estimates.short(info, context)
                 entry["summary"] = [memory, *entry["summary"]]
                 entry["facts"].append(("Memory when loaded", f"{memory[0].upper()}{memory[1:]}, with a {context:,} token context (an estimate)"))
                 records.append(entry)
@@ -1639,13 +1648,13 @@ class MainWindow(QMainWindow):
         for info in self.models:
             if info.get("kind") == "gguf":
                 quant = f" {info['quantization']}" if info.get("quantization") else ""
-                memory = f"  \u00b7  {memory_use.short(info, self._chosen_context(info['path'], info['context_length']))}" if estimate else ""
+                memory = f"  \u00b7  {self.memory_estimates.short(info, self._chosen_context(info['path'], info['context_length']))}" if estimate else ""
                 details = f"GGUF{quant}  \u00b7  {human_size(info['size_bytes'])}{memory}  \u00b7  {info['context_length']:,} token context"
                 words = capabilities.describe(self._abilities_of(info))
                 if words: details += "  \u00b7  " + ", ".join(words)
                 entries.append({"path":info["path"],"title":info["title"],"details":details,"needs_runtime":missing})
             else:
-                memory = f"  \u00b7  {memory_use.short(info)}" if estimate else ""
+                memory = f"  \u00b7  {self.memory_estimates.short(info)}" if estimate else ""
                 details = f"Trance  \u00b7  {info['parameters']/1e6:.1f}M parameters{memory}  \u00b7  {info['context_length']:,} token context"
                 entries.append({"path":info["path"],"title":friendly(info["path"]),"details":details})
         return entries
@@ -1934,187 +1943,6 @@ class MainWindow(QMainWindow):
         self.max_tokens.setValue(min(self._max_values[kind], maximum))
         self.max_tokens.blockSignals(False)
 
-    def _refresh_chats(self):
-        scroll = self.chat_list.verticalScrollBar().value()
-        searching = bool(self.chat_search.text().strip())
-        self.chat_list.draggable = not searching
-        self._filter_active = False
-        self.chat_list.blockSignals(True); self.chat_list.clear()
-        self._chat_items, self._folder_items, self._reply_item = {}, {}, None
-        for kind, thing, extra in chat_order.rows(self.chats, self.folders, expand_all=searching):
-            if kind == "section":
-                item = QListWidgetItem(extra); key = thing
-                item.setFlags(Qt.ItemFlag.NoItemFlags)
-            elif kind == "folder":
-                item = QListWidgetItem(thing["name"]); key = thing["id"]
-                item.setToolTip(str(self.chat_store.dirs[key]))
-                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
-                item.setData(OPEN_ROLE, thing["open"] or searching)
-                item.setData(DEPTH_ROLE, extra)
-                self._folder_items[key] = item
-            else:
-                title = thing.get("title", "Conversation")
-                item = QListWidgetItem(title); item.setToolTip(title); key = thing["id"]
-                item.setData(DEPTH_ROLE, extra)
-                self._chat_items[key] = item
-            item.setData(Qt.ItemDataRole.UserRole, key); item.setData(KIND_ROLE, kind)
-            item.setData(REPLYING_ROLE, False)
-            self.chat_list.addItem(item)
-        self.chat_list.blockSignals(False)
-        self._sync_chat_selection()
-        self._mark_replying(self._replying_chat_id())
-        self.chat_list.verticalScrollBar().setValue(scroll)
-        self._apply_chat_filter()
-        self.chat_list.sync_hover()
-
-    def _sync_chat_selection(self):
-        active = self.current_chat["id"] if self.current_chat else None
-        self.chat_list.blockSignals(True)
-        self.chat_list.setCurrentItem(self._chat_items.get(active))
-        self.chat_list.blockSignals(False)
-
-    def _mark_replying(self, replying):
-        """Show the reply indicator on the chat or the first visible ancestor."""
-        item = self._chat_items.get(replying)
-        if replying and item is None:
-            chat = self._chat_by_id(replying)
-            parent = chat.get("sidebar_folder") if chat else None
-            parents = {f["id"]: f["parent"] for f in self.folders}
-            while parent and item is None:
-                item = self._folder_items.get(parent)
-                parent = parents.get(parent)
-        if self._reply_item is not item:
-            if self._reply_item: self._reply_item.setData(REPLYING_ROLE, False)
-            if item: item.setData(REPLYING_ROLE, True)
-            self._reply_item = item
-
-    def _search_chats(self, text):
-        # Rebuild only when entering or leaving a search that expands closed folders.
-        searching = bool(text.strip())
-        if searching != self._filter_active and any(not f["open"] for f in self.folders):
-            self._refresh_chats()
-        else:
-            self.chat_list.draggable = not searching
-            self._apply_chat_filter()
-
-    def _apply_chat_filter(self):
-        query = self.chat_search.text().strip().casefold()
-        if not query and not self._filter_active:
-            visible = bool(self.chat_list.count())
-        else:
-            chats = {chat["id"]: chat for chat in self.chats}
-            visible = False
-            ancestors = []
-            for row in range(self.chat_list.count()):
-                item = self.chat_list.item(row)
-                kind = item.data(KIND_ROLE)
-                if kind != "chat":
-                    item.setHidden(bool(query))
-                    ancestors = ancestors[:item.data(DEPTH_ROLE)] if kind == "folder" else []
-                    ancestors.append(item)
-                    continue
-                chat = chats[item.data(Qt.ItemDataRole.UserRole)]
-                match = not query or query in chat.get("title", "").casefold() or any(
-                    query in str(m.get("content", "")).casefold() for m in chat["messages"])
-                item.setHidden(not match)
-                if match:
-                    visible = True
-                    depth = item.data(DEPTH_ROLE)
-                    for parent in ancestors[:depth or 1]:
-                        parent.setHidden(False)
-            if not query: visible = bool(self.chat_list.count())
-        self._filter_active = bool(query)
-        self.chat_empty.setText("No chats match your search" if query else "No saved chats yet")
-        self.chat_list.setVisible(visible); self.chat_empty.setVisible(not visible)
-
-    # ---- sidebar folders and dragging -------------------------------------------------------------------------------
-
-    def _row_selected(self, row):
-        item = self.chat_list.item(row)
-        if item is None or item.data(KIND_ROLE) != "chat": return
-        index = next((i for i, c in enumerate(self.chats) if c["id"] == item.data(Qt.ItemDataRole.UserRole)), None)
-        if index is not None: self._select_chat(index)
-
-    def _organise(self, change):
-        chats, folders = list(self.chats), [dict(f) for f in self.folders]
-        parents = {c["id"]: c.get("sidebar_folder") for c in chats}
-        try:
-            change()
-            self.chat_store.organise(self.chats, self.folders)
-        except (OSError, ValueError) as exc:
-            self.chats[:], self.folders[:] = chats, folders
-            for chat in chats: chat_order.place(chat, parents[chat["id"]])
-            self.statusBar().showMessage(f"Could not update folders: {exc}")
-            return False
-        self._refresh_chats()
-        return True
-
-    def _toggle_folder(self, folder_id):
-        folder = next((f for f in self.folders if f["id"] == folder_id), None)
-        if folder is None: return
-        folder["open"] = not folder["open"]
-        try:
-            self.chat_store.save_order(self.chats, self.folders)
-        except OSError as exc:
-            folder["open"] = not folder["open"]
-            self.statusBar().showMessage(f"Could not save folder state: {exc}")
-            return
-        self._refresh_chats()
-
-    def _chat_dropped(self, chat_id, kind, key, below):
-        folder, beside, after = "", "", kind == "end"
-        if kind == "folder":
-            folder = key
-        elif kind == "chat":
-            target = self._chat_by_id(key)
-            if not target: return
-            folder, beside, after = target.get("sidebar_folder", ""), key, below
-        self._organise(lambda: chat_order.move_chat(self.chats, chat_id, folder, beside, after))
-
-    def _folder_dropped(self, folder_id, beside, after):
-        self._organise(lambda: chat_order.move_folder(self.folders, folder_id, beside, after))
-
-    def _ask_new_folder(self, parent=""):
-        self.rename_prompt.ask(f"newfolder:{parent}", "", heading="New subfolder" if parent else "New folder",
-                               placeholder="Folder name", save="Create")
-
-    def _show_folder_menu(self, folder_id, position):
-        folder = next((f for f in self.folders if f["id"] == folder_id), None)
-        if folder is None: return
-        menu = QMenu(self); round_popup(menu)
-        create = menu.addAction("New subfolder")
-        rename = menu.addAction("Rename folder")
-        remove = menu.addAction("Delete folder"); remove.setToolTip("Move its chats and subfolders up one level")
-        menu.setToolTipsVisible(True)
-        action = menu.exec(position)
-        menu.deleteLater()
-        if action == create: self._ask_new_folder(folder_id)
-        elif action == rename:
-            self.rename_prompt.ask(f"folder:{folder_id}", folder["name"], heading="Rename folder", placeholder="Folder name")
-        elif action == remove: self._delete_folder(folder_id)
-
-    def _delete_folder(self, folder_id):
-        def change():
-            parent = next(f["parent"] for f in self.folders if f["id"] == folder_id)
-            for chat in self.chats:
-                if chat.get("sidebar_folder") == folder_id: chat_order.place(chat, parent)
-            for folder in self.folders:
-                if folder["parent"] == folder_id: folder["parent"] = parent
-            self.folders[:] = [f for f in self.folders if f["id"] != folder_id]
-        if self._organise(change): self.statusBar().showMessage("Folder deleted. Its contents moved up one level.")
-
-    def _name_folder(self, request, name):
-        kind, key = request.split(":", 1)
-        folder = next((f for f in self.folders if f["id"] == key), None)
-        if key and not folder: return
-        def change():
-            if kind == "folder":
-                folder["name"] = name
-            else:
-                self.folders.append(chat_order.new_folder(name, key))
-                if folder: folder["open"] = True
-        self._organise(change)
-
     def _refresh_runs(self):
         self.run_list.blockSignals(True); self.run_list.clear()
         colors = {"running": C["accent"], "complete": C["accent_2"], "stopped": C["text_muted"], "failed": C["danger"], "unknown": C["text_disabled"]}
@@ -2195,93 +2023,6 @@ class MainWindow(QMainWindow):
         seg = self.sections[1]; running = bool(self.training_active)
         if bool(seg.property("running")) != running or seg.text() != ("Train \u25cf" if running else "Train"):
             seg.setText("Train \u25cf" if running else "Train"); seg.setProperty("running", running); self._repolish(seg)
-
-    def _navigation_locked(self):
-        """Whether opening another chat has to wait. A reply being written into a saved chat does not stop you looking at
-        other chats: it carries on where it is. (A temporary chat is only in memory, so leaving it would lose the reply.)
-        Loading a model or running a comparison still keep the open chat as it is."""
-        if not (self.engine.busy or self._busy): return False
-        return not (self.operation == "chat" and self.reply_chat is not None and not self.reply_chat.get("temporary"))
-
-    def _viewing_reply(self):
-        """Whether the open chat is the one a reply is being written into."""
-        return self.reply_chat is not None and self.current_chat is self.reply_chat
-
-    def _actions_locked(self):
-        """Edit, Branch and Delete on messages wait only while the reply they could disturb is being written: other chats are free."""
-        if not (self.engine.busy or self._busy): return False
-        return not (self.operation == "chat" and self.reply_chat is not None and not self._viewing_reply())
-
-    def _new_chat(self, *, temporary=False, force=False):
-        if self._navigation_locked() and not force:
-            self.statusBar().showMessage("Stop the current response before starting a new conversation"); return
-        chat = new_chat(self.active_model)
-        if temporary: chat.update(temporary=True,title="Temporary chat")
-        self.current_chat=chat
-        self._display_chat()
-
-    def _swap_draft(self):
-        """Put away what was typed in the chat that was open and bring back what was typed in the one that is open now."""
-        previous, text = self._draft_chat_id, self.composer.toPlainText()
-        if previous is not None:
-            if text.strip(): self._drafts[previous] = text
-            else: self._drafts.pop(previous, None)
-            if self.pending_images: self._draft_images[previous] = self.pending_images
-            else: self._draft_images.pop(previous, None)
-            if self.pending_files: self._draft_files[previous] = self.pending_files
-            else: self._draft_files.pop(previous, None)
-        self._draft_chat_id = self.current_chat["id"] if self.current_chat else None
-        self.pending_images = self._draft_images.pop(self._draft_chat_id, []) if self._draft_chat_id else []
-        self.pending_files = self._draft_files.pop(self._draft_chat_id, []) if self._draft_chat_id else []
-        self._refresh_strip()
-        self.composer.setPlainText(self._drafts.pop(self._draft_chat_id, "") if self._draft_chat_id else "")
-        self.composer.moveCursor(QTextCursor.MoveOperation.End)
-
-    def _generation_block_reason(self):
-        """Why Regenerate and Generate response cannot be used right now (they need the engine to themselves), or \"\"."""
-        if self.training_active: return "wait for training to finish"
-        if not (self.engine.busy or self._busy): return ""
-        return {"chat": "available when the current reply has finished", "load": "wait for the model to finish loading"}.get(self.operation, "wait for the current task to finish")
-
-    def _update_composer_hint(self):
-        generating = self._busy and self.operation == "chat" and self.reply_chat is not None
-        caps = self.abilities
-        if not generating: text = "Enter the text to be spoken\u2026" if self.active_model and caps["audio_out"] and not caps["text_out"] else "Enter a Message\u2026"
-        elif self._viewing_reply(): text = "Stop the response to send a message\u2026"
-        else: text = f"Stop the response in \u201c{self._reply_title()}\u201d to send a message\u2026"
-        self.composer.setPlaceholderText(text)
-
-    def _reply_title(self):
-        title = (self.reply_chat or {}).get("title") or "Conversation"
-        return title if len(title) <= 28 else title[:27] + "\u2026"
-
-    def _refresh_reply_marks(self):
-        """Everything that depends on which chat is open while a reply is being written into one of them."""
-        self.transcript.set_actions_locked(self._actions_locked())
-        self.transcript.set_generation_blocked(self._generation_block_reason())
-        self._update_composer_hint()
-        self._mark_replying(self._replying_chat_id())
-        self.chat_list.viewport().update()
-
-    def _display_chat(self):
-        self.tools.select_chat(self.current_chat["id"])
-        self.agent_tools.select_chat(self.current_chat["id"])
-        self._tool_count_changed()
-        self.refresh_workspace_label()
-        previous = self._temporary_id
-        self._temporary_id = self.current_chat["id"] if self.current_chat.get("temporary") else None
-        self._sync_chat_selection(); self._swap_draft()
-        if previous and previous != self._temporary_id:
-            self._drafts.pop(previous, None)
-            self._draft_images.pop(previous, None)
-            self._draft_files.pop(previous, None)
-            self._collect_media()
-        self._refresh_reply_marks()
-        self.transcript.follow_end()                  # opening a chat shows its latest messages
-        self.transcript.render(self.current_chat.get("messages",[]))
-        self._show_chat_content()
-        self._update_context()
-        self._show_page(0)
 
     # ---- the context counter -----------------------------------------------------------------------------------------
     # "Context 12% Used" sits under the message box at all times; hovering it gives the exact count.
@@ -2403,94 +2144,6 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Could not save settings: {error}")
             return False
 
-    def _chat_context_menu(self, position):
-        item = self.chat_list.itemAt(position)
-        if item is None or item.data(KIND_ROLE) == "section": return
-        show = self._show_folder_menu if item.data(KIND_ROLE) == "folder" else self._show_chat_menu
-        show(item.data(Qt.ItemDataRole.UserRole), self.chat_list.viewport().mapToGlobal(position))
-
-    def _open_chat_menu(self):
-        if self.current_chat: self._show_chat_menu(self.current_chat["id"], anchor=self.chat_menu_button)
-
-    def _show_chat_menu(self, chat_id, position=None, *, anchor=None):
-        """The one chat menu, shared by the sidebar's right-click and ⋯ and the header's ⋯."""
-        menu = QMenu(self); round_popup(menu)
-        chat = next((c for c in self.chats if c["id"] == chat_id), None)          # None: a temporary chat
-        show = menu.addAction("Show in folder")
-        rename = menu.addAction("Rename")
-        duplicate = menu.addAction("Duplicate")
-        export_menu = menu.addMenu("Export"); round_popup(export_menu)        # the two formats open to the side
-        export_markdown = export_menu.addAction("Export as Markdown")
-        export_json = export_menu.addAction("Export as JSON")
-        delete = menu.addAction("Delete")
-        menu.setToolTipsVisible(True)
-        if chat is None:                               # a temporary chat is never saved, so it has nothing to copy into history
-            for entry in (duplicate, show):
-                entry.setEnabled(False); entry.setToolTip("Temporary chats are not saved. Use Save Chat first")
-        if chat_id == self._replying_chat_id():       # the chat a reply is being written into can still be renamed and copied, but not deleted
-            delete.setEnabled(False); delete.setToolTip("Stop the response before deleting this chat")
-        if anchor is not None:                       # drop down under the button, right edges aligned
-            position = anchor.mapToGlobal(QPoint(anchor.width() - menu.sizeHint().width(), anchor.height() + 4))
-        export_menu.setToolTipsVisible(True)
-        action = menu.exec(position)
-        menu.deleteLater()
-        if action is None: return
-        if action == show:
-            path = self.chat_store.paths.get(chat_id)
-            if not path or not path.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent))):
-                self.statusBar().showMessage("Could not open the folder for this chat.")
-        elif action == rename: self._rename_chat(chat_id)
-        elif action == duplicate: self._duplicate_chat(chat_id)
-        elif action == export_markdown: self._export_chat(chat_id, "markdown")
-        elif action == export_json: self._export_chat(chat_id)
-        elif action == delete: self._delete_chat(chat_id)
-
-    def _replying_chat_id(self):
-        """The id of the chat a reply is being written into right now, or None. That chat cannot be deleted until the reply is done."""
-        if self._busy and self.operation == "chat" and self.reply_chat is not None: return self.reply_chat["id"]
-        return None
-
-    def _chat_by_id(self, chat_id):
-        """A saved chat, or the open chat when it is a temporary one (those never enter self.chats)."""
-        chat = next((chat for chat in self.chats if chat["id"] == chat_id),None)
-        if chat is None and self.current_chat and self.current_chat["id"] == chat_id: chat = self.current_chat
-        return chat
-
-    def _rename_chat(self, chat_id):
-        chat = self._chat_by_id(chat_id)
-        if chat is None: return
-        self.rename_prompt.ask(chat_id, chat.get("title","Conversation"))        # an in-app popup; _apply_rename finishes the job
-
-    def _apply_rename(self, chat_id, title):
-        if chat_id.startswith(("folder:", "newfolder:")): self._name_folder(chat_id, title); return
-        chat = self._chat_by_id(chat_id)           # looked up again: the popup does not block, so the chat may have changed meanwhile
-        if chat is None: return
-        problem = self._set_chat_title(chat, title)
-        if problem: self.statusBar().showMessage(problem)
-
-    def _set_chat_title(self, chat, title) -> str:
-        """Name a chat, moving its workspace folder to match. Returns what went wrong, or "" when nothing did."""
-        previous = {key: chat[key] for key in ("title", "named", "workspace") if key in chat}
-        problem, folder = "", None
-        chosen = chat.get("workspace_path") or chat.get("workspace_chosen")
-        if not chosen and (chat.get("workspace") or (self.workspace_dir / folder_for(dict(chat))).is_dir()) \
-                and not self._workspace_users(folder_for(dict(chat)), excluding=chat):
-            folder = folder_for(chat)
-            try: rename_folder(self.workspace_dir, chat, title)
-            except WorkspaceError as error: problem = f"The workspace folder kept its old name. {error}"
-        chat["title"], chat["named"] = title, True
-        # A temporary chat has no history entry yet; it keeps the new name for when it is saved.
-        if any(c is chat for c in self.chats) and not self._save_chats(chat):
-            moved = chat.get("workspace")
-            if folder and moved != folder and (self.workspace_dir / moved).is_dir():
-                try: (self.workspace_dir / moved).rename(self.workspace_dir / folder)
-                except OSError: previous["workspace"] = moved             # it stays where it went, so the chat must follow it
-            for key in ("title", "named", "workspace"): chat.pop(key, None)
-            chat.update(previous)
-            problem = "The new name could not be saved."
-        self._refresh_chats(); self.refresh_workspace_label()
-        return problem
-
     def _inline_documents_toggled(self, on):
         self.preferences = {**self.preferences, "inline_documents": bool(on)}
         self._save_preferences()
@@ -2498,192 +2151,6 @@ class MainWindow(QMainWindow):
     def _tool_limit_changed(self, value):
         self.preferences = {**self.preferences, "tool_call_limit": value}
         self._sampling_save.start(600)
-
-    def _delete_chat(self, chat_id, *, files=None):
-        """Delete a chat. ``files`` says whether its workspace folder goes too; None asks first if there is anything in it."""
-        if chat_id == self._replying_chat_id():
-            self.statusBar().showMessage("Stop the current response before deleting this chat"); return
-        index = next((i for i,chat in enumerate(self.chats) if chat["id"] == chat_id),None)
-        doomed = self._chat_by_id(chat_id)
-        if doomed is None: return
-        folder = self._removable_folder(doomed)
-        if folder and files is None:
-            count, size, _newest = measure(self.workspace_dir / folder)
-            if count:
-                self.chat_delete_prompt.ask(chat_id, doomed.get("title") or "Conversation", folder, self._folder_details(count, size)); return
-        if index is None:
-            if self.current_chat and self.current_chat["id"] == chat_id and self.current_chat.get("temporary"):
-                self._new_chat(force=True)           # a temporary chat is only in memory: deleting it discards it
-                if files and folder: self._delete_chat_folder(folder)
-            return
-        neighbor = self._neighbor_of(chat_id)
-        deleted = self.chats.pop(index)
-        if not self._save_chats(deleted=chat_id):
-            self.chats.insert(index,deleted)
-            return
-        self._refresh_chats()
-        self._drafts.pop(chat_id, None); self._draft_images.pop(chat_id, None); self._draft_files.pop(chat_id, None)
-        if self._draft_chat_id == chat_id: self._draft_chat_id = None
-        if self.current_chat and self.current_chat["id"] == chat_id:
-            if self.chats: self._select_chat(next((i for i, c in enumerate(self.chats) if c["id"] == neighbor), min(index,len(self.chats)-1)), force=True)
-            else: self._new_chat(force=True)
-        self._collect_media()
-        if files and folder: self._delete_chat_folder(folder)
-        elif deleted.get("workspace") and not deleted.get("workspace_path") and (self.workspace_dir / folder_for(deleted)).is_dir():
-            self.statusBar().showMessage(f"Chat deleted. Its files are still in Workspace/{folder_for(deleted)}")
-
-    def _neighbor_of(self, chat_id):
-        """The chat listed just after this one in the sidebar, or just before it: what to open once it is gone."""
-        listed = [self.chat_list.item(row).data(Qt.ItemDataRole.UserRole) for row in range(self.chat_list.count())
-                  if self.chat_list.item(row).data(KIND_ROLE) == "chat" and not self.chat_list.item(row).isHidden()]
-        if chat_id not in listed: return None
-        at = listed.index(chat_id)
-        return listed[at + 1] if at + 1 < len(listed) else listed[at - 1] if at else None
-
-    def _removable_folder(self, chat) -> str:
-        """The folder in Workspace that could go with this chat: one it uses that no other chat does, else ""."""
-        if chat.get("workspace_path") or not chat.get("workspace"): return ""
-        folder = folder_for(chat)
-        if self._workspace_users(folder, excluding=chat) or not (self.workspace_dir / folder).is_dir(): return ""
-        return folder
-
-    def _delete_chat_folder(self, folder):
-        try: delete_workspace(self.workspace_dir, folder)
-        except WorkspaceError as error: self.statusBar().showMessage(f"Chat deleted, but not all of its files: {error}"); return
-        self.statusBar().showMessage(f"Chat deleted, along with Workspace/{folder}")
-
-    # ---- the buttons under a message: Edit, Branch, Delete, Regenerate and Generate response (Copy is handled by the transcript itself) --
-
-    def _message_action(self, action, index):
-        chat = self.current_chat
-        if action == "save_audio": self._save_audio(index); return           # copying a file out changes nothing, so it works while a reply is written
-        if not chat or self._actions_locked(): return                   # in the chat a reply is being written into, these wait until it has finished
-        messages = chat["messages"]
-        if not 0 <= index < len(messages) or messages[index].get("role") not in ("user", "assistant"): return
-        if action in ("regenerate", "respond"): self._generate_reply(index); return
-        if action == "edit": self.edit_prompt.ask(chat["id"], index, messages[index].get("content",""), yours=messages[index]["role"] == "user")
-        elif action == "branch": self._branch_chat(index)
-        elif action == "delete": self._delete_message(index)
-
-    def _apply_edit(self, chat_id, index, text):
-        chat = self._chat_by_id(chat_id)           # looked up again: the popup does not block, so the chat may have changed meanwhile
-        if chat is None or not 0 <= index < len(chat["messages"]): return
-        message = chat["messages"][index]
-        if message.get("role") not in ("user", "assistant") or message.get("status") == "generating": return
-        previous = (message.get("content",""), message.get("edited"))
-        message["content"], message["edited"] = text, True
-        for record in message.get("tools") or []: record["at"] = 0          # the places they happened are gone with the old words
-        if any(c is chat for c in self.chats) and not self._save_chats(chat):
-            message["content"] = previous[0]
-            if previous[1] is None: message.pop("edited", None)
-            else: message["edited"] = previous[1]
-            return
-        if chat is self.current_chat: self.transcript.render(chat["messages"])
-
-    def _suffixed_title(self, title, word):
-        """\"Title (word)\", or \"Title (word 2)\" and so on when that name is taken; doing it to a copy does not stack suffixes."""
-        base = re.sub(rf" \({word}(?: \d+)?\)$", "", title) or "Conversation"
-        taken = {chat.get("title") for chat in self.chats}
-        name, number = f"{base} ({word})", 1
-        while name in taken:
-            number += 1; name = f"{base} ({word} {number})"
-        return name
-
-    def _branch_title(self, title):
-        return self._suffixed_title(title, "branch")
-
-    def _duplicate_chat(self, chat_id):
-        """Copy a saved chat, whole, to the top of the history as "Title (copy)". The open chat stays open.
-        A reply that is still being written is not copied: it is not finished, and the original goes on filling it in."""
-        source = next((chat for chat in self.chats if chat["id"] == chat_id), None)
-        if source is None: return
-        duplicate = copy.deepcopy({**source, "messages": [m for m in source["messages"] if m.get("status") != "generating"]})
-        duplicate["id"] = uuid.uuid4().hex
-        duplicate["created_at"] = time.time()
-        duplicate["title"] = self._suffixed_title(source.get("title", "Conversation"), "copy")
-        self._copy_workspace(source, duplicate)
-        self.chats.insert(0, duplicate)
-        if not self._save_chats(duplicate):
-            self.chats.pop(0); return
-        self._refresh_chats()
-        self.statusBar().showMessage(f"Duplicated as \u201c{duplicate['title']}\u201d")
-
-    def _branch_chat(self, index):
-        """Copy the open chat, up to and including the message at `index`, into a new chat and open it."""
-        source = self.current_chat
-        branch = new_chat(source.get("model",""))
-        branch["messages"] = copy.deepcopy(source["messages"][:index + 1])
-        if source.get("sidebar_folder"): branch["sidebar_folder"] = source["sidebar_folder"]
-        if source.get("temporary"):                  # a private chat stays private: its branch is temporary too and never enters history
-            branch.update(temporary=True, title="Temporary chat")
-        else:
-            branch["title"] = self._branch_title(source.get("title","Conversation"))
-            if source.get("named"): branch["named"] = True
-        self._copy_workspace(source, branch)
-        if not branch.get("temporary"):
-            self.chats.insert(0, branch)
-            if not self._save_chats(branch):
-                self.chats.pop(0); return
-            self._refresh_chats()
-        self.current_chat = branch
-        self._display_chat()
-
-    def _delete_message(self, index):
-        """Delete the message at `index` and nothing else: the reply it answered, or the message it was a reply to, stays."""
-        chat = self.current_chat; messages = chat["messages"]
-        if len(messages) == 1 and not chat.get("temporary"):
-            self._delete_chat(chat["id"]); return    # nothing else would be left, so the whole chat goes
-        removed = messages.pop(index)
-        if any(c is chat for c in self.chats) and not self._save_chats(chat):
-            messages.insert(index, removed); return
-        self._update_context()
-        self.transcript.render(messages); self._show_chat_content(); self._update_chat_actions()
-        self._collect_media()
-
-    def _save_temporary_chat(self):
-        """Turn the open temporary chat into a normal chat: it joins the history and the sidebar."""
-        chat = self.current_chat
-        if not chat or not chat.get("temporary") or not chat.get("messages"): return
-        previous = chat.get("title","")
-        chat.pop("temporary", None)
-        if previous in ("", "Temporary chat", "New conversation"):       # not renamed: name it from the first message, like any chat
-            first = next((m.get("content","") for m in chat["messages"] if m.get("role") == "user"), "")
-            chat["title"] = " ".join(first.split())[:45] or "Conversation"
-        self.chats.insert(0, chat)
-        if not self._save_chats(chat):               # could not write the history: stay temporary
-            self.chats.pop(0); chat["temporary"] = True; chat["title"] = previous
-            return
-        self._temporary_id = None
-        if not (self._busy and self.reply_chat is chat) and any(m.get("images") or m.get("files") for m in chat["messages"]):
-            self._save_attachments(chat); self._save_chats(chat)
-        self._refresh_chats(); self._show_page(0)
-
-    def _select_chat(self,index,*,force=False):
-        if index < 0 or index >= len(self.chats): return
-        if self._navigation_locked() and not force:
-            self._refresh_chats(); return
-        self.current_chat = self.chats[index]       # opening a chat never swaps the loaded model; it keeps chatting with it
-        self._display_chat()
-
-    def _save_chats(self, chat=None, *, deleted=None):
-        """Persist just the edited conversation. Retry failed saves on backup and close."""
-        try:
-            if deleted is not None:
-                self.chat_store.delete(deleted, self.chats, self.folders)
-                self._unsaved.discard(deleted)
-            elif chat is not None:
-                if not chat.get("temporary") and chat.get("messages"):
-                    self._unsaved.add(chat["id"])
-                    self.chat_store.save(chat, self.chats, self.folders)
-                    self._unsaved.discard(chat["id"])
-            else:
-                for item in self.chats:
-                    if item["id"] in self._unsaved or item["id"] not in self.chat_store.paths:
-                        if not self._save_chats(item): return False
-            return True
-        except (OSError, ValueError) as error:
-            self.statusBar().showMessage(f"Could not save history: {error}")
-            return False
 
     def _set_busy(self,busy):
         self._busy = busy
@@ -2903,7 +2370,7 @@ class MainWindow(QMainWindow):
     def _render_active(self):
         self._render_timer.stop(); started = time.monotonic()
         if self.operation=="chat":
-            if self._viewing_reply(): self.transcript.render(self.current_chat["messages"])     # another chat is open: it is drawn when this one is opened again
+            if self._viewing_reply(): self.transcript.render(self.current_chat["messages"], streaming=True)
         elif self.operation=="compare": self.compare_views[self.compare_index].render([self._active_message()])
         self._last_render = time.monotonic(); self._render_cost = self._last_render - started
 
@@ -3005,18 +2472,6 @@ class MainWindow(QMainWindow):
         self.export_compare.setEnabled(True)
         try: atomic_json(self.chat_dir/"comparisons"/(self.comparison["id"]+".json"),self.comparison)
         except OSError as error: self.statusBar().showMessage(f"Could not save comparison: {error}")
-
-    def _export_chat(self, chat_id=None, kind="json"):
-        chat = self._chat_by_id(chat_id) if chat_id else self.current_chat
-        if not chat: return
-        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", chat.get("title","")).strip(" .-") or "conversation"
-        suffix, types = (".md", "Markdown (*.md)") if kind == "markdown" else (".json", "JSON (*.json)")
-        path,_=QFileDialog.getSaveFileName(self,"Export conversation",name+suffix,types)
-        if path:
-            try:
-                if kind == "markdown": atomic_text(Path(path),chat_markdown(chat))
-                else: atomic_json(Path(path),chat)
-            except OSError as error: self.statusBar().showMessage(str(error))
 
     def _export_compare(self):
         if not self.comparison: return
@@ -3222,6 +2677,7 @@ class MainWindow(QMainWindow):
         if not self._close_confirmed and self._downloads_running():
             event.ignore(); self.close_prompt.ask(self.downloads_page.active()); return    # closing would stop them: ask first
         self._closing=True
+        self.search_index.close()
         self.updater.shutdown()
         self.downloads_page.pause_active("Stopped when the app closed. Resume continues from where it left off.")
         self._close_confirmed = False

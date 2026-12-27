@@ -416,12 +416,14 @@ def _render_uncached(text: str, signature: tuple, style: str) -> str:
 
 
 _render = lru_cache(maxsize=256)(_render_uncached)
-# Very long texts are kept in a much smaller cache: every redraw of one still being written adds an entry.
+# Keep intermediate replies out of the cache for complete messages.
+_render_live = lru_cache(maxsize=2)(_render_uncached)
 _render_long = lru_cache(maxsize=6)(_render_uncached)
 
 
-def to_html(text: str, style: str = "reply") -> str:
+def to_html(text: str, style: str = "reply", *, live=False) -> str:
     """Themed HTML for a model reply ("reply") or its reasoning ("thinking"); cached, since a transcript is
     re-drawn for every streamed chunk."""
     if not text.strip(): return ""
-    return (_render if len(text) <= 24_000 else _render_long)(text, _signature(), style)
+    render = _render_live if live else _render if len(text) <= 24_000 else _render_long
+    return render(text, _signature(), style)

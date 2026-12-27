@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import QApplication, QToolTip, QWidget
 
 from .theme import COLORS as C
-from .widgets import Transcript
+from .transcript import Transcript
 
 FEWEST = 4                                  # messages before the marks are worth showing
 PITCH, TIGHT = 9, 5                         # from one mark to the next: with room to spare, and the least

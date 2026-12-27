@@ -22,6 +22,19 @@ class EstimateTests(unittest.TestCase):
     def model(self, *extra, name="m.gguf"):
         return read_gguf_info(write_gguf(self.root / name, *chat_model("M", "llama", 32768, 15), *extra))
 
+    def test_estimate_cache_reuses_disk_sizes_until_refresh(self):
+        info = self.model()
+        cache = memory_use.EstimateCache()
+        before = memory_use.estimate(info, 1024)
+        after = memory_use.estimate(info, 2048)
+        with patch.object(memory_use, "shard_paths", wraps=memory_use.shard_paths) as shards:
+            self.assertEqual(cache.estimate(info, 1024), before)
+            self.assertEqual(cache.estimate(info, 2048), after)
+            self.assertEqual(shards.call_count, 1)
+            cache.clear()
+            self.assertEqual(cache.estimate(info, 1024), before)
+            self.assertEqual(shards.call_count, 2)
+
     def test_a_longer_window_costs_more_by_the_size_of_the_cache(self):
         info = dict(self.model(), layers=32, width=4096, heads=32, kv_heads=8)
         cache = memory_use.estimate(info, 16384) - memory_use.estimate(info, 8192)

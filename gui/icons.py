@@ -1,0 +1,117 @@
+"""Line icons and icon buttons shared by the desktop controls."""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QPushButton
+from .theme import COLORS as C
+
+
+def line_icon(kind: str) -> QPainterPath:
+    """The outline of one small icon, drawn in a 16 x 16 box (stroke it; do not fill it)."""
+    p = QPainterPath()
+    if kind == "copy":
+        p.addRoundedRect(QRectF(1.5, 5.5, 9, 9), 2, 2)                                 # the front sheet
+        p.moveTo(5.5, 5.5); p.lineTo(5.5, 3.5); p.quadTo(5.5, 1.5, 7.5, 1.5)           # the sheet behind it
+        p.lineTo(12.5, 1.5); p.quadTo(14.5, 1.5, 14.5, 3.5); p.lineTo(14.5, 8.5)
+        p.quadTo(14.5, 10.5, 12.5, 10.5); p.lineTo(10.5, 10.5)
+    elif kind == "check":
+        p.moveTo(3, 8.5); p.lineTo(6.5, 12); p.lineTo(13, 4.5)
+    elif kind == "edit":
+        p.moveTo(2.5, 13.5); p.lineTo(3.2, 10.2); p.lineTo(11.3, 2.1); p.quadTo(12, 1.4, 12.8, 2.1)
+        p.lineTo(13.9, 3.2); p.quadTo(14.6, 3.9, 13.9, 4.6); p.lineTo(5.8, 12.7); p.closeSubpath()
+        p.moveTo(9.8, 3.7); p.lineTo(12.3, 6.2)
+    elif kind == "branch":
+        for cx, cy in ((4.5, 3.2), (4.5, 12.8), (11.5, 4.6)): p.addEllipse(QPointF(cx, cy), 1.7, 1.7)
+        p.moveTo(4.5, 4.9); p.lineTo(4.5, 11.1)                                         # the trunk
+        p.moveTo(11.5, 6.3); p.lineTo(11.5, 7); p.quadTo(11.5, 8.6, 9.9, 8.6); p.lineTo(6.1, 8.6)   # the branch rejoining it
+        p.quadTo(4.5, 8.6, 4.5, 10)
+    elif kind == "trash":
+        p.moveTo(2.5, 4); p.lineTo(13.5, 4); p.moveTo(6, 4); p.lineTo(6, 2.5); p.lineTo(10, 2.5); p.lineTo(10, 4)
+        p.moveTo(3.8, 4.5); p.lineTo(4.6, 13); p.quadTo(4.7, 14.2, 5.9, 14.2); p.lineTo(10.1, 14.2)
+        p.quadTo(11.3, 14.2, 11.4, 13); p.lineTo(12.2, 4.5)
+        p.moveTo(6.8, 7); p.lineTo(6.8, 11.2); p.moveTo(9.2, 7); p.lineTo(9.2, 11.2)
+    elif kind == "regenerate":                                                           # a circle of arrow, open at the top right
+        circle = QRectF(2.5, 2.5, 11, 11)
+        p.arcMoveTo(circle, 40); p.arcTo(circle, 40, 285)
+        p.moveTo(10.2, 0.9); p.lineTo(12.6, 3.7); p.lineTo(9.1, 4.7)                     # the arrowhead, at the end of the arc's start
+    elif kind == "arrow":                                                                # points right
+        p.moveTo(2.5, 8); p.lineTo(13, 8); p.moveTo(8.6, 3.6); p.lineTo(13, 8); p.lineTo(8.6, 12.4)
+    elif kind == "download":                                                             # an arrow into a tray
+        p.moveTo(8, 2); p.lineTo(8, 10.2); p.moveTo(4.8, 7.2); p.lineTo(8, 10.4); p.lineTo(11.2, 7.2)
+        p.moveTo(2.5, 11.5); p.lineTo(2.5, 13.5); p.lineTo(13.5, 13.5); p.lineTo(13.5, 11.5)
+    elif kind == "plus":
+        p.moveTo(8, 3.5); p.lineTo(8, 12.5); p.moveTo(3.5, 8); p.lineTo(12.5, 8)
+    elif kind == "chevron_down":
+        p.moveTo(3.5, 6); p.lineTo(8, 10.5); p.lineTo(12.5, 6)
+    elif kind == "chevron_right":
+        p.moveTo(6, 3.5); p.lineTo(10.5, 8); p.lineTo(6, 12.5)
+    elif kind == "close":
+        p.moveTo(3.5, 3.5); p.lineTo(12.5, 12.5); p.moveTo(12.5, 3.5); p.lineTo(3.5, 12.5)
+    elif kind == "search":
+        p.addEllipse(QPointF(6.75, 6.75), 4.75, 4.75)
+        p.moveTo(10.25, 10.25); p.lineTo(14, 14)
+    elif kind == "folder":
+        p.moveTo(2, 12.5); p.lineTo(2, 3.5); p.lineTo(6.2, 3.5); p.lineTo(7.8, 5.2); p.lineTo(14, 5.2); p.lineTo(14, 12.5); p.closeSubpath()
+    elif kind == "new_folder":
+        p.moveTo(2, 12.5); p.lineTo(2, 3.5); p.lineTo(6.2, 3.5); p.lineTo(7.8, 5.2); p.lineTo(14, 5.2); p.lineTo(14, 12.5); p.closeSubpath()
+        p.moveTo(8, 6.9); p.lineTo(8, 10.9); p.moveTo(6, 8.9); p.lineTo(10, 8.9)
+    elif kind == "speaker":                                                              # a cone and two sound waves
+        p.moveTo(2, 6); p.lineTo(4.6, 6); p.lineTo(8, 3.2); p.lineTo(8, 12.8); p.lineTo(4.6, 10); p.lineTo(2, 10); p.closeSubpath()
+        p.moveTo(10.2, 5.8); p.quadTo(11.8, 8, 10.2, 10.2); p.moveTo(12.1, 4); p.quadTo(15, 8, 12.1, 12)
+    return p
+
+
+def draw_line_icon(painter: QPainter, kind: str, center: QPointF, color, size: float = 16.0, width: float = 1.5):
+    """Stroke one of the `line_icon` shapes with its middle at `center`."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.translate(center.x() - size / 2, center.y() - size / 2); painter.scale(size / 16, size / 16)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    painter.drawPath(line_icon(kind))
+    painter.restore()
+
+
+def sidebar_icon(kind):
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    draw_line_icon(painter, kind, QPointF(16, 16), C["text_subtle"], size=32)
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    return QIcon(pixmap)
+
+
+class LineIconButton(QPushButton):
+    """A small square button that shows one of the `line_icon` drawings, or a round one with the drawing inside a circle
+    (``circle=True``: the plus button that attaches pictures)."""
+    def __init__(self, kind: str, size: int = 30, parent=None, *, circle: bool = False):
+        super().__init__(parent)
+        self.setObjectName("iconButton"); self._kind, self._circle = kind, circle
+        self.setFixedSize(size, size); self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _paint_circle(self):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on, hover = self.isEnabled(), self.underMouse() and self.isEnabled()
+        painter.setPen(QPen(QColor(C["accent"] if hover else C["border_strong"] if on else C["border"]), 1.2))
+        painter.setBrush(QColor(C["hover"]) if hover else Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QRectF(self.rect()).adjusted(1, 1, -1, -1))
+        color = C["accent"] if hover else C["text"] if on else C["text_disabled"]
+        draw_line_icon(painter, self._kind, QPointF(self.width() / 2, self.height() / 2), color, size=13, width=1.7)
+        painter.end()
+
+    def paintEvent(self, event):
+        if self._circle: self._paint_circle(); return               # drawn entirely here: no square style background behind a circle
+        super().paintEvent(event)                                   # the style draws the hover background
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on = self.isCheckable() and self.isChecked()                # a switch that is on: an accent wash and an accent icon, like the Think button
+        if on:
+            wash = QColor(C["accent"]); wash.setAlphaF(0.16 if self.isEnabled() else 0.08)
+            painter.setPen(QPen(QColor(C["accent"]) if self.isEnabled() else QColor(C["border"]), 1)); painter.setBrush(wash)
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+        color = C["accent"] if on and self.isEnabled() else C["text_disabled"] if not self.isEnabled() else C["text"] if self.underMouse() else C["text_muted"]
+        draw_line_icon(painter, self._kind, QPointF(self.width() / 2, self.height() / 2), color, size=16, width=1.6)
+        painter.end()

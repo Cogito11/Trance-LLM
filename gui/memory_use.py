@@ -6,6 +6,7 @@ own buffers. These are estimates for a hint, never a gate: nothing is refused be
 """
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 from . import hardware
@@ -21,8 +22,13 @@ def _size(path) -> int:
     except OSError: return 0
 
 
-def gguf_bytes(info: dict, context: int) -> int:
-    weights = sum(_size(part) for part in shard_paths(Path(info.get("listed_path") or info["path"]))) or info.get("size_bytes", 0)
+def _files_size(path, projector, fallback):
+    weights = sum(_size(part) for part in shard_paths(Path(path))) or fallback
+    return weights + (_size(projector) if projector else 0)
+
+
+def gguf_bytes(info: dict, context: int, *, files_size=_files_size) -> int:
+    weights = files_size(info.get("listed_path") or info["path"], info.get("projector"), info.get("size_bytes", 0))
     context = max(0, context)
     layers, width, heads = info.get("layers") or 0, info.get("width") or 0, info.get("heads") or 0
     if layers and width and heads:
@@ -32,7 +38,7 @@ def gguf_bytes(info: dict, context: int) -> int:
     else:
         cache = context * 100_000                                   # the file does not say: a middling model's cost per token
     buffers = BUFFERS + 512 * width * 128                           # 512 is llama-server's batch
-    return weights + cache + buffers + (_size(info["projector"]) if info.get("projector") else 0)
+    return weights + cache + buffers
 
 
 def trance_bytes(info: dict) -> int:
@@ -44,9 +50,9 @@ def trance_bytes(info: dict) -> int:
     return weights + cache + RUNTIME
 
 
-def estimate(info: dict, context: int = 0) -> int:
+def estimate(info: dict, context: int = 0, *, files_size=_files_size) -> int:
     """Bytes for a model record from ``discover_models`` or ``discover_gguf``."""
-    if info.get("kind") == "gguf": return gguf_bytes(info, context or info.get("context_length") or 0)
+    if info.get("kind") == "gguf": return gguf_bytes(info, context or info.get("context_length") or 0, files_size=files_size)
     return trance_bytes(info)
 
 
@@ -67,6 +73,25 @@ def rounded(size: int) -> str:
 
 def short(info: dict, context: int = 0) -> str:
     """"~6.4 GB memory", with a warning when this computer looks short of it."""
-    need = estimate(info, context)
+    return _describe(info, estimate(info, context))
+
+
+def _describe(info, need):
     warning = fits(need, gpu_only=info.get("kind") != "gguf")[1]
     return f"~{rounded(need)} memory" + (f" ({warning})" if warning else "")
+
+
+class EstimateCache:
+    """Cache disk probes within one model discovery cycle. Context and hardware can change independently."""
+
+    def __init__(self):
+        self._size = lru_cache(maxsize=512)(_files_size)
+
+    def clear(self):
+        self._size.cache_clear()
+
+    def estimate(self, info, context=0):
+        return estimate(info, context, files_size=self._size)
+
+    def short(self, info, context=0):
+        return _describe(info, self.estimate(info, context))

@@ -43,7 +43,7 @@ The portable ZIPs include the desktop app, command-line engine and license.
 - `trance-linux-x86_64.zip` includes the AppImage and `trance`.
 - `trance-windows-x86_64.zip` includes `TranceLLM.exe`, its required `_internal` folder, `trance.exe` and the cuBLAS DLLs. Keep `_internal` beside the executable. The CUDA Toolkit is not required.
 
-The **rolling** pre-release is rebuilt on every push to `main` and may be unstable; it is also where the in-app updater looks (see [Updating](#updating)). Tagged releases (`v*`) carry the version in their zip names and are the stable choice.
+The **rolling** pre-release is published manually from `main` and may be unstable. It is also where the in-app updater looks (see [Updating](#updating)). Tagged releases (`v*`) carry the version in their zip names and are the stable choice.
 
 An NVIDIA GPU with a current driver is required for training and for Trance models. GGUF models can run on the CPU or other GPUs through llama.cpp.
 
@@ -67,7 +67,7 @@ Training survives closing the window: each training job is owned by a detached s
 
 ### Updating
 
-**Settings > Updates** has three buttons that appear as they are needed: **Check for updates**, **Download update** and **Restart to update**. Nothing is checked until you press the first one, and nothing is installed until you press the last. A check fetches one small file from the rolling release; an update is offered when its version number is higher than the one you are running, so a new version is announced by raising `APP_VERSION`, not by every push to `main`.
+**Settings > Updates** shows **Check for updates**, **Download update** and **Restart to update** as needed. Nothing is checked until you press the first button, and nothing is installed until you press the last. A check fetches a small manifest from the rolling release. The app offers an update when the published version is higher than your installed version.
 
 - **Windows installer:** the app closes, the installer runs quietly over the existing copy and the app opens again.
 - **.deb:** the app closes, your desktop asks for your password (`pkexec apt-get install`) and the app opens again. If your system has no `pkexec`, the card shows the `sudo apt install` command to run yourself.
@@ -144,7 +144,9 @@ On first launch, a setup panel opens over the chat window and shows the suggeste
 
 **Chat files.** In Chat, use **New folder** below search, then a folder’s **⋯ → New subfolder**. Drag chats and folders to organize them. **Show in folder** opens a saved chat’s directory in your file manager. Deleting a folder moves its chats and subfolders up one level. Workspace files stay separate.
 
-The app reads the directory tree on launch. It uses `.sidebar.json` for manual order, folder IDs and expansion state. Titles become file names, with a number added for duplicates. Older `chats.json` and `folders.json` files are converted automatically. Their originals remain in `Chats/` as `.bak` files and can contain conversations later deleted in the app.
+The app uses `.sidebar.json` for manual order, folder IDs, expansion state and a cache of chat titles, workspace references and attachment names. On launch it checks each file against this cache and reads new or changed files. It loads conversations as you open them. Search reads unopened chats in the background and keeps its text index in memory only.
+
+Titles become file names, with a number added for duplicates. Older `chats.json` and `folders.json` files are converted automatically. Their originals remain in `Chats/` as `.bak` files and can contain conversations later deleted in the app.
 
 **More → Settings → Storage** shows the active home, folder sizes and free space. Click a folder name to open it. Add GGUF search folders to use models on another drive. Clearing partial downloads asks first and applies only to tracked, unfinished model downloads under `Models/`.
 
@@ -269,10 +271,10 @@ Linear layers and attention products run through cuBLAS (SGEMM and strided-batch
 Three workflows in `.github/workflows/` do the work:
 
 - `build.yml` is a reusable workflow (`workflow_call`). For Linux (Ubuntu 24.04) and Windows (Windows 2022) it installs CUDA 12.6, compiles the engine with `-arch=all-major`, builds and verifies the desktop app (the Linux AppImage with `tools/build_appimage.py` and `tools/verify_appimage.py`, the Windows program folder with `tools/build_windows.py` and `tools/verify_windows.py`), lays out the zip described above and uploads it as a workflow artifact. Its one input, `package_prefix`, names the zip and the folder inside it.
-- `rolling-release.yml` runs on every push to `main` (or by hand) and republishes the builds as the `rolling` pre-release, then publishes `update-manifest.json` (signed when the `UPDATE_SIGNING_KEY` secret is set) last, which is what the in-app updater reads.
+- `rolling-release.yml` runs only on request. In GitHub, open **Actions → Rolling Release → Run workflow**, select **main**, and click **Run workflow**. This replaces the `rolling` pre-release and then publishes `update-manifest.json` for the in-app updater. The workflow signs the manifest when the `UPDATE_SIGNING_KEY` secret is set. Selecting another branch builds the packages without publishing them.
 - `tagged-release.yml` runs when a `v*` tag is pushed and publishes a normal GitHub Release with generated notes, naming the zips `trance-<tag>-<platform>.zip`.
 
-Runs from other branches build but never publish. To release, bump `APP_VERSION` in `gui/__init__.py` (the one source of the app's name and version) and `TRANCE_VERSION` in `trance.cu`, then push a tag; the build prints both next to the tag so a mismatch is easy to spot.
+Before either release, bump `APP_VERSION` in `gui/__init__.py` and `TRANCE_VERSION` in `trance.cu`. To offer the new version in Settings, run the rolling workflow from `main`. To publish a tagged release, push a version tag.
 
 ### Building the installers locally
 
