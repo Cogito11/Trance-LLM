@@ -1066,6 +1066,13 @@ class Transcript(QTextBrowser):
         if not isinstance(metrics, dict): return "", ""
         tokens, seconds, speed = metrics.get("generated_tokens") or 0, metrics.get("elapsed_seconds") or 0, metrics.get("tokens_per_second")
         detail = f"{tokens:,} tokens \u00b7 {seconds:.1f} s"
+        first = metrics.get("first_token_seconds")
+        if isinstance(first, (int, float)):
+            detail += f"\nFirst token in {first:.2f} s"
+        prompt, evaluated = metrics.get("prompt_seconds"), metrics.get("evaluated_tokens")
+        if isinstance(prompt, (int, float)):
+            detail += f"\nPrompt processing took {prompt:.2f} s"
+            if isinstance(evaluated, int): detail += f" for {evaluated:,} tokens"
         if speed: return f"{speed:,.1f} tok/s", detail
         return (f"{tokens:,} tokens", detail) if tokens else ("", "")
 

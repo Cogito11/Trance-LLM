@@ -199,18 +199,24 @@ def export_workspaces(base: Path, names: list[str], target: Path) -> int:
     """Write the chosen workspace folders into one zip file; returns how many files went in."""
     folders = [(name, Path(base) / name) for name in names if valid_name(name)]
     target, count = Path(target), 0
-    temporary = target.with_name(target.name + ".part")
+    temporary = None
     try:
-        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
-            for name, folder in folders:
-                if _is_link(folder): continue
-                for path, info in _walk(folder):
-                    if info.st_nlink > 1 or path.resolve() in (temporary.resolve(), target.resolve()): continue
-                    archive.write(path, f"{name}/{path.relative_to(folder).as_posix()}"); count += 1
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as output:
+            temporary = Path(output.name)
+            excluded = {temporary.resolve(), target.resolve()}
+            with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
+                for name, folder in folders:
+                    if _is_link(folder): continue
+                    for path, info in _walk(folder):
+                        if info.st_nlink > 1 or path.resolve() in excluded: continue
+                        archive.write(path, f"{name}/{path.relative_to(folder).as_posix()}")
+                        count += 1
         temporary.replace(target)
+        temporary = None
     except (OSError, ValueError) as error:
-        temporary.unlink(missing_ok=True)
         raise WorkspaceError(f"Could not export: {getattr(error, 'strerror', None) or error}") from error
+    finally:
+        if temporary is not None: temporary.unlink(missing_ok=True)
     return count
 
 

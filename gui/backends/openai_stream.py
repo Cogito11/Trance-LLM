@@ -7,7 +7,9 @@ never blocks on the network.
 from __future__ import annotations
 
 import http.client
+import io
 import json
+import math
 import socket
 import threading
 import time
@@ -15,9 +17,9 @@ from urllib.parse import urlsplit
 
 from PySide6.QtCore import QThread, Signal
 
+from ..tool_session import LIMIT_RANGE, MAX_ARGUMENT_CHARS
 
-MAX_TOOL_CALLS = 32
-MAX_ARGUMENT_CHARS = 1 << 20
+MAX_TOOL_CALLS = LIMIT_RANGE[1] + 1  # The initial naming call can be free.
 
 
 def build_payload(model: str, messages: list[dict], settings: dict) -> dict:
@@ -48,13 +50,19 @@ def _gather_tool_calls(calls: dict, pieces) -> None:
         if not isinstance(piece, dict): continue
         index = piece.get("index", 0)
         if not isinstance(index, int) or (index not in calls and len(calls) >= MAX_TOOL_CALLS): continue
-        call = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+        if index not in calls:
+            calls[index] = {"id": "", "name": "", "arguments": io.StringIO()}
+        call = calls[index]
         function = piece.get("function") if isinstance(piece.get("function"), dict) else {}
         if isinstance(piece.get("id"), str) and piece["id"]: call["id"] = piece["id"]
         if isinstance(function.get("name"), str) and function["name"]: call["name"] = function["name"]
         arguments = function.get("arguments")
-        if isinstance(arguments, dict): call["arguments"] = json.dumps(arguments)          # some servers send it whole
-        elif isinstance(arguments, str) and len(call["arguments"]) < MAX_ARGUMENT_CHARS: call["arguments"] += arguments
+        if isinstance(arguments, dict):
+            call["arguments"] = io.StringIO()
+            arguments = json.dumps(arguments)
+        if isinstance(arguments, str): call["arguments"].write(arguments)
+        if call["arguments"].tell() > MAX_ARGUMENT_CHARS:
+            raise ValueError("The model sent too much data in one tool call.")
 
 
 def _error_text(body: bytes, status: int) -> str:
@@ -88,8 +96,9 @@ class ChatStream(QThread):
     def cancel(self):
         self._cancelled.set()
         conn = self._conn
-        if conn is not None and conn.sock is not None:
-            try: conn.sock.shutdown(socket.SHUT_RDWR)   # unblocks a read waiting for the next token
+        sock = conn.sock if conn is not None else None
+        if sock is not None:
+            try: sock.shutdown(socket.SHUT_RDWR)   # unblocks a read waiting for the next token
             except OSError: pass
 
     def run(self):
@@ -97,34 +106,56 @@ class ChatStream(QThread):
         factory = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         started, tokens, reason, usage_tokens, prompt_tokens, speed = time.monotonic(), 0, "stop", None, None, None
         calls: dict[int, dict] = {}
+        timings = {}
+        ended = False
         try:
             self._conn = conn = factory(parts.hostname, parts.port, timeout=self.timeout)
             path = parts.path + (f"?{parts.query}" if parts.query else "")
-            conn.request("POST", path or "/", body=json.dumps(self.payload), headers=self.headers)
+            body = json.dumps(self.payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if self._cancelled.is_set():
+                self.done.emit({"reason": "cancelled", "generated_tokens": 0, "elapsed_seconds": 0})
+                return
+            conn.request("POST", path or "/", body=body, headers=self.headers)
+            del body
             response = conn.getresponse()
             if response.status != 200:
                 self.failed.emit(_error_text(response.read(8192), response.status)); return
-            self.started_stream.emit()
-            while True:
+            if not self._cancelled.is_set(): self.started_stream.emit()
+            while not self._cancelled.is_set():
                 line = response.readline()
                 if not line: break
                 line = line.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"): continue
                 data = line[5:].strip()
-                if data == "[DONE]": break
-                try: chunk = json.loads(data)
-                except ValueError: continue
+                if data == "[DONE]":
+                    ended = True
+                    break
+                chunk = json.loads(data)
+                if not isinstance(chunk, dict):
+                    raise ValueError("Expected a streamed chat event.")
                 if chunk.get("error"):                  # the server can fail part way, for instance on a tool call it cannot read
                     error = chunk["error"]
                     message = error.get("message") if isinstance(error, dict) else str(error)
                     self.failed.emit(f"The server stopped the reply: {message or 'no reason given'}"); return
-                if (chunk.get("timings") or {}).get("predicted_per_second"):
-                    speed = float(chunk["timings"]["predicted_per_second"])     # generation only, prompt processing excluded
+                stats = chunk.get("timings") or {}
+                if stats.get("predicted_per_second"):
+                    speed = float(stats["predicted_per_second"])
+                    if not math.isfinite(speed) or speed <= 0: speed = None
+                ms = stats.get("prompt_ms")
+                if isinstance(ms, (int, float)) and math.isfinite(ms) and ms >= 0:
+                    timings["prompt_seconds"] = ms / 1000
+                evaluated = stats.get("prompt_n")
+                if type(evaluated) is int and evaluated >= 0:
+                    timings["evaluated_tokens"] = evaluated
                 if chunk.get("usage"):
                     usage_tokens = chunk["usage"].get("completion_tokens", usage_tokens)
                     prompt_tokens = chunk["usage"].get("prompt_tokens", prompt_tokens)
+                    if any(n is not None and (type(n) is not int or n < 0) for n in (usage_tokens, prompt_tokens)):
+                        raise ValueError("Expected non-negative token counts.")
                 for choice in chunk.get("choices") or []:
                     piece = choice.get("delta") or {}
+                    if "first_token_seconds" not in timings and any(piece.get(k) for k in ("content", "reasoning_content", "tool_calls")):
+                        timings["first_token_seconds"] = time.monotonic() - started
                     if piece.get("reasoning_content"): self.thinking.emit(piece["reasoning_content"])
                     if piece.get("tool_calls"):
                         named = sum(bool(c["name"]) for c in calls.values())
@@ -134,14 +165,22 @@ class ChatStream(QThread):
                     text = piece.get("content")
                     if text:
                         tokens += 1; self.delta.emit(text)
-                    if choice.get("finish_reason"): reason = choice["finish_reason"]
+                    if choice.get("finish_reason"):
+                        reason = choice["finish_reason"]
+                        ended = True
             if self._cancelled.is_set(): reason = "cancelled"
+            elif not ended:
+                self.failed.emit("The server disconnected before finishing the reply.")
+                return
             info = {"reason": "length" if reason == "length" else reason if reason == "cancelled" else "stop",
                     "generated_tokens": usage_tokens if usage_tokens is not None else tokens,
                     "elapsed_seconds": time.monotonic() - started, "prompt_tokens": prompt_tokens,
-                    "tokens_per_second": speed}
-            if calls and reason != "cancelled": info["tool_calls"] = [calls[i] for i in sorted(calls)]
+                    "tokens_per_second": speed, **timings}
+            if calls and reason != "cancelled":
+                info["tool_calls"] = [{**c, "arguments": c["arguments"].getvalue()} for _, c in sorted(calls.items())]
             self.done.emit(info)
+        except (ValueError, TypeError, AttributeError, OverflowError, RecursionError) as error:
+            self.failed.emit(f"The chat stream contained invalid data: {error}")
         except (OSError, http.client.HTTPException) as error:
             if self._cancelled.is_set():
                 self.done.emit({"reason": "cancelled", "generated_tokens": tokens, "elapsed_seconds": time.monotonic() - started})

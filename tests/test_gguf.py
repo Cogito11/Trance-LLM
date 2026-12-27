@@ -149,6 +149,16 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual((found["stem"], int(found["index"]), int(found["count"]), found["ext"]), ("Big-Q4_K_M", 2, 5, ".GGUF"))
         for name in ("Big-Q4_K_M.gguf", "Big-2-of-5.gguf", "Big-00002-of-00005.gguf.part", "Big-00002-of-00005.bin"): self.assertIsNone(SPLIT_PART.match(name), name)
 
+    def test_sampling_cache_tracks_file_changes_and_returns_independent_values(self):
+        from unittest.mock import patch
+        from gui.gguf import read_sampling_metadata
+        path = write(self.root / "cached.gguf", kv_f32("general.sampling.temp", 0.5))
+        read_sampling_metadata(path).clear()
+        with patch("gui.gguf._walk_metadata", side_effect=AssertionError("unnecessary scan")):
+            self.assertEqual(read_sampling_metadata(path), {"temperature": 0.5})
+        write(path, *chat_model("Updated"))
+        self.assertEqual(read_sampling_metadata(path), {})
+
     def test_template_and_sampling_readers_still_agree_after_sharing_a_walker(self):
         from gui.gguf import read_chat_template, read_sampling_metadata
         path = write(self.root / "t.gguf", *chat_model("T"), kv_str("tokenizer.chat_template", "{{ x }}"), kv_str_array("tokenizer.ggml.tokens", ["a", "b"]),

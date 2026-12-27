@@ -194,6 +194,14 @@ class FooterTests(FooterCase):
         QTest.mouseMove(t.viewport(), self.parts(w, 1)["copy"][0].center().toPoint()); QTest.qWait(450)      # a hidden tip fades for 300 ms
         self.assertFalse(QToolTip.isVisible() and QToolTip.text() == "612 tokens \u00b7 14.3 s", "leaving the counter hides it")
 
+    def test_speed_tooltip_separates_first_token_and_prompt_time(self):
+        t = self.window([saved_chat()]).transcript
+        m = dict(metrics(), first_token_seconds=1.25, prompt_seconds=1.02, evaluated_tokens=3072)
+        label, detail = t._speed_text({"metrics": m})
+        self.assertEqual(label, "42.7 tok/s")
+        self.assertIn("First token in 1.25 s", detail)
+        self.assertIn("Prompt processing took 1.02 s for 3,072 tokens", detail)
+
     def test_speed_falls_back_to_the_token_count_and_big_numbers_are_grouped(self):
         t = Transcript(actions=True)
         t.render([{"role": "assistant", "content": "x", "status": "complete", "metrics": metrics(1234, 2.0, None)}])

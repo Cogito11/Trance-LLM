@@ -14,7 +14,8 @@ import uuid
 
 from .agent_tools import NAMING_NOTE
 
-DEFAULT_LIMIT, LIMIT_RANGE = 10, (1, 20)     # tool calls one message of yours can set off; the person picks
+START_TIMINGS = ("first_token_seconds", "prompt_seconds", "evaluated_tokens")
+DEFAULT_LIMIT, LIMIT_RANGE = 20, (1, 64)     # tool calls one message of yours can set off; the person picks
 MAX_ARGUMENT_CHARS = 1 << 20
 HISTORY_CHARS = 2_000           # how much of an old result or argument later prompts carry
 DECLINED = "The user declined this request. Do not try it again unless they ask."
@@ -99,6 +100,7 @@ class ToolSession:
             self.prompt[-1] = _with_note(self.prompt[-1], NAMING_NOTE)
         self.calls = 0                      # how many the model has made
         self.rounds = 0
+        self.start_timings = {}
         self.generated_tokens = 0
         self.elapsed = 0.0
         self.timed_tokens, self.timed_seconds = 0, 0.0
@@ -135,6 +137,8 @@ class ToolSession:
         return out
 
     def count(self, event: dict) -> None:
+        if not self.rounds:
+            self.start_timings = {key: event[key] for key in START_TIMINGS if key in event}
         tokens, elapsed = event.get("generated_tokens", 0) or 0, event.get("elapsed_seconds", 0) or 0
         self.generated_tokens += tokens; self.elapsed += elapsed
         speed = event.get("tokens_per_second")
@@ -143,7 +147,8 @@ class ToolSession:
     def totals(self, event: dict) -> dict:
         """The last round's event, with the counts of the whole reply."""
         speed = self.timed_tokens / self.timed_seconds if self.timed_seconds else None
-        return {**event, "generated_tokens": self.generated_tokens, "elapsed_seconds": self.elapsed, "tokens_per_second": speed,
+        final = {k: v for k, v in event.items() if k not in START_TIMINGS}
+        return {**final, **self.start_timings, "generated_tokens": self.generated_tokens, "elapsed_seconds": self.elapsed, "tokens_per_second": speed,
                 "last_generated_tokens": event.get("generated_tokens", 0)}
 
     def begin_round(self, calls: list[dict], at: int) -> list[dict]:

@@ -341,6 +341,7 @@ def _fetch(url: str, timeout: float = 12) -> tuple[str, bytes]:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.geturl(), response.read(4_000_000)
     except urllib.error.HTTPError as error:
+        error.close()
         if error.code in (403, 429): raise DiscoveryError("GitHub is limiting requests right now. Try again in a few minutes.") from error
         raise DiscoveryError(f"GitHub answered {error.code} for {urllib.parse.urlsplit(url).path}.") from error
     except (urllib.error.URLError, OSError) as error:
@@ -409,6 +410,22 @@ class _InstallThread(QThread):
         self._cancel.set()
 
     def run(self):
+        try:
+            self.done.emit(str(self._install()))
+        except _Cancelled:
+            self.failed.emit("")
+        except urllib.error.HTTPError as error:
+            error.close()
+            self.failed.emit(f"The download server answered {error.code} for this file.")
+        except urllib.error.URLError as error:
+            self.failed.emit(f"Could not reach github.com ({error.reason}). Check your connection and try again.")
+        except (OSError, InstallError, tarfile.TarError, zipfile.BadZipFile) as error:
+            self.failed.emit(str(error) or error.__class__.__name__)
+        except Exception as error:
+            self.failed.emit(f"Could not install the runtime: {error}")
+
+    def _install(self) -> Path:
+        # Finish cleaning up the staging directory before the next download can start.
         work = None
         try:
             self.progress.emit(0, 0, "Looking for the latest release\u2026")
@@ -436,15 +453,7 @@ class _InstallThread(QThread):
             if self._cancel.is_set(): raise _Cancelled
             if dest.exists(): shutil.rmtree(dest)
             os.replace(stage, dest)
-            self.done.emit(str(dest))
-        except _Cancelled:
-            self.failed.emit("")
-        except urllib.error.HTTPError as error:
-            self.failed.emit(f"The download server answered {error.code} for this file.")
-        except urllib.error.URLError as error:
-            self.failed.emit(f"Could not reach github.com ({error.reason}). Check your connection and try again.")
-        except (OSError, InstallError, tarfile.TarError, zipfile.BadZipFile) as error:
-            self.failed.emit(str(error) or error.__class__.__name__)
+            return dest
         finally:
             if work is not None: shutil.rmtree(work, ignore_errors=True)
 
@@ -683,11 +692,15 @@ class RuntimeManager(QObject):
         self._set_latest(release.to_json() if release is not None else None)
 
     def _check_found(self, release):
-        self._check.wait(); self._check = None
+        self._check.wait()
+        self._check.deleteLater()
+        self._check = None
         self._remember(release); self.changed.emit()
 
     def _check_failed(self, message):
-        self._check.wait(); self._check = None
+        self._check.wait()
+        self._check.deleteLater()
+        self._check = None
         self.check_error = message; self.changed.emit()
 
     def check_summary(self) -> tuple[str, str]:
@@ -754,13 +767,14 @@ class RuntimeManager(QObject):
         """Re-evaluate what is installed; probes versions of external binaries off the UI thread."""
         info = self.resolve()
         if info and info.source in ("custom", "path") and not info.version and (self._probe is None or not self._probe.isRunning()):
+            if self._probe is not None: self._probe.deleteLater()
             self._probe = _VersionThread(info.path, self); self._probe.found.connect(self.changed); self._probe.start()
         self.changed.emit()
 
     # -- state for the UI
     @property
     def installing(self) -> bool:
-        return self._thread is not None and self._thread.isRunning()
+        return self._thread is not None   # includes an install result waiting for the UI to apply it
 
     @property
     def installing_flavor(self) -> str:
@@ -832,8 +846,18 @@ class RuntimeManager(QObject):
     def cancel_install(self):
         if self.installing: self._thread.cancel()
 
+    def _finish_install(self):
+        thread = self._thread
+        thread.wait()
+        # The planning callback captures this manager. Break that cycle before
+        # Qt deletes the child, or it can destroy its own parent during cleanup.
+        thread.plan = None
+        thread.deleteLater()
+        self._thread = None
+        self._installing_flavor = ""
+
     def _installed(self, _dest):
-        self._thread.wait(); self._thread = None; self._installing_flavor = ""
+        self._finish_install()
         self.last_install_key = f"managed:{Path(_dest).name}"
         replacing, was_active, previous = self._replacing, self._replacing_was_active, self._replacing_previous
         self._replacing = ""
@@ -847,7 +871,7 @@ class RuntimeManager(QObject):
         self.refresh()
 
     def _install_failed(self, message):
-        self._thread.wait(); self._thread = None; self._installing_flavor = ""; self._replacing = ""
+        self._finish_install(); self._replacing = ""
         self.changed.emit()
         if message: self.install_failed.emit(message)
 

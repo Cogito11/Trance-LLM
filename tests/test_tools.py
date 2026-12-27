@@ -397,6 +397,16 @@ class UtilityTests(unittest.TestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_first_token_and_prompt_times_refer_to_the_first_round(self):
+        session = tool_session.ToolSession([], {}, [], set())
+        first = {"first_token_seconds": 2.1, "prompt_seconds": 2.0, "evaluated_tokens": 4000}
+        last = {"first_token_seconds": 0.25, "prompt_seconds": 0.2, "evaluated_tokens": 140}
+        session.count(first)
+        session.begin_round([{"name": "test"}], 0)
+        session.count(last)
+        totals = session.totals(last)
+        self.assertEqual({k: totals[k] for k in first}, first)
+
     def record(self, at, round_=1, **extra):
         return {"id": f"id{at}{round_}", "name": "read_file", "arguments": '{"path": "a"}', "result": "R" * 5000, "status": "ok",
                 "at": at, "round": round_, **extra}

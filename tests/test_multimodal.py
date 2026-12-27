@@ -282,6 +282,9 @@ class SpeechBackendTests(BackendCase):
         self.ask(self.model("tiny-audio.gguf"), settings={**SETTINGS, "speech": {"mode": "reply", "voice": "male"}})
         self.assertEqual("".join(self.rec.text), "Hello from the fake server.")
         audio = self.rec.payload("audio")
+        self.assertFalse(self.backend._speech_clips)
+        self.assertFalse(self.backend._reply_parts)
+        self.assertIsNone(self.backend._locked_reference)
         info = media.wav_info(audio["data"])
         self.assertAlmostEqual(info["seconds"], 0.06 * len("Hello from the fake server."), places=1)     # the fake sizes the clip by what it was asked to say
         names = self.rec.names()

@@ -219,7 +219,7 @@ class FlowTests(Case):
     def test_a_reply_gets_a_limited_number_of_calls(self):
         self.send()
         limit = self.w.agent_tools.limit
-        self.assertEqual(limit, 10)
+        self.assertEqual(limit, 20)
         self.asks(*[call("calculate", {"expression": f"{n}+1"}) for n in range(limit + 3)])
         records = self.reply["tools"]
         self.assertEqual([r["status"] for r in records], ["ok"] * limit + ["error"] * 3)
@@ -408,14 +408,14 @@ class LimitTests(Case):
     def test_the_slider_sets_the_limit_and_it_is_remembered(self):
         w = self.w
         self.switch("calculate")
-        self.assertEqual((w.agent_tools.limit_spin.minimum(), w.agent_tools.limit_spin.maximum(), w.agent_tools.limit), (1, 20, 10))
+        self.assertEqual((w.agent_tools.limit_spin.minimum(), w.agent_tools.limit_spin.maximum(), w.agent_tools.limit), (1, 64, 20))
         w.agent_tools.limit_slider.setValue(0)
         self.assertEqual(w.agent_tools.limit, 1)
         w.agent_tools.limit_slider.setValue(w.agent_tools.limit_slider.maximum())
-        self.assertEqual(w.agent_tools.limit, 20)
+        self.assertEqual(w.agent_tools.limit, 64)
         self.send()
-        self.asks(*[call("calculate", {"expression": str(n)}) for n in range(22)])
-        self.assertEqual([r["status"] for r in self.reply["tools"]], ["ok"] * 20 + ["error"] * 2)
+        self.asks(*[call("calculate", {"expression": str(n)}) for n in range(66)])
+        self.assertEqual([r["status"] for r in self.reply["tools"]], ["ok"] * 64 + ["error"] * 2)
         self.assertEqual(self.sent()[1]["tool_choice"], "none")
         self.answers()
         w.agent_tools.limit_spin.setValue(3)

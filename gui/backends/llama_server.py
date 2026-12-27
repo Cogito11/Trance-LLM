@@ -113,7 +113,7 @@ class LlamaServerBackend(QObject):
         self._context = 0
         self._caps = dict(capabilities.TEXT_ONLY)
         self._speech: SpeechRequest | None = None
-        self._reply_text = ""
+        self._reply_parts: list[str] = []
         self._reply_info: dict = {}
         self._speech_plan_now: dict = {}
         self._speech_chunks: list[str] = []         # the text of an utterance, cut into pieces the model can say in one request
@@ -139,13 +139,13 @@ class LlamaServerBackend(QObject):
         model = str(Path(model).resolve())
         self._pending = {"model": model, "messages": messages, "settings": settings}
         self._cancelled, self._errors = False, ""
-        info = self._resolver()
-        if info is None:
-            QTimer.singleShot(0, lambda: self._fail(NO_RUNTIME)); return
         if self.running and self._model == model and self._phase == "idle":
             self._request()
-        else:
-            self._start_server(info, model)
+            return
+        info = self._resolver()
+        if info is None:
+            QTimer.singleShot(0, self, lambda: self._fail(NO_RUNTIME)); return
+        self._start_server(info, model)
 
     def load(self, model: str, *, force: bool = False):
         """Start the server on a model without generating anything; `loaded` fires when it is ready.
@@ -157,7 +157,7 @@ class LlamaServerBackend(QObject):
         self._cancelled, self._errors = False, ""
         info = self._resolver()
         if info is None:
-            QTimer.singleShot(0, lambda: self._fail(NO_RUNTIME)); return
+            QTimer.singleShot(0, self, lambda: self._fail(NO_RUNTIME)); return
         if self.running and self._model == model and self._phase == "idle" and not force:
             self._pending = None
             self.loaded.emit({"model": model, "parameters": 0, "context_length": self._context, "capabilities": self._caps})      # already in memory
@@ -167,7 +167,7 @@ class LlamaServerBackend(QObject):
     def cancel(self):
         if not self.busy: return
         self._cancelled = True
-        if self._stream is not None and self._phase == "generating":
+        if self._stream is not None and self._phase in ("preparing", "generating"):
             self.state_changed.emit("Stopping response\u2026")
             self._stream.cancel()
         elif self._speech is not None and self._phase == "speaking":
@@ -202,12 +202,13 @@ class LlamaServerBackend(QObject):
         self._stop_process()
 
     def close(self):
-        self._pending = None
-        if self._stream is not None:
-            self._stream.cancel(); self._stream.wait(2000)
-        if self._speech is not None:
-            self._speech.cancel(); self._speech.wait(2000)
+        self._clear_request()
+        for worker in (self._stream, self._speech):
+            if worker is not None: worker.cancel()
         self._stop_process()
+        for worker in self.findChildren(QThread):
+            if isinstance(worker, (ChatStream, SpeechRequest)): worker.wait(2000)
+        self._stream = self._speech = None
         for waiter in self.findChildren(_HealthWaiter):
             waiter.wait()
 
@@ -270,7 +271,7 @@ class LlamaServerBackend(QObject):
     def _request(self):
         pending = self._pending
         if pending is None: return
-        self._reply_text, self._reply_info = "", {}
+        self._reply_parts, self._reply_info = [], {}
         mode, plan = self._speech_plan()
         if mode == "speak":                       # a text-to-speech model: the last message is what it should say
             last = next((m for m in reversed(pending["messages"]) if m.get("role") == "user"), {})
@@ -284,11 +285,12 @@ class LlamaServerBackend(QObject):
                             {"Authorization": f"Bearer {self._token}"}, parent=self)
         stream.started_stream.connect(self._stream_started)
         stream.delta.connect(self.delta)
-        stream.delta.connect(self._remember_delta)
+        if mode == "reply": stream.delta.connect(self._remember_delta)
         stream.thinking.connect(self.thinking)
         stream.calling.connect(self._stream_calling)
         stream.done.connect(self._stream_done)
         stream.failed.connect(self._stream_failed)
+        stream.finished.connect(stream.deleteLater)
         self._stream = stream
         stream.start()
 
@@ -301,15 +303,17 @@ class LlamaServerBackend(QObject):
         self.state_changed.emit(f"Preparing a tool call: {name[:40]}\u2026")
 
     def _remember_delta(self, text: str):
-        self._reply_text += text
+        self._reply_parts.append(text)
 
     def _stream_done(self, info: dict):
-        self._reap_stream()
+        self._stream = None
+        if self._pending is None: return
         info = {**info, "context_length": self._context}
         mode, plan = self._speech_plan()
-        if mode == "reply" and info.get("reason") != "cancelled" and not info.get("tool_calls") and self._reply_text.strip():
+        reply = "".join(self._reply_parts)
+        if mode == "reply" and info.get("reason") != "cancelled" and not info.get("tool_calls") and reply.strip():
             self._reply_info = info                # the text is written; now it is spoken, and the reply finishes when the audio is ready
-            self._speak(self._reply_text, plan, written=True)
+            self._speak(reply, plan, written=True)
         else:
             self._finish(info)
 
@@ -344,15 +348,13 @@ class LlamaServerBackend(QObject):
         request = SpeechRequest(f"http://127.0.0.1:{self._port}/v1/audio/speech", payload, {"Authorization": f"Bearer {self._token}"}, parent=self)
         request.done.connect(self._speech_done)
         request.failed.connect(self._speech_failed)
+        request.finished.connect(request.deleteLater)
         self._speech = request
         request.start()
 
-    def _reap_speech(self):
-        if self._speech is not None:
-            self._speech.wait(2000); self._speech = None
-
     def _speech_done(self, result: dict):
-        self._reap_speech()
+        self._speech = None
+        if self._pending is None: return
         info = dict(self._reply_info)
         if result.get("cancelled"):
             self._finish({**info, "reason": "cancelled", "generated_tokens": info.get("generated_tokens", 0), "elapsed_seconds": info.get("elapsed_seconds", 0)}); return
@@ -368,7 +370,8 @@ class LlamaServerBackend(QObject):
         self._finish({"reason": "stop", "generated_tokens": 0, "elapsed_seconds": 0, **info, "speech_seconds": self._speech_elapsed})
 
     def _speech_failed(self, message: str):
-        self._reap_speech()
+        self._speech = None
+        if self._pending is None: return
         if self._request_has_lock and self._pending is not None:
             # This model would not take the reference. Remember that, drop it, and say the same piece again without one.
             self._no_reference_models.add(self._pending["model"])
@@ -381,23 +384,30 @@ class LlamaServerBackend(QObject):
             self._fail(message)
 
     def _stream_failed(self, message: str):
-        self._reap_stream()
+        self._stream = None
+        if self._pending is None: return
         if not self.running:
             message = self._server_message("The llama.cpp server stopped unexpectedly.")
         self._fail(message)
 
-    def _reap_stream(self):
-        if self._stream is not None:
-            self._stream.wait(2000); self._stream = None
+    def _clear_request(self):
+        # Do not keep the last prompt, voice reference or generated audio alive between turns.
+        self._pending, self._phase = None, "idle"
+        self._reply_parts.clear()
+        self._reply_info = {}
+        self._speech_plan_now = {}
+        self._speech_clips.clear()
+        self._speech_chunks.clear()
+        self._locked_reference = None
 
     def _finish(self, info: dict):
         if self._pending is None: return
-        self._pending, self._phase = None, "idle"
+        self._clear_request()
         self.finished.emit(info)
 
     def _fail(self, message: str):
         was_busy = self._pending is not None
-        self._pending, self._phase = None, "idle"
+        self._clear_request()
         if was_busy: self.failed.emit(message)
 
     # ---- process events

@@ -166,14 +166,18 @@ def _walk_metadata(path: Path, visit) -> None:
         raise ValueError(f"Cannot read GGUF file: {error}") from error
 
 
-def read_chat_template(path: Path) -> str:
-    """The model's Jinja chat template, or "" if it has none. Raises ValueError for unreadable files."""
+def _file_stamp(path: Path):
     path = Path(path)
     try:
         stat = path.stat()
     except OSError as error:
         raise ValueError(f"Cannot read GGUF file: {error}") from error
-    return _cached_template(path, stat.st_mtime_ns, stat.st_size)
+    return path, stat.st_mtime_ns, stat.st_size
+
+
+def read_chat_template(path: Path) -> str:
+    """The model's Jinja chat template, or "" if it has none. Raises ValueError for unreadable files."""
+    return _cached_template(*_file_stamp(path))
 
 
 @lru_cache(maxsize=128)
@@ -210,6 +214,11 @@ _FAMILY_SAMPLING = (("gpt-oss", {"temperature": 1.0, "top_p": 1.0, "top_k": 0}),
 
 def read_sampling_metadata(path: Path) -> dict:
     """The sampling values stored in a GGUF file (temperature, top_p, top_k), a subset of them or {}. Raises ValueError for unreadable files."""
+    return _cached_sampling(*_file_stamp(path)).copy()
+
+
+@lru_cache(maxsize=128)
+def _cached_sampling(path, mtime_ns, size):
     found = {}
     def visit(key, kind, m, pos):
         if key in _SAMPLING_KEYS and kind in _SCALARS and kind != 7:

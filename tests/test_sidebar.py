@@ -97,8 +97,14 @@ class SidebarTests(FooterCase):
     def saved(self):
         return [c["id"] for c in ChatStore(self.state).load()[0]]
 
-    def test_folder_button_below_search_and_search_icon_present(self):
-        self.assertGreater(self.w.new_folder_button.y(), self.w.chat_search.geometry().bottom())
+    def test_folder_button_beside_search_and_search_icon_present(self):
+        button, search = self.w.new_folder_button, self.w.chat_search
+        self.assertGreater(button.x(), search.geometry().right())
+        self.assertAlmostEqual(button.geometry().center().y(), search.geometry().center().y(), delta=1)
+        self.assertEqual(button.accessibleName(), "New folder")
+        with patch.object(self.w, "_ask_new_folder") as create:
+            button.click()
+            create.assert_called_once_with()
         self.assertFalse(self.w.search_icon.icon().isNull())
 
     def test_clicking_a_row_still_opens_it_after_rows_have_moved(self):

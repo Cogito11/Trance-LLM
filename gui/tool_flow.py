@@ -173,16 +173,19 @@ class ToolFlow(QObject):
         self._text_start, self._thinking_start = len(message.get("content", "")), len(message.get("thinking", ""))
         self._break_text = self._break_thinking = True
         self.window._save_chats(self.window.reply_chat)
+        try:
+            self.window.engine.generate(self._model, session.messages(), session.request_settings())
+        except (OSError, RuntimeError) as error:
+            self.window._failed(str(error))
+            return
         self.window._render_active()
-        self.window.engine.generate(self._model, session.messages(), session.request_settings())
 
     def abort(self):
         """Stop while the engine is idle, waiting for the person: end the reply here."""
         if self.session is None: return
         session = self.session
-        event = {**self._last_event, "reason": "cancelled", "generated_tokens": session.generated_tokens,
-                 "elapsed_seconds": session.elapsed, "tokens_per_second": None,
-                 "last_generated_tokens": self._last_event.get("generated_tokens", 0)}
+        event = session.totals(self._last_event)
+        event.update(reason="cancelled", tokens_per_second=None)
         event.pop("tool_calls", None)
         self.end()
         self.window._finished(event)

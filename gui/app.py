@@ -267,9 +267,10 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.chat_list = ConversationList(); self.chat_list.currentRowChanged.connect(self._row_selected)
         self.chat_list.folder_toggled.connect(self._toggle_folder)
         self.chat_list.chat_dropped.connect(self._chat_dropped); self.chat_list.folder_dropped.connect(self._folder_dropped)
-        self.new_folder_button = button("New folder", lambda: self._ask_new_folder())
-        self.new_folder_button.setIcon(sidebar_icon("new_folder"))
-        self.new_folder_button.setProperty("compact", True)
+        self.new_folder_button = LineIconButton("new_folder", 32)
+        self.new_folder_button.setToolTip("New folder")
+        self.new_folder_button.setAccessibleName("New folder")
+        self.new_folder_button.clicked.connect(lambda: self._ask_new_folder())
         self.chat_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.chat_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.chat_list.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -277,7 +278,11 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.chat_list.customContextMenuRequested.connect(self._chat_context_menu)
         self.chat_empty = label("No saved chats yet", "muted"); self.chat_empty.setWordWrap(True); self.chat_empty.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         chat_box.addWidget(self.new_chat_button); chat_box.addWidget(self.temporary_chat_button); chat_box.addSpacing(4)
-        chat_box.addWidget(self.chat_search); chat_box.addWidget(self.new_folder_button)
+        search_row = QHBoxLayout()
+        search_row.setSpacing(4)
+        search_row.addWidget(self.chat_search, 1)
+        search_row.addWidget(self.new_folder_button)
+        chat_box.addLayout(search_row)
         chat_box.addWidget(self.chat_list,1); chat_box.addWidget(self.chat_empty,1,Qt.AlignmentFlag.AlignTop)
 
         train_box = panel()
@@ -1250,7 +1255,6 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         """Colors baked into rendered HTML, icons and painted widgets need a nudge after a theme change."""
         for view in (self.transcript, *vars(self).get("compare_views", [])): view.restyle()
         self.search_icon.setIcon(sidebar_icon("search"))
-        self.new_folder_button.setIcon(sidebar_icon("new_folder"))
         self.send_button.restyle()
         if "chart" in vars(self):
             self.chart_legend.setText(self._legend_html())
@@ -1348,7 +1352,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _update_welcome(self):
         hint = getattr(self, "welcome_hint", None)
-        if hint is None: return
+        if hint is None or not self._welcome_active: return
         model = self.active_model
         if self._loading_model: text = "Loading the model\u2026"
         elif not model: text = "Choose a model below to get started."
@@ -1439,7 +1443,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
     def _generation_settings(self, model, base=None, *, preview=False):
         """Sampling settings for one request, adapted to the kind of model."""
         settings = dict(self.sampling() if base is None else base)
-        if not preview and backend_kind(model) == "gguf": self._prepare_gguf(model)          # a server started for this request uses the chosen window
+        if not preview and backend_kind(model) == "gguf" and model != self.active_model: self._prepare_gguf(model)          # a server started for this request uses the chosen window
         if backend_kind(model) == "trance" and not settings.get("max_new_tokens"):
             info = next((m for m in self.models if m["path"] == model), None)
             settings["max_new_tokens"] = max(1, (info["context_length"] if info else 1024) // 2)   # "No limit": half the window leaves room for the prompt
@@ -1539,18 +1543,22 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         chat, caps = self.current_chat, self.abilities
         offered = self.agent_tools.enabled_keys
         if backend_kind(model) != "gguf" or settings.get("speech", {}).get("mode") == "speak": offered = set()
-        # A temporary chat leaves no files behind unless it has been given the workspace tools.
-        if not chat.get("temporary") or offered & set(agent_tools.WORKSPACE): self._save_attachments(chat)
-        try: present = self._workspace_of(dict(chat)).has_file     # a copy: looking must not give the chat a folder
-        except WorkspaceError: present = lambda _path: False
-        prompt, unseen = documents.expand(
-            self._prompt_for_reply(chat), self._read_document, inline=self.preferences.get("inline_documents", True) is not False,
-            window=self._attachment_window(model), can_read="read_file" in offered, present=present,
-            pictures_can_be_read=caps["vision"])
-        chat["messages"][-1].pop("files_unseen", None)
-        if unseen: chat["messages"][-1]["files_unseen"] = unseen
-        prompt, left_out = self._expand_pictures(prompt, caps["vision"])
-        if left_out: chat["messages"][-1]["pictures_left_out"] = left_out
+        if any(m.get("images") or m.get("files") for m in chat["messages"]):
+            # Save workspace copies before including their paths in the prompt.
+            if not chat.get("temporary") or offered & set(agent_tools.WORKSPACE):
+                self._save_attachments(chat)
+            prompt = self._prompt_for_reply(chat)
+            try: present = self._workspace_of(dict(chat)).has_file
+            except WorkspaceError: present = lambda _path: False
+            prompt, unseen = documents.expand(
+                prompt, self._read_document, inline=self.preferences.get("inline_documents", True) is not False,
+                window=self._attachment_window(model), can_read="read_file" in offered, present=present,
+                pictures_can_be_read=caps["vision"])
+            if unseen: chat["messages"][-1]["files_unseen"] = unseen
+            prompt, left_out = self._expand_pictures(prompt, caps["vision"])
+            if left_out: chat["messages"][-1]["pictures_left_out"] = left_out
+        else:
+            prompt = self._prompt_for_reply(chat)
         keys = self.tools.enabled_keys
         if keys and settings.get("speech", {}).get("mode") != "speak":
             # The new question and empty reply are already in history. Count the preceding turns only.
@@ -1562,15 +1570,23 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             prompt, settings = self.flow.start(model, prompt, settings, offered)
             if offered & set(agent_tools.WORKSPACE) and not chat.get("workspace_path"): folder_for(chat); self.refresh_workspace_label()
         else: self.flow.end()
-        if not chat.get("temporary") and chat["id"] not in self.chat_store.paths:
+        new_chat = not chat.get("temporary") and chat["id"] not in self.chat_store.paths
+        self._save_chats(chat)
+        self._set_busy(True)
+        # Let the engine process the prompt while Qt lays out the new transcript.
+        self._last_render = self._render_cost = 0.0
+        try:
+            self.engine.generate(model, prompt, settings)
+        except (OSError, RuntimeError) as error:
+            self._failed(str(error))
+        if new_chat:
             self._refresh_chats()
         elif self._filter_active:
             self._apply_chat_filter()
-        self._save_chats(chat)
         self._show_page(0)
         self._show_chat_content()
-        self.transcript.follow_end(); self.transcript.render(self.current_chat["messages"]); self._set_busy(True)   # sending jumps to the reply
-        self.engine.generate(model,prompt,settings)
+        self.transcript.follow_end()
+        self.transcript.render(chat["messages"])
 
     def _generate_reply(self, index):
         """Write the reply to the open chat's last message, which has to be one of yours or the reply to one.
@@ -1683,6 +1699,8 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         tokens=event.get("generated_tokens",0); elapsed=event.get("elapsed_seconds",0)
         speed=event.get("tokens_per_second") or (tokens/elapsed if elapsed>0 and tokens>0 else None)
         message["metrics"]={"generated_tokens":tokens,"elapsed_seconds":elapsed,"reason":reason,"tokens_per_second":speed}
+        for key in tool_session.START_TIMINGS:
+            if key in event: message["metrics"][key] = event[key]
         if "last_generated_tokens" in event: message["metrics"]["last_generated_tokens"]=event["last_generated_tokens"]
         if message.get("thinking") and "thinking_seconds" not in message: message["thinking_seconds"]=round(time.monotonic()-self._think_started,1)
         if event.get("prompt_tokens") is not None and event.get("context_length"):

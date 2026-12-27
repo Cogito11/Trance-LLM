@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import time
 
 from PySide6.QtCore import QObject, QProcess, Signal
 
@@ -102,12 +103,15 @@ class EngineClient(QObject):
         self._phase = "preparing"
         self.state_changed.emit("Preparing context…")
         fields = {k: v for k, v in self._pending.items() if k != "model"}
+        self._first_token_seconds = None
+        self._sent_at = time.monotonic()
         self._send("generate", **fields)
 
     def _read(self):
         self._buffer += bytes(self.process.readAllStandardOutput())
-        while b"\n" in self._buffer:
-            line, self._buffer = self._buffer.split(b"\n", 1)
+        lines = self._buffer.split(b"\n")
+        self._buffer = lines.pop()
+        for line in lines:
             try:
                 event = json.loads(line)
             except (ValueError, UnicodeError):
@@ -138,6 +142,8 @@ class EngineClient(QObject):
                 self.state_changed.emit("Generating…")
                 self.started.emit(event)
             elif kind == "delta":
+                if self._first_token_seconds is None:
+                    self._first_token_seconds = time.monotonic() - self._sent_at
                 try:
                     text = self._decoder.decode(bytes.fromhex(event["bytes"]))
                 except (ValueError, KeyError):
@@ -152,6 +158,8 @@ class EngineClient(QObject):
                     self.delta.emit(tail)
                 self._pending = None
                 self._phase = "idle"
+                if self._first_token_seconds is not None:
+                    event["first_token_seconds"] = self._first_token_seconds
                 self.finished.emit(event)
             elif kind == "error":
                 failed_loading = self._phase == "loading"

@@ -69,7 +69,15 @@ class UpdateController(QObject):
     def _start(self, work, done, failed):
         task = _Task(work, self); self._task = task
         task.done.connect(done); task.failed.connect(failed); task.progress.connect(self._progress)
+        task.finished.connect(self._task_finished)
         task.start()
+
+    def _task_finished(self):
+        task = self.sender()
+        # A successful check may already have started the download.
+        if self._task is task: self._task = None
+        task._work = None   # the callback can hold this controller alive
+        task.deleteLater()
 
     def check(self):
         if self.busy: return

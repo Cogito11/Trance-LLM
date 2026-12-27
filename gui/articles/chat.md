@@ -6,7 +6,7 @@ Each saved chat has its own JSON file under `Chats/` in your home folder. The fo
 
 - **Drafts and temporary chats.** A new chat stays a draft until you send the first message, and empty drafts never appear in history. A **temporary chat** lives only in memory: it never gets a chat file, and it is discarded when you switch chats or close the app. **Save Chat** (top right) keeps it.
 - **The ⋯ menu.** Right-click a saved chat, or use its ⋯ button, for **Show in folder**, **Rename**, **Duplicate**, **Export** and **Delete**. Export opens two choices to its side: **Export as Markdown** and **Export as JSON**. Markdown is for reading or sharing: your name and the model's name as headings, replies as written, reasoning quoted above its reply, and a note under any reply that did not finish. JSON keeps everything the app stores about the chat. Duplicate copies the whole chat as `<title> (copy)` (without an unfinished reply). Deleting the open chat opens a neighbor or a fresh draft. The menu keeps working while a reply is written, except that the chat being written into cannot be deleted until the reply is done.
-- **Folders.** Use **New folder** below search. Click a folder to open or close it. Its ⋯ menu lets you create a subfolder, rename the folder or delete it. Deleting a folder moves its contents up one level. **Show in folder** opens the saved chat’s location in your file manager.
+- **Folders.** Use the **New folder** icon beside search. Click a folder to open or close it. Its ⋯ menu lets you create a subfolder, rename the folder or delete it. Deleting a folder moves its contents up one level. **Show in folder** opens the saved chat’s location in your file manager.
 - **Reordering.** Drag a chat onto a folder to file it or onto **CHATS** to bring it back to the top level. Drag a folder onto the middle of another folder to nest it, or to its top or bottom edge to reorder it. **Esc** cancels a drag. Clear search to enable dragging.
 - **Other chats while a reply is written.** You can open any other chat. The reply carries on in its own chat, a dot beside that chat in the sidebar shows where it is, and its text lands there whichever chat you are looking at. In other chats you can type, but nothing is sent until the reply has stopped or finished. A reply in a temporary chat keeps the view where it is.
 - **Scrolling.** The view follows a reply while you are at the end of the chat. Scroll up and it stays where you put it; scroll back to the end and it follows again. The scroll bar can be dragged at any time, even while a reply streams in.
@@ -27,7 +27,7 @@ Every message ends with small buttons:
 
 A message of yours that nothing has answered (a branch ends on one, and so does a chat whose reply you deleted) shows a **Generate response** button instead, which writes the reply it never got.
 
-A reply also shows its speed (for example `42.7 tok/s`) and, when it ended early, why: `stopped`, `response limit reached` or `context window full`. Hover the speed for the total tokens and seconds. For GGUF models the speed is the server's generation speed and leaves out the time spent reading your prompt.
+A reply also shows its speed (for example `42.7 tok/s`) and, when it ended early, why: `stopped`, `response limit reached` or `context window full`. Hover the speed to see total tokens, elapsed time and how long the engine took to return its first token. This includes reasoning or tool calls. When available, prompt processing time shows how many tokens the server actually evaluated. A reply with tools reports these startup timings for its first request. For GGUF models the speed is the server's generation speed and leaves out the time spent reading your prompt.
 
 ## Think
 
@@ -90,7 +90,7 @@ Below Shared Context, **Tools** has switches that let the model *do* things. Eac
 
 Tools need a **GGUF model**, and one trained to call them: the panel says so when a model's chat template does not mention tools. Trance and speech-only models cannot use them. The switched-on tools are described to the model with every message, which takes up context (all sixteen cost roughly 1,800 tokens), so turn on what you need.
 
-**Tool call limit per turn** is the most calls the reply to one message can make, from 1 to 20 (10 at first). After the last one the model has to answer in words. This setting is shared by all chats and is remembered.
+**Tool call limit per turn** is the most calls the reply to one message can make, from 1 to 64 (20 at first). After the last one the model has to answer in words. This setting is shared by all chats and is remembered.
 
 **Workspace** gives the model one folder and no way out of it: at first `Workspace/<chat>/` in your home folder, or one you choose (see below). Absolute paths, `..` and links are refused.
 

@@ -5,6 +5,7 @@ One opt-in test drives the real llama-server: set TRANCE_TEST_LLAMA_SERVER to it
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -56,6 +58,35 @@ class AppCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+
+class StreamProtocolTests(AppCase):
+    def read_stream(self, *events):
+        with patch("gui.backends.openai_stream.http.client.HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.readline.side_effect = [b"data: " + json.dumps(e).encode() for e in events] + [b""]
+            stream = ChatStream("http://localhost/chat", {})
+            rec = Recorder(stream, "done", "failed")
+            stream.run()
+            return rec
+
+    def test_interrupted_tool_calls_and_invalid_events_fail(self):
+        call = {"function": {"name": "create_file", "arguments": "{}"}}
+        partial = {"choices": [{"delta": {"tool_calls": [call]}}]}
+        for events in [(partial,), (partial, []), (partial, {"usage": {"completion_tokens": "invalid"}})]:
+            self.assertEqual(self.read_stream(*events).names(), ["failed"])
+
+    def test_full_batch_with_split_arguments_and_prompt_metrics(self):
+        calls = [{"index": i, "function": {"name": "test", "arguments": "{"}} for i in range(65)]
+        rest = [{"index": i, "function": {"arguments": "}"}} for i in reversed(range(65))]
+        rec = self.read_stream({"choices": [{"delta": {"tool_calls": calls}}]},
+                               {"choices": [{"delta": {"tool_calls": rest}, "finish_reason": "tool_calls"}],
+                                "timings": {"prompt_ms": 123, "prompt_n": 25}})
+        info = rec.payload("done")
+        self.assertEqual([c["arguments"] for c in info["tool_calls"]], ["{}"] * 65)
+        self.assertGreaterEqual(info["first_token_seconds"], 0)
+        self.assertEqual((info["prompt_seconds"], info["evaluated_tokens"]), (0.123, 25))
 
 
 class ChatStreamTests(AppCase):
@@ -178,7 +209,12 @@ class LlamaServerBackendTests(AppCase):
         self.assertEqual(self.rec.payload("ready"), "llama.cpp b4242 \u00b7 fake")
         self.assertEqual(self.rec.payload("loaded")["model"], str(self.model.resolve()))
         port = self.backend._port
+        self.backend._resolver = lambda: self.fail("A loaded model should not rescan installed runtimes")
         self.ask()                                   # second message: no reload
+        def requests_released():
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            return not self.backend.findChildren(ChatStream)
+        self.assertTrue(pump(self.app, requests_released))
         self.assertNotIn("loaded", self.rec.names())
         self.assertEqual(self.backend._port, port)
         self.assertEqual(self.rec.payload("finished")["reason"], "stop")
@@ -223,6 +259,18 @@ class LlamaServerBackendTests(AppCase):
         backend.generate(str(self.model), [], SETTINGS)
         self.assertTrue(pump(self.app, lambda: not backend.busy))
         self.assertEqual(rec.payload("failed"), NO_RUNTIME)
+
+    def test_stopping_before_response_headers_keeps_the_loaded_model(self):
+        self.ask()
+        port = self.backend._port
+        self.rec.events.clear()
+        self.backend.generate(str(self.model), [{"role": "user", "content": "hi"}], SETTINGS)
+        self.backend.cancel()
+        self.assertTrue(pump(self.app, lambda: not self.backend.busy))
+        self.assertEqual(self.rec.payload("finished")["reason"], "cancelled")
+        self.assertTrue(self.backend.running)
+        self.ask()
+        self.assertEqual(port, self.backend._port)
 
     def test_cancel_mid_generation_keeps_the_server_usable(self):
         self.rec.events.clear()

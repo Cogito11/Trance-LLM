@@ -50,6 +50,18 @@ class FolderTests(unittest.TestCase):
         self.assertFalse((self.base / "a").exists()); self.assertEqual((outside / "keep.txt").read_text(), "keep")
         with self.assertRaises(WorkspaceError): delete_workspace(self.base, "..")
 
+    def test_export_inside_workspace_skips_itself_and_leaves_unrelated_partial_files_alone(self):
+        folder = self.base / "example"
+        folder.mkdir(parents=True)
+        target = folder / "out.zip"
+        target.write_bytes(b"previous export")
+        partial = folder / "out.zip.part"
+        partial.write_bytes(b"do not replace")
+        self.assertEqual(export_workspaces(self.base, ["example"], target), 1)
+        self.assertEqual(partial.read_bytes(), b"do not replace")
+        with zipfile.ZipFile(target) as archive:
+            self.assertEqual(archive.namelist(), ["example/out.zip.part"])
+
     def test_broad_hidden_system_and_app_folders_are_refused(self):
         fine = self.root / "project"; fine.mkdir(); hidden = self.root / ".secrets"; hidden.mkdir()
         app = self.root / "app"; (app / "Settings").mkdir(parents=True)

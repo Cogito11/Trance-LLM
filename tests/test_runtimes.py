@@ -17,6 +17,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication
 
 from gui import runtimes
@@ -757,4 +758,7 @@ class LatestInstallTests(unittest.TestCase):
         self.assertFalse(manager.can_check); manager.check_for_updates(); self.assertFalse(manager.checking)
         self.assertEqual((manager.offer_tag, manager.offered_tag()), ("b100", "b100"))
         manager.start_install("cpu"); self.assertTrue(pump(self.app, lambda: not manager.installing)); self.assertEqual(manager.resolve().version, "b100")
-        self.assertEqual(self.server.hits.count("/releases/latest"), 0); manager.close()
+        self.assertEqual(self.server.hits.count("/releases/latest"), 0)
+        self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertFalse(manager.findChildren(runtimes._InstallThread))
+        manager.close()
