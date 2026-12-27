@@ -1,14 +1,10 @@
 name: Rolling Release
 
-# Builds Trance on every push to main (through build.yml), then republishes the builds as a single,
-# continuously-updated pre-release tagged "rolling". Run it by hand from the Actions tab to test changes; runs from
-# branches other than main build but never publish.
+# Start from Actions > Rolling Release > Run workflow. Only main publishes the rolling pre-release.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
-# If two pushes land close together, only let the newer build publish.
+# Keep only the most recently requested rolling build.
 concurrency:
   group: rolling-release
   cancel-in-progress: true
@@ -58,7 +54,7 @@ jobs:
           tag: rolling
           name: Rolling build
           body: |
-            Automatic build of the latest commit on `main`.
+            Manually published build from `main`.
 
             Commit: ${{ github.sha }}
 
@@ -90,8 +86,8 @@ jobs:
             install: `sudo apt install libgl1 libegl1`.
 
             Both need an NVIDIA GPU with a current driver. Extract a model
-            bundle into the home’s `Models/` folder to use it. This pre-release is overwritten
-            on every push to `main` and is not guaranteed to be stable. For
+            bundle into the home’s `Models/` folder to use it. Each new rolling
+            release replaces the previous build and may be unstable. For
             versioned builds, see the tagged releases in this repository.
           prerelease: true
           allowUpdates: true

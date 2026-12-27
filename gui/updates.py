@@ -6,7 +6,7 @@ that runs it on a thread is gui/update_controller.py.
 Where updates come from. The rolling release (``releases/download/rolling``) carries ``update-manifest.json``, written
 by the release workflow (tools/make_update_manifest.py). It names the app version the build was made from and, for each
 kind of install, the file that updates it with its size and SHA-256. The app compares that version with its own
-``APP_VERSION``, so an update is offered whenever the version number is raised, not on every push to ``main``.
+``APP_VERSION`` and offers an update when the published rolling build is newer.
 
 Nothing here runs by itself. Every request starts from a button in Settings (Check for updates, then Download update),
 and the app only ever downloads from the release it names, under a file name it has validated. When the app carries a

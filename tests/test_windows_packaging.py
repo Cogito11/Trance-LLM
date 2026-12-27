@@ -183,6 +183,12 @@ class WorkflowTests(unittest.TestCase):
     def test_every_workflow_file_is_valid_yaml_with_jobs(self):
         for path in WORKFLOWS.glob("*.yml"): self.assertIn("jobs", yaml.safe_load(path.read_text()), path.name)
 
+    def test_rolling_release_is_manual_and_only_main_publishes(self):
+        # BaseLoader keeps the GitHub Actions key "on" as a string.
+        workflow = yaml.load((WORKFLOWS / "rolling-release.yml").read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        self.assertEqual(workflow["jobs"]["publish"]["if"], "github.ref == 'refs/heads/main'")
+
     def test_the_matrix_still_builds_both_platforms_with_the_same_artifact_names(self):
         include = {e["platform"]: e for e in self.build["jobs"]["build"]["strategy"]["matrix"]["include"]}
         self.assertEqual(sorted(include), ["linux-x86_64", "windows-x86_64"])
