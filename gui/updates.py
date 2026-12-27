@@ -125,6 +125,7 @@ def _open(url: str, *, headers: dict | None = None, timeout: float = 20):
 
 def _network_error(error: Exception) -> UpdateError:
     if isinstance(error, urllib.error.HTTPError):
+        error.close()
         if error.code == 404: return UpdateError("No update information has been published yet.")
         return UpdateError(f"GitHub answered with an error ({error.code}). Try again in a little while.")
     if isinstance(error, (urllib.error.URLError, TimeoutError, OSError)):
@@ -217,7 +218,7 @@ def download_update(info: UpdateInfo, destination: Path, *, base_url: str | None
         if have < info.size:
             try: response = _open(url, headers={"Range": f"bytes={have}-"} if have else None, timeout=30)
             except urllib.error.HTTPError as error:
-                if error.code == 416 and have: response = None          # the partial file is already everything
+                if error.code == 416 and have: error.close(); response = None          # the partial file is already everything
                 else: raise
             if response is not None:
                 with response:

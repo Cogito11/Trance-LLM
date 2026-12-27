@@ -239,6 +239,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: trance-${{ matrix.platform }}
+          retention-days: 1
           # The zip is the portable download. The AppImage, .deb and installer are the files Settings > Check for updates
           # downloads, so they are published on their own as well (the globs that match nothing on a platform are ignored).
           path: |

@@ -332,6 +332,7 @@ class PageStack(QStackedWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._factories = {}
         self.currentChanged.connect(lambda _index: self.updateGeometry())
 
     def addWidget(self, page: QWidget) -> int:
@@ -344,14 +345,28 @@ class PageStack(QStackedWidget):
     def _page(scroller: QWidget | None) -> QWidget | None:
         return scroller.widget() if isinstance(scroller, QScrollArea) else scroller
 
+    def defer(self, factory):
+        index = self.addWidget(QWidget())
+        self._factories[index] = factory
+
+    def setCurrentIndex(self, index):
+        self.widget(index)
+        super().setCurrentIndex(index)
+
     def widget(self, index: int) -> QWidget | None:
-        return self._page(super().widget(index))
+        scroller = super().widget(index)
+        factory = self._factories.pop(index, None)
+        if factory:
+            page = factory()
+            scroller.setWidget(page)
+            page.setAutoFillBackground(False)
+        return self._page(scroller)
 
     def currentWidget(self) -> QWidget | None:
         return self._page(super().currentWidget())
 
     def indexOf(self, page: QWidget) -> int:
-        return next((n for n in range(self.count()) if self.widget(n) is page), -1)
+        return next((n for n in range(self.count()) if n not in self._factories and self.widget(n) is page), -1)
 
     def minimumSizeHint(self) -> QSize:
         page = self.currentWidget()
@@ -517,17 +532,20 @@ class LossChart(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(225)
-        self.train = []
-        self.valid = []
+        self.clear()
 
     def clear(self):
-        self.train.clear(); self.valid.clear(); self.update()
+        self.train, self.valid = [], []
+        self._lo, self._hi, self._step = math.inf, -math.inf, 1
+        self.update()
 
     def add(self, event):
         for field, series in (("train_loss", self.train), ("valid_loss", self.valid)):
             value = event.get(field)
             if isinstance(value, (int, float)) and math.isfinite(value):
                 series.append((event["step"], value))
+                self._lo, self._hi = min(self._lo, value), max(self._hi, value)
+                self._step = max(self._step, event["step"])
         self.update()
 
     def paintEvent(self, event):
@@ -535,14 +553,13 @@ class LossChart(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), QColor(C["surface"]))
         area = QRectF(54, 25, max(1, self.width()-80), max(1, self.height()-64))
-        all_points = self.train + self.valid
         p.setPen(QColor(C["text_muted"]))
-        if not all_points:
+        if not self.train and not self.valid:
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Loss history will appear when training starts")
             return
-        lo = min(v for _, v in all_points); hi = max(v for _, v in all_points)
+        lo, hi = self._lo, self._hi
         pad = max(.1, (hi-lo)*.12); lo = max(0, lo-pad); hi += pad
-        max_step = max(1, max(s for s, _ in all_points))
+        max_step = self._step
         for i in range(5):
             y = area.top() + area.height()*i/4
             p.setPen(QColor(C["border"])); p.drawLine(int(area.left()), int(y), int(area.right()), int(y))

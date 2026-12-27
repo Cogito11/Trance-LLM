@@ -16,6 +16,6 @@ The GUI supplies completed prior exchanges. The native engine counts tokens usin
 
 An incomplete, cancelled or failed assistant exchange is excluded from later context, although its text can remain visible in saved history.
 
-Trance has no KV cache: it recomputes a full forward pass for each generated token. Loading a model happens on demand; opening a chat does not itself start generation.
+Trance saves the keys and values from earlier tokens in a KV cache. Each new token can attend to them without repeating the earlier calculations. The cache starts fresh for each reply. Opening a chat does not start generation.
 
 See [tokens](article://tokens) and [the output head](article://output) for the underlying pieces.

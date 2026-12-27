@@ -13,12 +13,35 @@ from .storage import atomic_json, read_json, validate_config
 from .runtime import FROZEN,BUNDLE,supervisor_program,supervisor_arguments
 
 
+def _windows_alive(pid):
+    """Wait for zero milliseconds on a process handle. Never send a console event."""
+    import ctypes
+    from ctypes import wintypes
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.argtypes = wintypes.DWORD, wintypes.BOOL, wintypes.DWORD
+    api.OpenProcess.restype = wintypes.HANDLE
+    api.WaitForSingleObject.argtypes = wintypes.HANDLE, wintypes.DWORD
+    api.WaitForSingleObject.restype = wintypes.DWORD
+    api.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return ctypes.get_last_error() == 5  # access denied, assume still active
+    try:
+        return api.WaitForSingleObject(handle, 0) == 258  # WAIT_TIMEOUT
+    finally:
+        api.CloseHandle(handle)
+
+
 def run_alive(status: dict) -> bool:
     if status.get("status") not in ("running", "starting"):
         return False
     pid = status.get("runner_pid")
     if not pid:
         return status.get("status") == "starting" and time.time() - status.get("started_at", 0) < 15
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff:
+        return False
+    if sys.platform == "win32":
+        return _windows_alive(pid)
     try:
         os.kill(pid, 0)
     except (ProcessLookupError, PermissionError, OSError):
@@ -36,13 +59,12 @@ def run_alive(status: dict) -> bool:
 def latest_run() -> Path | None:
     runs = storage.TRAINING / "runs"
     candidates = sorted(runs.glob("*/status.json"), key=lambda p: p.parent.name, reverse=True)
-    active=[]
     for path in candidates:
         try:
-            if run_alive(read_json(path, {})): active.append(path)
+            if run_alive(read_json(path, {})): return path.parent
         except (ValueError,OSError):
             continue
-    return (active or candidates)[0].parent if candidates else None
+    return candidates[0].parent if candidates else None
 
 
 def recent_runs(limit: int = 12) -> list[dict]:
@@ -113,18 +135,23 @@ class EventTail:
         self.directory = directory
         self.offset = 0
         self.buffer = b""
+        self.more = False
 
-    def read(self) -> list[dict]:
+    def read(self, max_bytes=None) -> list[dict]:
+        self.more = False
         path = self.directory / "events.jsonl"
         if not path.exists():
             return []
         with path.open("rb") as f:
             f.seek(self.offset)
-            self.buffer += f.read()
+            chunk = f.read(max_bytes)
+            self.more = max_bytes is not None and len(chunk) == max_bytes
+            self.buffer += chunk
             self.offset = f.tell()
         events = []
-        while b"\n" in self.buffer:
-            line, self.buffer = self.buffer.split(b"\n", 1)
+        lines = self.buffer.split(b"\n")
+        self.buffer = lines.pop()
+        for line in lines:
             try:
                 event=json.loads(line)
                 if not isinstance(event,dict): raise ValueError("Expected event object")

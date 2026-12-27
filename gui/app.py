@@ -4,9 +4,9 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime
+from functools import partial
 import json
 import math
-import os
 import sys
 import random
 import shutil
@@ -15,15 +15,15 @@ from pathlib import Path
 import time
 import uuid
 import tempfile
-
-from PySide6.QtCore import Qt, QTimer, QLockFile, QEventLoop, QUrl
-from PySide6.QtGui import QFont, QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame,
-    QLabel, QPushButton, QComboBox, QListWidgetItem, QStackedWidget,
-    QScrollArea, QFileDialog, QPlainTextEdit, QProgressBar, QSplitter, QMessageBox,
-    QMenu, QLineEdit, QListWidget, QGridLayout, QSizePolicy, QLayout)
-
+from PySide6.QtCore import Qt, QTimer, QLockFile, QEventLoop
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame, QComboBox, QStackedWidget,
+    QScrollArea, QFileDialog, QSplitter, QMessageBox, QMenu, QLineEdit, QListWidget, QSizePolicy
+)
 from . import agent_tools, capabilities, documents, media, shared_context, tool_session
+from .background import BackgroundJobs
+from .model_catalog import scan_models
 from .chat_history import ChatHistory
 from .chat_search import ChatSearch
 from .chat_sidebar import ChatSidebarMixin
@@ -33,67 +33,51 @@ from .home import partial_downloads, relocate_preferences
 from .attachments import MAX_PICTURES, load_picture
 from . import memory_use
 from .audio import AudioPlayback
-from .backends.llama_server import NO_RUNTIME
 from .backends.router import BackendRouter, backend_kind
-from .gguf import (GENERIC_SAMPLING, default_context, default_model_folders, discover_gguf, model_sampling_defaults, read_chat_template, read_gguf_info,
-                   supports_thinking, thinking_can_turn_off, thinking_levels)
-from .library import delete_files, deletion_plan, format_size, record as library_record
-from .runtime import FROZEN
+from .gguf import GENERIC_SAMPLING, discover_gguf, model_sampling_defaults, read_chat_template
+from .library import format_size
 from .edit_prompt import EditPrompt
 from .rename_prompt import RenamePrompt
 from .close_prompt import ClosePrompt
 from .delete_prompt import DeletePrompt
-from .downloads import DownloadsPage
 from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager, discover as discover_release
 from . import APP_NAME, hardware
 from . import storage
-from .storage import atomic_json, read_json, completed_context, prompt_messages, discover_models, file_entries, model_info, validate_config
-from .training import EventTail, latest_run, launch_training, stop_training, run_alive, recent_runs
-from .update_controller import UpdateController
+from .storage import (
+    atomic_json, read_json, completed_context, prompt_messages, discover_models, file_entries,
+    validate_config
+)
+from .training import EventTail, latest_run, launch_training, run_alive
 from .approval_prompt import ApprovalPrompt
 from .tool_flow import ToolFlow
 from .ticks import MessageTicks
 from .tool_panel import ToolSwitches
-from .workspace import (PICTURE_SUFFIXES, Workspace, WorkspaceError, create_workspace, delete_workspace, export_workspaces, folder_for,
-                        folder_problem, list_workspaces, own_folder)
+from .workspace import PICTURE_SUFFIXES, WorkspaceError, folder_for
 from .workspace_prompt import ChatDeletePrompt, WorkspacePrompt
 from .composer import AttachmentStrip, Composer, IMAGE_EXTENSIONS
 from .conversation_list import ConversationList
 from .icons import LineIconButton, sidebar_icon
 from .transcript import Transcript
 from .widgets import (
-    CollapsibleSection, DropdownButton, LinkedSlider, LossChart, NoWheelComboBox, NoWheelDoubleSpinBox,
-    NoWheelSpinBox, PageStack, PaneToggle, ReflowRow, SendStopButton, SettingRow, ShrinkableLabel, SidePanel,
-    ThinkButton, dot_icon, round_popup, style_combo_popup, STYLE,
+    CollapsibleSection, DropdownButton, LinkedSlider, NoWheelComboBox, NoWheelDoubleSpinBox,
+    NoWheelSpinBox, PageStack, PaneToggle, ReflowRow, SendStopButton, SettingRow, ShrinkableLabel,
+    SidePanel, ThinkButton, round_popup, style_combo_popup, STYLE
 )
 from .model_picker import ModelPicker
 from . import theme
-from .config_builder import ConfigBuilder, parameter_count
-from .find_models import FindModelsPage
-from .models_pages import MyModelsPage
-from .settings import RuntimesPage, SettingsPage
-from .documentation import Documentation
 from .theme import COLORS as C
-
-
-def fit_combo(combo):
-    """Let a drop-down in a stretching row get narrower than its longest entry (long names are cut with an ellipsis)."""
-    combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-    combo.setMinimumContentsLength(4)
-
-
-def label(text, name=None):
-    widget = QLabel(text)
-    if name: widget.setObjectName(name)
-    return widget
+from .ui_helpers import fit_combo, label, human_size, button, segmented_bar, friendly
+from .secondary_pages import GENERATION_PAGES, SecondaryPagesMixin
+from .workspace_management import WorkspaceManagementMixin
+from .training_ui import TrainingMixin
+from .model_management import ModelManagementMixin
 
 
 SIDEBAR_WIDTH, GENERATION_WIDTH = 230, 280           # the two side panels
 # Side panels the person can hide: side -> the saved preference that says it is hidden. The sidebar can be hidden on any
 # screen; the generation panel only exists on Chat and Compare, and its button is on Chat.
 PANES = {"left": "hide_sidebar", "right": "hide_generation"}
-GENERATION_PAGES = (0, 1)                             # the screens that use the generation settings: Chat and Compare
 GREETINGS = ("Welcome", "What\u2019s up next?", "What are we making today?", "Ready when you are", "What\u2019s on your mind?",
              "Let\u2019s get started", "What shall we explore?", "Good to see you")
 SUGGESTIONS = ("Write a fantasy story", "Explain how black holes work", "Make me an email template", "Plan a trip to Rome",
@@ -102,52 +86,8 @@ SUGGESTIONS = ("Write a fantasy story", "Explain how black holes work", "Make me
                "Draft a polite apology", "Tell me a fun space fact", "Describe a futuristic city", "Explain how vaccines work")
 
 
-def human_size(size):
-    if size >= 1e9: return f"{size/1e9:.1f} GB"
-    if size >= 1e7: return f"{size/1e6:.0f} MB"
-    if size >= 1e6: return f"{size/1e6:.1f} MB"
-    return f"{max(1, round(size/1e3))} KB"
-
-
-def model_label(info):
-    if info.get("kind") == "gguf":
-        quant = f" {info['quantization']}" if info.get("quantization") else ""
-        return f"{info['title']}  \u00b7  GGUF{quant}  \u00b7  {human_size(info['size_bytes'])}"
-    return f"{friendly(info['path'])}  \u00b7  {info['parameters']/1e6:.1f}M"
-
-
-def button(text, callback, primary=False):
-    widget = QPushButton(text)
-    if primary: widget.setObjectName("primary")
-    widget.clicked.connect(callback)
-    return widget
-
-
-def segmented_bar(names, select):
-    bar = QFrame(); bar.setObjectName("segBar")
-    layout = QHBoxLayout(bar); layout.setContentsMargins(3,3,3,3); layout.setSpacing(2)
-    tabs = []
-    for i, name in enumerate(names):
-        tab = button(name, lambda checked=False, index=i: select(index))
-        tab.setObjectName("seg"); tab.setCheckable(True); tab.setCursor(Qt.CursorShape.PointingHandCursor)
-        layout.addWidget(tab, 1); tabs.append(tab)
-    return bar, tabs
-
-
-def friendly(path):
-    name = Path(path).stem
-    for suffix in ("_21m", "_30m"):
-        if name.endswith(suffix): name = name[:-len(suffix)]
-    return name.replace("trance", "Trance ", 1)
-
-
-def duration(seconds):
-    seconds = max(0, int(seconds))
-    hours, rem = divmod(seconds, 3600); mins, secs = divmod(rem, 60)
-    return f"{hours}h {mins:02d}m" if hours else f"{mins}m {secs:02d}s"
-
-
-class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
+class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, ModelManagementMixin,
+                 TrainingMixin, SecondaryPagesMixin, QMainWindow):
     def _chat_menu(self):
         menu = QMenu(self)
         round_popup(menu)
@@ -196,6 +136,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         self.state_dir = Path(state_dir or storage.STATE)
         self.chat_dir = Path(state_dir or storage.CHATS)
         self.workspace_dir = Path(state_dir) / "Workspace" if state_dir else storage.ROOT / "Workspace"
+        self.jobs = BackgroundJobs(self)
         self.history = ChatHistory(self.chat_dir)
         self.chat_store = self.history.store
         self.search_index = ChatSearch(self.chat_store, self)
@@ -231,6 +172,8 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         self._loading_model = ""        # the model being loaded right now, or ""
         self._runtime_model = ""        # the GGUF model waiting for a llama.cpp runtime to finish installing
         self.models = []
+        self._model_records = {}
+        self._initial_discovery = True
         self.memory_estimates = memory_use.EstimateCache()
         self.audio = AudioPlayback(self)          # plays the speech a model produced (see gui/audio.py)
         self.audio.fell_back.connect(lambda why: self.statusBar().showMessage(f"{why}, so the clip opened in your default audio player instead"))
@@ -277,7 +220,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         self._update_status()
         self.statusBar().clearMessage()
         if self.chat_store.problems: self.statusBar().showMessage(self.chat_store.problems[0])
-        if self.preferences.get("default_model"): QTimer.singleShot(0, self._load_default_model)
+
 
     def _read_state(self, path, default):
         try:
@@ -365,54 +308,6 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         if not self.home_overlay:
             self._build_pages()
         self._build_generation(layout)
-
-    def _build_pages(self):
-        self._build_compare(); self._build_training()
-        self.config_builder=ConfigBuilder(root=storage.ROOT);self.pages.addWidget(self.config_builder)
-        self.config_builder.saved.connect(lambda path:self._use_saved_config(path,show=False))
-        self.config_builder.open_training.connect(self._use_saved_config)
-        self.documentation=Documentation();self.pages.addWidget(self.documentation)
-        self.settings_page = SettingsPage(self._theme_name); self.pages.addWidget(self.settings_page)
-        storage_card = self.settings_page.storage_card
-        storage_card.set_search_paths(self.preferences.get("model_folders", []))
-        storage_card.paths_changed.connect(self._set_model_folders)
-        storage_card.maintenance_requested.connect(self._storage_maintenance)
-        self.settings_page.theme_selected.connect(self._set_theme)
-        self.settings_page.default_model_requested.connect(self._choose_default_model)
-        attachments_card = self.settings_page.attachments_card
-        attachments_card.inline.setChecked(self.preferences.get("inline_documents", True) is not False)
-        attachments_card.inline_toggled.connect(self._inline_documents_toggled)
-        self.settings_page.workspaces_card.manage_requested.connect(self._manage_workspaces)
-        self.updater = UpdateController(self.state_dir, self)               # looks for updates only when Check for updates is pressed
-        self.settings_page.update_card.bind(self.updater)
-        self.settings_page.update_card.restart_requested.connect(self._restart_to_update)
-        self.runtimes_page = RuntimesPage(self.runtimes, self.engine.trance.binary, engine_bundled=FROZEN); self.pages.addWidget(self.runtimes_page)
-        self.engine.trance.ready.connect(self.runtimes_page.engine_card.set_gpu)
-        self.my_models_page = MyModelsPage(); self.pages.addWidget(self.my_models_page)                       # page 7
-        self.my_models_page.load_requested.connect(self._load_model)
-        self.my_models_page.add_requested.connect(lambda: self._browse_model(load=False))
-        self.my_models_page.refresh_requested.connect(self.refresh_models)
-        self.my_models_page.find_requested.connect(lambda: self._show_page(8))
-        self.my_models_page.delete_requested.connect(self._ask_delete_model)
-        self.my_models_page.remove_requested.connect(self._remove_model)
-        self.find_models_page = FindModelsPage(self.download_folder); self.pages.addWidget(self.find_models_page)  # page 8
-        self.find_models_page.downloaded.connect(self._models_downloaded)
-        self.find_models_page.load_requested.connect(self._load_model)
-        self.find_models_page.folder_changed.connect(self._set_download_folder)
-        self.downloads_page = DownloadsPage(); self.pages.addWidget(self.downloads_page)   # page 9
-        self.downloads_page.set_records(self.preferences.get("downloads"))
-        self.find_models_page.download_changed.connect(self.downloads_page.upsert)
-        self.find_models_page.download_progress.connect(self.downloads_page.progress)
-        self.find_models_page.downloads_requested.connect(lambda: self._show_page(9))
-        self.downloads_page.resume_requested.connect(self._resume_download)
-        self.downloads_page.cancel_requested.connect(self._cancel_download)
-        self.downloads_page.load_requested.connect(self._load_model)
-        self.downloads_page.find_requested.connect(lambda: self._show_page(8))
-        self.downloads_page.runtimes_requested.connect(lambda: self._show_page(6))
-        self.downloads_page.changed.connect(self._save_downloads)
-        self._runtime_record = None                                   # the Downloads page record of the runtime being installed
-        self._close_confirmed = False
-        self._add_sidebar_toggles()
 
     def _build_generation(self, layout):
         self.settings = SidePanel(GENERATION_WIDTH); self.settings.setObjectName("settings")
@@ -552,23 +447,6 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
             text = ("Applies to this chat, from your next message or regenerated reply. "
                     "Switches and the approval choice reset when you close the app.")
         self.settings_help.setText(text or self.DEFAULT_HELP)
-
-    def _gguf_info(self, path):
-        key = str(Path(path).resolve())
-        return key, next((m for m in self.models if m["path"] == key), None)
-
-    def _chosen_context(self, key, native):
-        saved = self._model_sampling.get(key, {}).get("context")
-        if isinstance(saved, int) and saved > 0 and (not native or saved <= native): return saved
-        return default_context(native, self._thinking_info(key)[0])
-
-    def _prepare_gguf(self, path):
-        """Tell the llama.cpp backend which context window to start this model with."""
-        key, info = self._gguf_info(path)
-        llama = getattr(self.engine, "llama", None)
-        if llama is not None:
-            llama.contexts[key] = self._chosen_context(key, (info or {}).get("context_length") or 0)
-            llama.projectors[key] = (info or {}).get("projector", "")          # the file that lets the model see pictures or speak, if one sits beside it
 
     def _sampling_widgets(self):
         return {"temperature": self.temperature, "top_p": self.top_p, "top_k": self.top_k}
@@ -729,185 +607,6 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
             try: self._tool_templates[model] = "tools" in read_chat_template(Path(model))
             except (ValueError, OSError): self._tool_templates[model] = True          # unreadable: no grounds to warn
         return self._tool_templates[model]
-
-    # ---- workspaces: which folder each chat works in ---------------------------------------------------------------
-    def _protected_folders(self) -> list[Path]:
-        """What may never be handed to a model as a workspace: the app's settings, home and program folders."""
-        return [self.state_dir, storage.ROOT, Path(__file__).resolve().parents[1]]
-
-    def _workspace_of(self, chat) -> Workspace:
-        """The chat's workspace. Raises WorkspaceError when a folder chosen elsewhere cannot (or may no longer) be used."""
-        external = chat.get("workspace_path")
-        if external:
-            problem = folder_problem(str(external), self._protected_folders())
-            if problem: raise WorkspaceError(problem)
-            return Workspace.at(str(external))
-        return Workspace(self.workspace_dir, folder_for(chat))
-
-    def _workspace_name(self, chat) -> tuple[str, str]:
-        """(what to call the chat's workspace, where it is)."""
-        external = chat.get("workspace_path")
-        if external: return str(external), str(external)
-        folder = folder_for(chat)
-        return f"Workspace/{folder}", str(self.workspace_dir / folder)
-
-    def refresh_workspace_label(self):
-        chat = self.current_chat
-        if chat and (chat.get("workspace") or chat.get("workspace_path")):
-            name, path = self._workspace_name(chat)
-            self.agent_tools.set_folder(name.removeprefix("Workspace/"), path)        # the caption above it already says so
-        else: self.agent_tools.set_folder("")
-
-    def _open_folder(self, folder: Path):
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
-
-    def _open_workspace(self, chat=None):
-        chat = chat or self.current_chat
-        if not chat: return
-        try:
-            workspace = self._workspace_of(chat)
-            if not workspace.external: workspace.root.mkdir(parents=True, exist_ok=True)
-        except (WorkspaceError, OSError) as error:
-            self.statusBar().showMessage(f"Could not open the folder: {error}"); return
-        self._open_folder(workspace.root)
-        self.refresh_workspace_label()
-
-    def _workspace_users(self, folder: str, excluding=None) -> list[dict]:
-        """The chats, other than ``excluding``, that work in Workspace/``folder``."""
-        chats, _keep = self._media_in_use()
-        # Ignoring case, as Windows and macOS do: "Proj" and "proj" are one folder there, and nothing shared may be deleted.
-        return [c for c in chats if c is not excluding and str(c.get("workspace") or "").casefold() == folder.casefold() and not c.get("workspace_path")]
-
-    def _folder_details(self, files: int, size: int) -> str:
-        return f"{files:,} file{'s' if files != 1 else ''}, {format_size(size)}" if files else "empty"
-
-    def _workspace_rows(self, chat=None) -> list[dict]:
-        current = chat.get("workspace") if chat and not chat.get("workspace_path") else None
-        rows = []
-        for found in list_workspaces(self.workspace_dir):
-            titles = [c.get("title") or "Conversation" for c in self._workspace_users(found["name"])]
-            used = ""
-            if titles: used = f" \u00b7 used by \u201c{titles[0]}\u201d" + (f" and {len(titles) - 1} more" if len(titles) > 1 else "")
-            else: used = " \u00b7 no chat uses it"
-            rows.append({"name": found["name"], "title": found["name"], "detail": self._folder_details(found["files"], found["bytes"]) + used,
-                         "used": bool(titles), "current": found["name"] == current})
-        if chat is not None:
-            if chat.get("workspace_path"):
-                rows.insert(0, {"name": "/", "title": str(chat["workspace_path"]), "detail": "a folder on your computer", "used": True, "current": True})
-            if not any(own_folder(chat, row["name"]) for row in rows):
-                rows.insert(1 if chat.get("workspace_path") else 0,
-                            {"name": "", "title": "This chat\u2019s own folder", "detail": "made when it is first needed", "used": False,
-                             "current": not chat.get("workspace_path") and not chat.get("workspace_chosen")})
-        return rows
-
-    def _workspace_locked(self, chat) -> bool:
-        """A folder is not swapped under a reply that is being written."""
-        if chat is not None and chat is self.reply_chat and (self.engine.busy or self._busy):
-            self.statusBar().showMessage("Wait for the reply to finish before changing its workspace"); return True
-        return False
-
-    def _choose_workspace(self):
-        chat = self.current_chat
-        if not chat or self._workspace_locked(chat): return
-        self.workspace_prompt.ask(chat["id"], chat.get("title") or "Conversation", self._workspace_rows(chat))
-
-    def _set_workspace(self, chat, *, name: str = "", path: str = ""):
-        """Point a chat at another folder: ``path`` elsewhere, ``name`` inside Workspace, or neither for its own."""
-        previous = {key: chat[key] for key in ("workspace", "workspace_chosen", "workspace_path") if key in chat}
-        for key in previous: chat.pop(key)
-        if path: chat["workspace_path"] = path
-        elif name:
-            chat["workspace"] = name
-            if not own_folder(chat, name): chat["workspace_chosen"] = True
-        if any(c is chat for c in self.chats) and not self._save_chats(chat):
-            for key in ("workspace", "workspace_chosen", "workspace_path"): chat.pop(key, None)
-            chat.update(previous); return
-        self.agent_tools.reset_approval(chat["id"])
-        self.refresh_workspace_label()
-        shown = self._workspace_name(chat)[0] if path or name else "its own folder"
-        self.statusBar().showMessage(f"This chat now works in {shown}. File changes will ask for approval")
-
-    def _workspace_picked(self, chat_id, name):
-        chat = self._chat_by_id(chat_id)
-        if chat is None or self._workspace_locked(chat): return
-        rows = {row["name"] for row in self._workspace_rows(chat) if row["current"]}
-        if name in rows: return                                   # already there ("/" stands for the chosen folder itself)
-        if name and not (self.workspace_dir / name).is_dir():
-            self.statusBar().showMessage("That folder is no longer there"); return
-        self._set_workspace(chat, name=name)
-
-    def _workspace_created(self, chat_id, wanted):
-        chat = self._chat_by_id(chat_id)
-        if chat is None or self._workspace_locked(chat): return
-        try: name = create_workspace(self.workspace_dir, wanted)
-        except (WorkspaceError, OSError) as error: self.statusBar().showMessage(str(error)); return
-        self._set_workspace(chat, name=name)
-
-    def _workspace_folder_requested(self, chat_id):
-        chat = self._chat_by_id(chat_id)
-        if chat is None or self._workspace_locked(chat): return
-        path = QFileDialog.getExistingDirectory(self, "Choose a folder for this chat to work in", str(chat.get("workspace_path") or Path.home()))
-        if path: self._use_external_folder(chat, path)
-
-    def _use_external_folder(self, chat, path):
-        real = Path(path).resolve()
-        if real.parent == self.workspace_dir.resolve():           # one of ours, picked through the file dialog
-            self._set_workspace(chat, name=real.name); return
-        problem = folder_problem(path, self._protected_folders())
-        if problem: self.statusBar().showMessage(problem); return
-        self._set_workspace(chat, path=str(real))
-
-    def _workspace_open_requested(self, chat_id, name):
-        if name and name != "/": self._open_folder(self.workspace_dir / name); return
-        chat = self._chat_by_id(chat_id) if chat_id else None
-        if chat: self._open_workspace(chat)
-        else: self._open_folder(self.workspace_dir)
-
-    # -- the folders as a whole (Settings)
-    def _refresh_workspace_summary(self):
-        found = list_workspaces(self.workspace_dir)
-        files, size = sum(f["files"] for f in found), sum(f["bytes"] for f in found)
-        self.settings_page.workspaces_card.set_summary(
-            f"{len(found)} folder{'s' if len(found) != 1 else ''} holding {self._folder_details(files, size) if files else 'no files'}." if found else "")
-
-    def _manage_workspaces(self):
-        self.workspace_prompt.manage(self._workspace_rows())
-
-    def _export_workspaces(self, names):
-        if not names: return
-        suggested = Path.home() / (f"{names[0]}.zip" if len(names) == 1 else "workspaces.zip")
-        target, _ = QFileDialog.getSaveFileName(self, "Export workspaces", str(suggested), "Zip archive (*.zip)")
-        if not target: return
-        if not target.lower().endswith(".zip"): target += ".zip"
-        try: count = export_workspaces(self.workspace_dir, names, Path(target))
-        except WorkspaceError as error: self.statusBar().showMessage(str(error)); return
-        self.statusBar().showMessage(f"Exported {count:,} file{'s' if count != 1 else ''} to {target}")
-
-    def _delete_workspaces(self, names):
-        replying = str(self.reply_chat.get("workspace") or "").casefold() if self.reply_chat is not None and (self.engine.busy or self._busy) else ""
-        deleted, problem = 0, ""
-        for name in names:
-            if name.casefold() == replying: problem = f"{name} is in use by the reply being written."; continue
-            try: delete_workspace(self.workspace_dir, name); deleted += 1
-            except WorkspaceError as error: problem = str(error)
-        self.statusBar().showMessage(problem or f"Deleted {deleted} workspace folder{'s' if deleted != 1 else ''}")
-        self.workspace_prompt.manage(self._workspace_rows())
-        self._refresh_workspace_summary()
-
-    def _copy_workspace(self, source, target):
-        """A branched or duplicated chat gets its own folder, holding a copy of the files as they are now. A chat that
-        works in a folder the person picked keeps working there, and so does its copy."""
-        for key in ("workspace", "workspace_chosen", "workspace_path"): target.pop(key, None)
-        if source.get("workspace_path"): target["workspace_path"] = source["workspace_path"]; return
-        if not source.get("workspace"): return
-        name = folder_for(source)
-        if source.get("workspace_chosen"): target.update(workspace=name, workspace_chosen=True); return
-        try:
-            old = Workspace(self.workspace_dir, name)
-            if old.list_files()[0]:
-                old.copy_to(Workspace(self.workspace_dir, folder_for(target)))
-        except (WorkspaceError, OSError) as error:
-            self.statusBar().showMessage(f"The new chat starts with an empty workspace: {error}")
 
     # -- thinking, mirrored from the Think button under the message box
     def _sync_thinking_combo(self):
@@ -1210,7 +909,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         if self.chat_store.problems: return  # unreadable chats may still reference files
         chats, keep = self._media_in_use()
         keep.update(self.history.unopened_media())
-        media.collect_garbage(self.chat_dir, chats, keep=keep)
+        media.collect_garbage(self.chat_dir, chats, keep=keep, verify=self.history.saved_media)
 
     def _engine_state(self, text):
         self.statusBar().showMessage(text)
@@ -1254,7 +953,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
 
     def _page(self, title):
         page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(30,28,30,24); box.setSpacing(16)
-        box.addWidget(label(title,"title")); self.pages.addWidget(page)
+        box.addWidget(label(title,"title"))
         return page, box
 
     def _build_chat(self):
@@ -1380,7 +1079,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         self.chat_delete_prompt.decided.connect(lambda chat_id, too: self._delete_chat(chat_id, files=too))
 
     def _build_compare(self):
-        _, box = self._page("Compare models")
+        page, box = self._page("Compare models")
         row = QHBoxLayout(); self.compare_a = NoWheelComboBox(); self.compare_b = NoWheelComboBox()
         for combo in (self.compare_a, self.compare_b): fit_combo(combo)
         row.addWidget(label("Model A")); row.addWidget(self.compare_a,1); row.addWidget(label("Model B")); row.addWidget(self.compare_b,1); box.addLayout(row)
@@ -1397,44 +1096,15 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         self.compare_run = button("Compare responses",self._start_compare,True)
         box.addWidget(ReflowRow([self.export_compare], [self.compare_stop, self.compare_run]))
 
-    def _build_training(self):
-        _, box = self._page("Train Trance")
-        row = QHBoxLayout(); self.config_combo = NoWheelComboBox(); fit_combo(self.config_combo)
-        for path in sorted((storage.ROOT/"Configs").glob("*.json")):
-            self.config_combo.addItem(path.name,str(path))
-        row.addWidget(self.config_combo,1); row.addWidget(button("Browse config…",self._browse_config)); row.addWidget(button("Reload",self._load_config)); box.addLayout(row)
-        self.config_combo.currentIndexChanged.connect(self._load_config)
-        split = QSplitter(); editor_panel = QWidget(); left = QVBoxLayout(editor_panel); left.setContentsMargins(0,0,8,0)
-        left.addWidget(label("RUN SUMMARY", "eyebrow")); self._left_layout = left
-        self.summary_tiles = {}
-        grid = QGridLayout(); grid.setSpacing(8)
-        for n, (key, caption) in enumerate((("params","Parameters"),("weights","FP32 weights"),("shape","Layers \u00d7 width"),("context","Token context"),("steps","Steps"),("lr","Learning rate"))):
-            tile = QFrame(); tile.setObjectName("statTile"); tile_box = QVBoxLayout(tile); tile_box.setContentsMargins(12,10,12,10); tile_box.setSpacing(2)
-            value = label("\u2013","statValue"); name = label(caption,"statLabel"); name.setWordWrap(True)
-            tile_box.addWidget(value); tile_box.addWidget(name); grid.addWidget(tile, n // 2, n % 2); self.summary_tiles[key] = (value, name)
-        left.addLayout(grid)
-        self.config_hint = label("", "configHint"); self.config_hint.setWordWrap(True); left.addWidget(self.config_hint)
-        self.config_output = label("", "muted"); self.config_output.setWordWrap(True); left.addWidget(self.config_output)
-        self.json_toggle = button("Edit JSON \u25b8", self._toggle_json); self.json_toggle.setObjectName("link"); self.json_toggle.setCheckable(True)
-        self.json_toggle.setCursor(Qt.CursorShape.PointingHandCursor); left.addWidget(self.json_toggle)
-        self.config_editor = QPlainTextEdit(); self.config_editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap); self.config_editor.setFont(QFont("DejaVu Sans Mono",10)); self.config_editor.setVisible(False); left.addWidget(self.config_editor,1)
-        self.json_note = label("Edits are saved as a run snapshot when training starts.","muted"); self.json_note.setVisible(False); left.addWidget(self.json_note)
-        self._left_spacer = left.count(); left.addStretch(1); split.addWidget(editor_panel)
-        metrics = QWidget(); right = QVBoxLayout(metrics); right.setContentsMargins(12,0,0,0)
-        right.addWidget(label("TRAINING / VALIDATION LOSS", "eyebrow")); self.chart_legend = label(self._legend_html(), "muted")
-        self.chart_legend.setTextFormat(Qt.TextFormat.RichText); right.addWidget(self.chart_legend)
-        self.chart = LossChart(); right.addWidget(self.chart,1)
-        self.progress = QProgressBar(); self.progress.setRange(0,1000); self.progress.setValue(0); right.addWidget(self.progress)
-        self.train_metrics = label("No training run yet", "muted"); self.train_metrics.setWordWrap(True); right.addWidget(self.train_metrics)
-        self.train_log = QPlainTextEdit(); self.train_log.setReadOnly(True); self.train_log.setMaximumBlockCount(500); self.train_log.setMaximumHeight(160); self.train_log.setPlaceholderText("Progress and checkpoint locations appear here."); right.addWidget(self.train_log)
-        split.addWidget(metrics); split.setSizes([390,600]); box.addWidget(split,1)
-        self.train_message = label("Training only starts when you click Start training.","muted"); self.train_message.setWordWrap(True); box.addWidget(self.train_message)
-        self.resume_button = button("Resume checkpoint",self._resume_training); self.resume_button.setEnabled(False)
-        self.train_stop = button("Stop && save checkpoint", self._stop_training); self.train_stop.setEnabled(False)
-        self.train_start = button("Start training",self._start_training,True)
-        box.addWidget(ReflowRow([button("Open run folder", self._open_run_folder), self.resume_button], [self.train_stop, self.train_start]))
-        self.config_editor.textChanged.connect(self._validate_editor)
-        self._load_config()
+        self._fill_compare_models()
+        self._sync_compare_state()
+        return page
+
+    def _sync_compare_state(self):
+        enabled = not (self._busy or self.training_active)
+        for widget in (self.compare_a, self.compare_b, self.compare_prompt, self.compare_run):
+            widget.setEnabled(enabled)
+        self.compare_stop.setEnabled(self._busy and self.operation == "compare")
 
     SECTION_OF_PAGE = {0: 0, 2: 1, 3: 1, 1: 1, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2}  # page index -> sidebar section
 
@@ -1442,6 +1112,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         self._show_page(self.section_last[section])
 
     def _show_page(self,index):
+        self.jobs.cancel("workspace-picker")
         self.pages.setCurrentIndex(index)
         self.panel_bar.setVisible(index == 0)
         self._select_panel(self._chat_panel if index == 0 else 0)
@@ -1450,7 +1121,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         for i, seg in enumerate(self.sections): seg.setChecked(i==section)
         self.section_stack.setCurrentIndex(section)
         if section == 1: self._refresh_runs()
-        if self.pages.currentWidget() is getattr(self, "settings_page", None): self._refresh_workspace_summary()
+        if index == 5: self._refresh_workspace_summary()
         for i, nav in self.nav.items(): nav.setChecked(i==index)
         temporary = bool(self.current_chat and self.current_chat.get("temporary"))
         new = bool(self.current_chat and not self.current_chat.get("messages"))
@@ -1463,29 +1134,6 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
     # The sidebar can be hidden on every screen: each one has a button for it to the left of its heading, and that
     # button is also the way back. The generation panel belongs to Chat and Compare; both can hide it, with a button at
     # the right end of their heading row, and the choice is shared between them.
-
-    def _add_sidebar_toggles(self):
-        """Give every page except Chat (which has its own button in its header) a sidebar button before its heading."""
-        self.page_toggles = []
-        for number in range(1, self.pages.count()):
-            page = self.pages.widget(number)
-            heading = page.findChild(QLabel, "title")
-            owner = next((box for box in page.findChildren(QLayout) if heading is not None and box.indexOf(heading) >= 0), None)
-            if owner is None: continue
-            toggle = PaneToggle("left"); toggle.clicked.connect(lambda: self._toggle_pane("left"))
-            if isinstance(owner, QHBoxLayout):                                    # the heading already shares a row with something
-                owner.insertWidget(0, toggle, 0, Qt.AlignmentFlag.AlignVCenter)
-            else:                                                                 # the heading has a row to itself: give it a new one
-                place = owner.indexOf(heading); owner.removeWidget(heading)
-                row = QHBoxLayout(); row.setSpacing(10); row.setContentsMargins(0,0,0,0)
-                row.addWidget(toggle, 0, Qt.AlignmentFlag.AlignVCenter); row.addWidget(heading, 1)
-                owner.insertLayout(place, row)
-            self.page_toggles.append(toggle)
-            if number in GENERATION_PAGES and number != 0:                        # Compare: the generation panel's button ends the heading row
-                holder = next((box for box in page.findChildren(QLayout) if isinstance(box, QHBoxLayout) and box.indexOf(heading) >= 0), None)
-                if holder is not None:
-                    self.compare_settings_toggle = PaneToggle("right"); self.compare_settings_toggle.clicked.connect(lambda: self._toggle_pane("right"))
-                    holder.addWidget(self.compare_settings_toggle, 0, Qt.AlignmentFlag.AlignVCenter); self.generation_toggles.append(self.compare_settings_toggle)
 
     def _pane_hidden(self, side):
         if self.preferences.get(PANES[side]) is not True: return False
@@ -1536,46 +1184,11 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
                 "max_new_tokens":self.max_tokens.value(),"seed":self.seed.value()}
 
     def refresh_models(self):
-        self.memory_estimates.clear()
-        existing = {m["path"]:m for m in self.models}
-        existing.update({m["path"]:m for m in discover_models()})
-        folders = [Path(folder) for folder in self.settings_page.storage_card.paths]
-        discovered = discover_gguf(default_model_folders() + folders) if folders else discover_gguf()
-        existing.update({m["path"]:m for m in discovered})
-        for saved in self.preferences.get("gguf_paths", []):
-            try: info = read_gguf_info(Path(saved))
-            except (OSError, ValueError): continue
-            found = existing.get(info["path"], {})
-            kept = {k: found[k] for k in ("listed_path", "folder") if k in found}
-            if "listed_path" in kept and not os.path.lexists(kept["listed_path"]): del kept["listed_path"]      # the link it was listed by is gone
-            if "listed_path" not in kept and Path(saved) != Path(info["path"]): kept["listed_path"] = saved   # added through a link: the link is what is listed
-            existing[info["path"]] = {**kept, **info}
-        self.models = [m for m in existing.values() if Path(m["path"]).is_file()]
-        for info in self.models:
-            if info.get("kind") == "gguf":                     # the projector beside a model is what lets it see pictures or speak
-                found = capabilities.find_projector(info.get("listed_path") or info["path"])
-                info["projector"] = str(found) if found else ""
-        for combo in (self.compare_a,self.compare_b):
-            previous = combo.currentData(); combo.blockSignals(True); combo.clear(); combo.addItem("Choose a model…","")
-            for info in self.models:
-                combo.addItem(model_label(info),info["path"])
-            index = combo.findData(previous)
-            if index < 1 and combo is not self.compare_b and self.models: index = 1
-            combo.setCurrentIndex(max(0,index)); combo.blockSignals(False)
-            combo.view().setMinimumWidth(combo.view().sizeHintForColumn(0) + 84)   # the closed box is narrow; the list shows full names
-        self._refresh_default_card()
-        self._active_model_changed()
-
-    @property
-    def download_folder(self):
-        """Where Find models saves downloads. Defaults to the Models folder in this home."""
-        return Path(self.preferences.get("download_dir") or storage.ROOT / "Models")
-
-    def _set_model_folders(self, paths):
-        self.preferences["model_folders"] = paths
-        self._save_preferences()
-        self.models = [m for m in self.models if not m.get("folder") or m["path"] == self.active_model]
-        self.refresh_models()
+        scan = partial(scan_models, list(self.models), list(self.preferences.get("model_folders", [])),
+                       list(self.preferences.get("gguf_paths", [])), storage.ROOT / "Models", self.download_folder,
+                       discover_models, discover_gguf, friendly)
+        self.jobs.cancel("templates")
+        self.jobs.submit("models", scan, self._models_found, grace=0.010)
 
     def _storage_maintenance(self, action):
         card = self.settings_page.storage_card
@@ -1607,363 +1220,12 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "Could not clear partial downloads", str(exc))
 
-    def _set_download_folder(self, folder):
-        self.preferences["download_dir"] = folder; self._save_preferences()
-        self.refresh_models()
-
-    def _refresh_library(self):
-        """Rebuild the My models page from the models found (and mark the one that is loaded)."""
-        records, saved = [], self.preferences.get("gguf_paths", [])
-        for info in self.models:
-            try:
-                title = None if info.get("kind") == "gguf" else friendly(info["path"])
-                entry = library_record(info, project_models=storage.ROOT / "Models", download_folder=self.download_folder, saved=saved, title=title)
-                context = self._chosen_context(info["path"], info["context_length"]) if info.get("kind") == "gguf" else info["context_length"]
-                memory = self.memory_estimates.short(info, context)
-                entry["summary"] = [memory, *entry["summary"]]
-                entry["facts"].append(("Memory when loaded", f"{memory[0].upper()}{memory[1:]}, with a {context:,} token context (an estimate)"))
-                records.append(entry)
-            except OSError: continue
-        self.my_models_page.set_models(records, self.active_model)
-
-    def _models_downloaded(self, paths):
-        """A download finished: make sure it is found even if it went somewhere the app does not normally scan."""
-        first = str(Path(paths[0]).resolve())
-        scanned = [Path(f).resolve() for f in default_model_folders()]
-        if not any(Path(first).is_relative_to(folder) for folder in scanned):
-            saved = [p for p in self.preferences.get("gguf_paths", []) if p != first]
-            self.preferences["gguf_paths"] = saved + [first]; self._save_preferences()
-        self.refresh_models()
-
-    @property
-    def active_model(self):
-        """Path of the model that is loaded right now, or "" when there is none."""
-        return self.engine.loaded_model or ""
-
-    def _model_entries(self, *, estimate=True):
-        """The picker's rows. ``estimate`` adds the memory guess, which reads file sizes and asks about this computer's
-        memory: it is left out while the picker is closed, since these are rebuilt every time a reply starts or ends."""
-        entries = []
-        missing = self.runtimes.resolve() is None                     # no llama.cpp runtime: GGUF rows say so
-        for info in self.models:
-            if info.get("kind") == "gguf":
-                quant = f" {info['quantization']}" if info.get("quantization") else ""
-                memory = f"  \u00b7  {self.memory_estimates.short(info, self._chosen_context(info['path'], info['context_length']))}" if estimate else ""
-                details = f"GGUF{quant}  \u00b7  {human_size(info['size_bytes'])}{memory}  \u00b7  {info['context_length']:,} token context"
-                words = capabilities.describe(self._abilities_of(info))
-                if words: details += "  \u00b7  " + ", ".join(words)
-                entries.append({"path":info["path"],"title":info["title"],"details":details,"needs_runtime":missing})
-            else:
-                memory = f"  \u00b7  {self.memory_estimates.short(info)}" if estimate else ""
-                details = f"Trance  \u00b7  {info['parameters']/1e6:.1f}M parameters{memory}  \u00b7  {info['context_length']:,} token context"
-                entries.append({"path":info["path"],"title":friendly(info["path"]),"details":details})
-        return entries
-
-    def _refresh_model_ui(self, *, opening=False):
-        """Bring the model button and the picker's list in line with what is loaded or loading."""
-        loaded, loading = self.active_model, self._loading_model
-        if loading: self.model_button.set_label(f"Loading {self._model_name(loading)}\u2026")
-        elif loaded: self.model_button.set_label(self._model_name(loaded))
-        else: self.model_button.set_label("Select a model", placeholder=True)
-        self.model_picker.set_models(self._model_entries(estimate=opening or self.model_picker.isVisible()), loaded, can_eject=self._can_eject(), loading=bool(loading))
-        self._update_welcome()
-
-    def _can_eject(self):
-        return bool(self.engine.loaded_model) and not (self._busy or self.engine.busy) and not self.training_active
-
-    def _open_model_picker(self):
-        if (self._busy and not self._loading_model) or self.training_active: return      # while a model loads the picker opens to offer Cancel
-        self._refresh_model_ui(opening=True)
-        self.model_picker.open()
-
-    def _picker_closed(self):
-        if self.pages.currentIndex() == 0: self.composer.setFocus()
-
-    def _load_model(self, path, *, offer_runtime=True, reload=False):
-        """Load a model now, unloading the one in memory. Returns False when nothing was started.
-
-        A GGUF model with no llama.cpp runtime installed opens the install popup (unless `offer_runtime` is False, as
-        for the launch default, which must not greet the person with a dialog)."""
-        if not path or self.engine.busy or self.flow.waiting or self.training_active: return False
-        if str(Path(path).resolve()) == self.engine.loaded_model and not reload: return True      # already loaded
-        if backend_kind(path) == "gguf" and self.runtimes.resolve() is None:
-            self.statusBar().showMessage(NO_RUNTIME)
-            if offer_runtime: self._offer_runtime(path)
-            return False
-        if backend_kind(path) == "gguf": self._prepare_gguf(path)
-        self._loading_model, self.operation, self._engine_error = path, "load", False
-        self._set_busy(True)
-        try: self.engine.load(path, force=True) if reload else self.engine.load(path)
-        except RuntimeError as error:
-            self._loading_model, self.operation = "", None
-            self._set_busy(False); self.statusBar().showMessage(str(error)); return False
-        return True
-
-    def _offer_runtime(self, path):
-        """Tell the person a runtime is needed and offer the recommended one, remembering which model to load afterwards."""
-        if self._closing: return
-        self._runtime_model = path
-        name = self._model_name(path)
-        flavor = next((f for f in self.runtimes.flavors if f.id == self.runtimes.recommended()), None)
-        if flavor is None and self.runtimes.flavors: flavor = self.runtimes.flavors[0]
-        self.runtime_prompt.offer(name, flavor=flavor.label if flavor else "", size_mb=flavor.approx_mb if flavor else 0)
-        if self.runtimes.installing: self.runtime_prompt.set_installing()      # already downloading (started in Settings): just wait for it
-        self.runtime_prompt.open()
-
-    def _install_runtime_for_model(self):
-        self.runtime_prompt.set_installing()
-        self.runtimes.start_install(self.runtimes.recommended())
-
-    def _close_anyway(self):
-        self._close_confirmed = True; self.close()
-
-    def _runtimes_changed(self):
-        self._refresh_model_ui()                                                # the "Needs runtime" tags follow what is installed
-        prompt = self.runtime_prompt
-        if prompt.installing and not self.runtimes.installing and self.runtimes.resolve() is not None:
-            path = self._runtime_model
-            prompt.finish()                                                     # installed: close, then load what was picked
-            if path: self._load_model(path)
-
-    def _load_default_model(self):
-        path = self.preferences.get("default_model","")
-        if not path or self.engine.loaded_model or self.engine.busy or self.training_active: return
-        if not any(m["path"] == path for m in self.models):
-            self.statusBar().showMessage(f"Default model not found: {Path(path).name}"); return
-        self._load_model(path, offer_runtime=False)
-
-    def _refresh_default_card(self):
-        self.settings_page.set_models([(m["path"],model_label(m)) for m in self.models], self.preferences.get("default_model",""))
-
-    def _choose_default_model(self):
-        """Settings asked to choose the launch default: show the model picker in its "choose a default" form."""
-        self._refresh_model_ui(opening=True)
-        self.model_picker.open(mode="default", default=self.preferences.get("default_model",""))
-
-    def _set_default_model(self, path):
-        self.preferences["default_model"] = path
-        self._save_preferences()
-        self._refresh_default_card()
-        self.statusBar().showMessage(f"Default model: {self._model_name(path)}" if path else "No default model: the app will start with nothing loaded")
-
-    def _browse_model(self, load=True, make_default=False):
-        path, _ = QFileDialog.getOpenFileName(self,"Choose a model",str(storage.ROOT/"Models"),"Models (*.bin *.gguf);;Trance models (*.bin);;GGUF models (*.gguf)")
-        if not path: return
-        try:
-            if backend_kind(path) == "gguf":
-                info = read_gguf_info(Path(path))
-                self._forget_added(info["path"], keep_default=True)       # adding it again must not change which model starts up
-                self.preferences["gguf_paths"] = self.preferences.get("gguf_paths", []) + [str(Path(path).absolute())]   # as picked: a link stays a link
-                self._save_preferences()
-            else: info = model_info(Path(path))
-            self.models.append(info); self.refresh_models()
-            if make_default: self._set_default_model(info["path"])      # choosing a file while picking the launch default makes it the default
-            if load: self._load_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
-        except (OSError,ValueError) as error: self.statusBar().showMessage(str(error))
-
-    def _forget_added(self, path, listed=None, *, keep_default=False):
-        """Drop a model from the list of files the person added (by whichever spelling was saved), and from being the default.
-        `listed` is the link the model was added by, which no longer resolves to `path` once the link itself has been deleted."""
-        def same(saved):
-            if listed and saved == listed: return True
-            try: return str(Path(saved).resolve()) == path
-            except OSError: return saved == path
-        self.preferences["gguf_paths"] = [p for p in self.preferences.get("gguf_paths", []) if not same(p)]
-        if not keep_default and self.preferences.get("default_model") == path: self.preferences["default_model"] = ""
-
-    def _remove_model(self, path):
-        """Take an added model off the list. The file is not touched."""
-        info = next((m for m in self.models if m["path"] == path), None)
-        if info is None: return
-        if path == self.active_model: self.statusBar().showMessage("Eject this model before removing it from the list"); return
-        if self._loading_model and str(Path(self._loading_model).resolve()) == path:
-            self.statusBar().showMessage("Wait for this model to finish loading, or cancel it, before removing it from the list"); return
-        self._forget_added(path, info.get("listed_path")); self._save_preferences()
-        self.models.remove(info); self.refresh_models()
-        self.statusBar().showMessage(f"Removed {self._model_name(path)} from the list. The file was not touched.")
-
-    def _delete_blocked(self, info, plan):
-        """Why this model cannot be deleted right now, or "" when it can."""
-        path = info["path"]
-        if path == self.active_model: return "Eject this model before deleting it"
-        if self._loading_model and str(Path(self._loading_model).resolve()) == path: return "Wait for this model to finish loading, or cancel it, before deleting it"
-        if self.operation == "compare": return "Wait for the comparison to finish before deleting a model"
-        if self.training_active and info.get("kind") != "gguf": return "Stop training before deleting a Trance model"
-        if self.find_models_page.is_downloading_into(plan["files"]): return "Wait for the download from this model's repository to finish"
-        return ""
-
-    def _ask_delete_model(self, path):
-        info = next((m for m in self.models if m["path"] == path), None)
-        if info is None: return
-        try: plan = deletion_plan(info)
-        except OSError as error:
-            self.statusBar().showMessage(f"Could not read the model's files: {error}"); return
-        if not plan["files"]:                        # already gone: just bring the list up to date
-            self.models.remove(info); self.refresh_models(); return
-        blocked = self._delete_blocked(info, plan)
-        if blocked: self.statusBar().showMessage(blocked); return
-        source = library_record(info, project_models=storage.ROOT / "Models", download_folder=self.download_folder,
-                                saved=self.preferences.get("gguf_paths", []))["source"]
-        if source in ("LM Studio", "Hugging Face cache"):
-            owner = "LM Studio" if source == "LM Studio" else "the Hugging Face cache"
-            plan["notes"].insert(0, f"These files belong to {owner}, so other programs that use them will lose this model too.")
-        if info.get("kind") != "gguf" and self._is_resume_checkpoint(path):
-            plan["notes"].insert(0, "This is the saved checkpoint from your last stopped training run. If you delete it, that run can no longer be resumed.")
-        self.delete_prompt.ask(path, self._model_name(path), plan)
-
-    def _is_resume_checkpoint(self, path):
-        status = read_json(self.training_dir/"status.json", {}) if self.training_dir else {}
-        checkpoint = status.get("checkpoint")
-        try: return status.get("status") == "stopped" and bool(checkpoint) and str((storage.ROOT/checkpoint).resolve()) == path
-        except OSError: return False
-
-    def _delete_model(self, path, plan):
-        info = next((m for m in self.models if m["path"] == path), None)
-        if info is None: return
-        blocked = self._delete_blocked(info, plan)   # things may have changed while the question was open
-        if blocked: self.statusBar().showMessage(blocked); return
-        name = self._model_name(path)
-        error = delete_files(plan["files"], tidy=[storage.ROOT / "Models", self.download_folder], keep=default_model_folders())
-        if not error:
-            self.models.remove(info)
-            self._forget_added(path, info.get("listed_path")); self._save_preferences()
-        self.refresh_models(); self.find_models_page.files_changed(); self.downloads_page.files_changed()
-        self.statusBar().showMessage(error or f"Deleted {name} and freed {format_size(plan['size'])}")
-
-    def _model_name(self, path):
-        info = next((m for m in self.models if m["path"] == path), None)
-        if info and info.get("kind") == "gguf": return info["title"]
-        return friendly(path) if backend_kind(path) == "trance" else Path(path).stem
-
-    def _eject_model(self):
-        if self._loading_model:                      # while a model is loading the picker's button reads Cancel loading
-            self.engine.cancel(); return
-        if not self._can_eject(): return
-        name = self._model_name(self.engine.loaded_model)
-        self.engine.release()
-        self.statusBar().showMessage(f"Ejected {name}; its memory is free")
-
-    def _update_eject(self):
-        self.model_picker.eject_button.setEnabled(bool(self._loading_model) or self._can_eject())
-
-    def _model_unloaded(self):
-        self._update_eject(); self._update_status(); self._active_model_changed()
-
-    def _model_loaded(self, info):
-        name = friendly(info["model"]) if backend_kind(info["model"]) == "trance" else Path(info["model"]).stem
-        size = f" \u00b7 {info['parameters']/1e6:.2f}M parameters" if info.get("parameters") else ""
-        if backend_kind(info["model"]) == "gguf" and info.get("context_length"): self._engine_context[info["model"]] = info["context_length"]
-        if self.operation == "load":                 # a model picked on purpose is now ready
-            self.operation, self._loading_model = None, ""
-            self._set_busy(False)
-        self.statusBar().showMessage(f"Loaded {name}{size}")
-        self._update_eject(); self._update_status(); self._active_model_changed()
-
-    def _set_llama_path(self, value):
-        self.preferences["llama_server_path"] = value; self._save_preferences()
-
-    def _set_llama_runtime(self, value):
-        self.preferences["llama_runtime"] = value; self._save_preferences()
-
-    def _set_runtime_latest(self, value):
-        """Keep the newest build a check found (or forget it), so the Runtimes page still knows it after a restart."""
-        if value: self.preferences["runtime_latest"] = value
-        else: self.preferences.pop("runtime_latest", None)
-        self._save_preferences()
-
-    def _set_runtime_channel(self, value):
-        self.preferences["runtime_channel"] = value; self._save_preferences()
-
-    def _active_model_changed(self):
-        """The loaded model changed (or there is none): refresh everything that depends on it."""
-        path = self.active_model
-        self._update_welcome()
-        info = next((m for m in self.models if m["path"]==path),None)
-        kind = backend_kind(path) if path else "trance"
-        if info and info.get("kind") == "gguf":
-            quant = f" \u00b7 {info['quantization']}" if info.get("quantization") else ""
-            self.model_button.setToolTip(f"GGUF ({info['architecture']}) \u00b7 {info['context_length']:,} token context{quant} \u00b7 {human_size(info['size_bytes'])}")
-        elif info:
-            self.model_button.setToolTip(f"{info['parameters']/1e6:.2f}M parameters · {info['context_length']:,} token context · Step {info['step']:,}")
-        elif path: self.model_button.setToolTip(path)
-        else: self.model_button.setToolTip("Choose a model to load. Only one model is loaded at a time.")
-        if hasattr(self,"setting_rows"): self._show_model_settings()
-        if hasattr(self,"max_tokens"):
-            context = (self._engine_context.get(path) if kind == "gguf" else 0) or (info["context_length"] if info else 0)
-            self._apply_max_tokens(kind, context-1 if context else (131071 if kind=="gguf" else 1023))
-        if hasattr(self,"think_button"): self._update_think_button()
-        if hasattr(self,"attach_button"): self._update_media_controls()
-        if hasattr(self,"context_label"): self._update_context()
-        self._refresh_model_ui()
-        if hasattr(self,"my_models_page"): self._refresh_library()
-
-    def _thinking_info(self, model):
-        """(has a thinking mode, its levels, can be switched off) for a GGUF model's chat template, read once per file then remembered."""
-        if backend_kind(model) != "gguf": return False, (), False
-        try: stamp = Path(model).stat().st_mtime
-        except OSError: return False, (), False
-        cached = self._think_cache.get(model)
-        if cached is None or cached[0] != stamp:
-            try: template = read_chat_template(Path(model))
-            except ValueError: template = ""
-            cached = self._think_cache[model] = (stamp, supports_thinking(template), thinking_levels(template), thinking_can_turn_off(template))
-        return cached[1:]
-
-    def _thinking_support(self, model):
-        """Whether a GGUF model's chat template has a thinking mode."""
-        return self._thinking_info(model)[0]
-
-    def _chosen_thinking_level(self, levels, can_off):
-        """The level to use with a model that has these levels: the one picked on the button, or the remembered one."""
-        choices = levels + (ThinkButton.OFF,) if can_off else levels
-        for level in (self.think_button.level(), self.preferences.get("thinking_level")):
-            if level in choices: return level
-        return "medium" if "medium" in levels else levels[len(levels) // 2]
-
-    def _update_think_button(self):
-        model = self.active_model
-        supported, levels, can_off = self._thinking_info(model) if model else (False, (), False)
-        if not model: enabled, tip = False, "Thinking mode, for models that support it. Load a model first."
-        elif backend_kind(model) == "trance": enabled, tip = False, "Trance models do not have a thinking mode."
-        elif levels: enabled, tip = True, "Choose how much this model thinks before it answers. The reasoning is shown in a fold above the reply."
-        elif supported: enabled, tip = True, "Let the model think before it answers. The reasoning is shown in a fold above the reply."
-        else: enabled, tip = False, "This model does not have a thinking mode."
-        self.think_button.blockSignals(True)                      # picking a model is not the person changing a setting
-        if levels and enabled: self.think_button.set_levels(levels, self._chosen_thinking_level(levels, can_off), can_off)   # reads "Think: Medium" and so on
-        elif self.think_button.has_levels():                      # back to a plain toggle: it shows the person's own on/off choice again
-            self.think_button.set_levels(()); self.think_button.setChecked(self.preferences.get("thinking", False) is True)
-        self.think_button.blockSignals(False)
-        self.think_button.setEnabled(enabled); self.think_button.setToolTip(tip)
-        if hasattr(self,"think_combo"): self._sync_thinking_combo()
-
     def _apply_max_tokens(self, kind, maximum):
         """Show the remembered limit for this kind of model without overwriting the other kind's value."""
         self.max_tokens.blockSignals(True)
         self.max_tokens.setMaximum(maximum); self._max_kind = kind
         self.max_tokens.setValue(min(self._max_values[kind], maximum))
         self.max_tokens.blockSignals(False)
-
-    def _refresh_runs(self):
-        self.run_list.blockSignals(True); self.run_list.clear()
-        colors = {"running": C["accent"], "complete": C["accent_2"], "stopped": C["text_muted"], "failed": C["danger"], "unknown": C["text_disabled"]}
-        words = {"running": "running", "complete": "done", "stopped": "stopped", "failed": "failed", "unknown": "unknown"}
-        runs = recent_runs()
-        for run in runs:
-            name = friendly(run["model"]) if run["model"] else run["dir"].name
-            item = QListWidgetItem(dot_icon(colors[run["state"]]), f"{name}  \u00b7  {words[run['state']]}")
-            item.setData(Qt.ItemDataRole.UserRole, str(run["dir"])); item.setToolTip(str(run["dir"])); self.run_list.addItem(item)
-            if self.training_dir and run["dir"] == self.training_dir: self.run_list.setCurrentItem(item)
-        self.run_list.blockSignals(False)
-        self.run_list.setVisible(bool(runs)); self.run_empty.setVisible(not runs)
-
-    def _open_run(self, item):
-        directory = Path(item.data(Qt.ItemDataRole.UserRole))
-        if directory != self.training_dir:
-            if self.training_active:
-                self.train_message.setText("A training run is active. Stop it before opening an earlier run.")
-                self._show_page(2); return
-            self._attach_training(directory)
-        self._show_page(2)
 
     @staticmethod
     def _apply_stylesheet(name):
@@ -1986,12 +1248,16 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
 
     def _restyle(self):
         """Colors baked into rendered HTML, icons and painted widgets need a nudge after a theme change."""
-        for view in (self.transcript, *self.compare_views): view.restyle()
+        for view in (self.transcript, *vars(self).get("compare_views", [])): view.restyle()
         self.search_icon.setIcon(sidebar_icon("search"))
         self.new_folder_button.setIcon(sidebar_icon("new_folder"))
         self.send_button.restyle()
-        self.chart_legend.setText(self._legend_html()); self.chart.update()
-        self._refresh_runs(); self.documentation.restyle(); self._update_status()
+        if "chart" in vars(self):
+            self.chart_legend.setText(self._legend_html())
+            self.chart.update()
+        if "documentation" in vars(self): self.documentation.restyle()
+        self._refresh_runs()
+        self._update_status()
         self.model_button.update(); self.model_picker.list.viewport().update()
 
     @staticmethod
@@ -2158,8 +1424,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         enabled = not busy and not self.training_active
         generating = busy and self.operation=="chat"
         self.send_button.set_mode("stop" if generating else "send")      # one button: Stop while a reply is written, Send otherwise
-        self.send_button.setEnabled(generating or enabled); self.compare_run.setEnabled(enabled)
-        self.compare_stop.setEnabled(busy and self.operation=="compare")
+        self.send_button.setEnabled(generating or enabled)
         if not busy and self.operation != "chat": self.reply_chat = None
         locked = self._navigation_locked()
         for widget in (self.new_chat_button,self.temporary_chat_button): widget.setEnabled(not locked)     # other chats can be opened while a reply is written; the search box and each ⋯ menu stay live too
@@ -2167,9 +1432,8 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         self.composer.setReadOnly(self.training_active)       # typing ahead is fine while a reply is written or a model loads; sending waits (see _send_chat)
         self._refresh_reply_marks()
         self.model_button.setEnabled(enabled or bool(self._loading_model))       # a loading model can still be cancelled from the picker it opens
-        for widget in (self.compare_a,self.compare_b,self.compare_prompt):
-            widget.setEnabled(enabled)
-        self.train_start.setEnabled(not busy and not self.training_active)
+        if "compare_run" in vars(self): self._sync_compare_state()
+        if "train_start" in vars(self): self.train_start.setEnabled(enabled)
         self._update_eject(); self._update_status(); self._refresh_model_ui(); self._update_apply_state()
 
     def _generation_settings(self, model, base=None, *, preview=False):
@@ -2334,8 +1598,8 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         del messages[asked + 1:]                                                       # the reply being replaced, if there is one
         reply = self._new_reply(model, settings, plan)
         messages.append(reply)
-        self._collect_media()                                                          # the audio of the reply that was thrown away
         self._run_reply(model, settings)
+        self._collect_media()  # the replaced clip is unreferenced only after saving the new reply
 
     def _start_compare(self):
         if self.engine.busy or self._busy or self.training_active: return
@@ -2480,130 +1744,51 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
             try: atomic_json(Path(path),self.comparison)
             except OSError as error: self.statusBar().showMessage(str(error))
 
-    def _browse_config(self):
-        path,_=QFileDialog.getOpenFileName(self,"Select training config",str(storage.ROOT/"Configs"),"JSON (*.json)")
-        if path:
-            index=self.config_combo.findData(path)
-            if index<0: self.config_combo.addItem(Path(path).name,path); index=self.config_combo.count()-1
-            self.config_combo.setCurrentIndex(index)
-
-    def _use_saved_config(self,path,*,show=True):
-        index=self.config_combo.findData(path)
-        if index<0:self.config_combo.addItem(Path(path).name,path);index=self.config_combo.count()-1
-        if show:
-            self.config_combo.setCurrentIndex(index);self._load_config();self._show_page(2)
-
-    def _load_config(self):
-        path=self.config_combo.currentData()
-        if not path: return
-        try: self.config_editor.setPlainText(Path(path).read_text())
-        except OSError as error: self.config_hint.setText(str(error))
-
-    def _toggle_json(self, on=False):
-        self.config_editor.setVisible(on); self.json_note.setVisible(on)
-        self.json_toggle.setText("Edit JSON \u25be" if on else "Edit JSON \u25b8")
-        self._left_layout.setStretch(self._left_spacer, 0 if on else 1)
-
-    def _validate_editor(self):
-        """Update the summary card; the tiles still show when only data/output checks fail."""
-        try: config = validate_config(json.loads(self.config_editor.toPlainText()), check_output=False, check_files=False)
-        except (ValueError, OSError) as error: self._show_summary(None, f"Not a valid configuration: {error}"); return
-        try: validate_config(config); problem = ""
-        except (ValueError, OSError) as error: problem = str(error)
-        self._show_summary(config, problem)
-
-    def _show_summary(self, config, problem):
-        values = {key: ("\u2013", default) for key, default in (("params","Parameters"),("weights","FP32 weights"),("shape","Layers \u00d7 width"),("context","Token context"),("steps","Steps"),("lr","Learning rate"))}
-        if config:
-            count = parameter_count(config)
-            values = {"params": (f"{count/1e6:.1f}M", "Parameters"), "weights": (f"{count*4/1048576:,.0f} MiB", "FP32 weights"),
-                      "shape": (f"{config['layers']} \u00d7 {config['embedding_dim']}", f"Layers \u00d7 width \u00b7 {config['attention_heads']} heads"),
-                      "context": (f"{config['context_length']:,}", f"Token context \u00b7 vocab {config['vocab_size']:,}"),
-                      "steps": (f"{config['training_steps']:,}", f"Steps \u00b7 batch {config['batch_size']}"),
-                      "lr": (f"{config['learning_rate']:g}", f"Learning rate \u00b7 clip {config['gradient_clip']:g}")}
-        for key, (value, caption) in values.items():
-            self.summary_tiles[key][0].setText(value); self.summary_tiles[key][1].setText(caption)
-        self.config_hint.setText(problem or "Ready to train: data files found.")
-        self.config_hint.setProperty("bad", bool(problem)); self._repolish(self.config_hint)
-        self.config_output.setText(f"Output: {config['output_model']}" if config else "")
-
     def _start_training(self):
         if self.engine.busy: self.train_message.setText("Stop generation before starting training."); return
         try:
             config=validate_config(json.loads(self.config_editor.toPlainText()))
-            self.engine.release(); directory=launch_training(config)
-            self._attach_training(directory)
-            self.train_message.setText("Training continues if you close this window. Stop & save checkpoint ends the run safely.")
+            def launch():
+                self._set_busy(False)
+                try:
+                    self._attach_training(launch_training(config))
+                    self.train_message.setText("Training continues if you close this window. Stop & save checkpoint ends the run safely.")
+                except (ValueError, OSError, RuntimeError) as error:
+                    self.train_message.setText(str(error))
+            self._set_busy(True)
+            self.engine.release(after=launch)
         except (ValueError,OSError,RuntimeError) as error: self.train_message.setText(str(error))
 
     def _attach_training(self,directory):
-        self.training_dir=directory; self.tail=EventTail(directory); self.chart.clear(); self.train_log.clear()
-        self.progress.setValue(0); self.training_base_step=0; self._poll_training(); self._refresh_runs()
+        self.training_dir = directory
+        self.tail = EventTail(directory)
+        self.training_base_step = 0
+        if "chart" in vars(self):
+            self.chart.clear()
+            self.train_log.clear()
+            self.progress.setValue(0)
+        self._poll_training()
+        self._refresh_runs()
 
     def _poll_training(self):
+        if self._closing: return
         if not self.training_dir:
             directory=latest_run()
             if directory: self._attach_training(directory)
             return
         try:
-            for event in self.tail.read():
-                kind=event.get("event")
-                if kind=="training_started": self.training_base_step=event.get("step",0)
-                elif kind=="stage": self.train_metrics.setText(event["stage"]); self.train_log.appendPlainText(event["stage"])
-                elif kind=="progress":
-                    self.chart.add(event); step=event["step"]; end=event["end_step"]; elapsed=event.get("elapsed_seconds",0)
-                    completed=max(0,step-self.training_base_step); total=max(1,end-self.training_base_step)
-                    self.progress.setValue(int(1000*completed/total))
-                    eta=(end-step)*elapsed/completed if completed else 0
-                    remaining="~"+duration(eta) if completed>=25 else "estimating…"
-                    text=f"Step {step:,} / {end:,} · elapsed {duration(elapsed)} · remaining {remaining}"
-                    self.train_metrics.setText(text)
-                    if event.get("valid_loss") is not None: self.train_log.appendPlainText(f"Step {step:,}: train {event['train_loss']:.4f} · validation {event['valid_loss']:.4f}")
-                elif kind in ("checkpoint","stopped","complete"):
-                    self.train_log.appendPlainText(f"{kind.capitalize()} · step {event.get('step',0):,}\n{event.get('path','')}")
-                elif kind=="log": self.train_log.appendPlainText(event.get("message",""))
             status=read_json(self.training_dir/"status.json",{})
             active=run_alive(status)
-            checkpoint_exists=bool(status.get("checkpoint")) and (storage.ROOT/status["checkpoint"]).is_file()
-            if status.get("status") in ("starting","running") and not active:
-                self.train_message.setText("The training supervisor is no longer running. Check the run folder for logs and saved checkpoints.")
-            elif status.get("status")=="failed": self.train_message.setText("Training failed. " + status.get("error","See the log and run folder for details."))
-            elif status.get("status")=="stopped":
-                self.train_message.setText("Stopped safely. The saved optimizer checkpoint can be resumed." if checkpoint_exists else
-                                           "Stopped, but its saved checkpoint is gone, so this run cannot be resumed.")
-            elif status.get("status")=="complete": self.train_message.setText("Training complete. Refresh the model list to chat with the saved model.")
             if active != self.training_active:
                 self.training_active=active; self._set_busy(self.engine.busy or self.flow.waiting)
                 if not active: self.refresh_models()
                 self._refresh_runs()
-            self.train_stop.setEnabled(active and not (self.training_dir/"stop.request").exists())
-            self.resume_button.setEnabled(not active and status.get("status")=="stopped" and checkpoint_exists)
+            if "chart" in vars(self):
+                self._render_training(status, active)
             self._update_status()
-        except (ValueError,OSError) as error: self.train_message.setText(str(error))
-
-    def _stop_training(self):
-        if not self.training_dir: return
-        try:
-            stop_training(self.training_dir); self.train_message.setText("Stop requested. Waiting for the current step and checkpoint save…"); self.train_stop.setEnabled(False)
-        except (ValueError,OSError) as error: self.train_message.setText(str(error))
-
-    def _resume_training(self):
-        try:
-            status=read_json(self.training_dir/"status.json",{}); config=read_json(self.training_dir/"config.json")
-            # Interrupted checkpoints are replaced on each subsequent stop.
-            # Read the immutable run target, not the current contents of the
-            # original resume file, to preserve the total budget after multiple stops.
-            remaining=status["end_step"]-status["step"]
-            if remaining<=0: raise ValueError("The configured step budget is already complete")
-            checkpoint=model_info(storage.ROOT/status["checkpoint"])
-            config.update(resume_model=str(storage.ROOT/status["checkpoint"]),training_steps=remaining,vocab_size=checkpoint["vocab_size"])
-            self.config_editor.setPlainText(json.dumps(config,indent=2))
-            self.train_message.setText(f"Resume configuration prepared with {remaining:,} remaining steps. Click Start training to resume.")
-        except (ValueError,OSError,KeyError) as error: self.train_message.setText(str(error))
-
-    def _open_run_folder(self):
-        directory=self.training_dir or storage.TRAINING
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
+        except (ValueError, OSError, KeyError) as error:
+            if "train_message" in vars(self): self.train_message.setText(str(error))
+            else: self.statusBar().showMessage(str(error))
 
     # ---- downloads ---------------------------------------------------------------------------------------------------
 
@@ -2618,7 +1803,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         else: self.find_models_page.cancel_download(record_id)
 
     def _downloads_running(self) -> bool:
-        return self.find_models_page.downloading() or self.runtimes.installing
+        return ("find_models_page" in vars(self) and self.find_models_page.downloading()) or self.runtimes.installing
 
     def _training_running(self) -> bool:
         return any(run_alive(read_json(path, {})) for path in (storage.TRAINING / "runs").glob("*/status.json"))
@@ -2677,9 +1862,12 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
         if not self._close_confirmed and self._downloads_running():
             event.ignore(); self.close_prompt.ask(self.downloads_page.active()); return    # closing would stop them: ask first
         self._closing=True
+        self.timer.stop()
+        self.jobs.close()
         self.search_index.close()
         self.updater.shutdown()
-        self.downloads_page.pause_active("Stopped when the app closed. Resume continues from where it left off.")
+        if "downloads_page" in vars(self):
+            self.downloads_page.pause_active("Stopped when the app closed. Resume continues from where it left off.")
         self._close_confirmed = False
         self.flow.end()
         if self.operation:
@@ -2687,7 +1875,8 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, QMainWindow):
             if message is not None: message.update(status="cancelled",note="Stopped when the application closed")
             if self.operation=="compare": self._save_comparison()
             if self.operation=="chat": self._save_chats(self.reply_chat)
-        self.find_models_page.shutdown(); self.engine.close(); self.runtimes.close(); self._save_chats()
+        if "find_models_page" in vars(self): self.find_models_page.shutdown()
+        self.engine.close(); self.runtimes.close(); self._save_chats()
         self._save_preferences()
         event.accept()
 

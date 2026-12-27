@@ -129,6 +129,7 @@ class ModelPicker(ModalOverlay):
         self.browse_button = QPushButton("Browse\u2026"); self.browse_button.setToolTip("Add a model file from anywhere on this computer")
         self.refresh_button = QPushButton("\u21bb  Refresh list"); self.refresh_button.setToolTip("Look for newly added or newly trained models")
         self.eject_button = QPushButton("Eject"); self.eject_button.setToolTip("Unload the loaded model and free its memory")
+        self.eject_button.setEnabled(False)
         for b in (self.browse_button, self.refresh_button, self.eject_button):
             b.setProperty("compact", True); b.setCursor(Qt.CursorShape.PointingHandCursor)
         self.browse_button.clicked.connect(self._browse)
@@ -146,13 +147,16 @@ class ModelPicker(ModalOverlay):
         self._can_eject, self._loading = can_eject, loading
         self._sync_state()
 
+    def set_eject_state(self, can_eject: bool, loading: bool):
+        self.eject_button.setText("Cancel loading" if loading else "Eject")
+        self.eject_button.setToolTip("Stop loading this model" if loading else "Unload the loaded model and free its memory")
+        self.eject_button.setEnabled(loading or can_eject)
+
     def _sync_state(self):
         """Draw the card for the current mode and the last state it was given (what is loaded, whether a load is running)."""
         default = self._mode == "default"
         loading = self._loading and not default      # choosing the launch default has nothing to do with the model that is loading
-        self.eject_button.setText("Cancel loading" if self._loading else "Eject")
-        self.eject_button.setToolTip("Stop loading this model" if self._loading else "Unload the loaded model and free its memory")
-        self.eject_button.setEnabled(self._loading or (bool(self._loaded) and self._can_eject))
+        self.set_eject_state(self._can_eject and bool(self._loaded), self._loading)
         self.eject_button.setVisible(not default)                # there is nothing to eject while choosing a default
         self.subtitle.setVisible(default)
         self.list.setEnabled(not loading); self.search.setEnabled(not loading)

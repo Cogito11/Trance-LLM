@@ -4,7 +4,7 @@ Finding and downloading new ones is the Find models page, in find_models.py.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt, QUrl, Signal
+from PySide6.QtCore import QPoint, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
 
@@ -18,17 +18,6 @@ def _compact(button: QPushButton, object_name: str | None = None) -> QPushButton
     if object_name: button.setObjectName(object_name)
     return button
 
-
-def _clear(layout):
-    while layout.count():
-        item = layout.takeAt(0)
-        if item.widget(): item.widget().deleteLater()
-        elif item.layout(): _clear(item.layout())
-
-
-# =====================================================================================================================
-# My models
-# =====================================================================================================================
 
 class ModelRow(QFrame):
     """One model: its name and format, size and where it lives, with the full details one click away."""
@@ -61,17 +50,19 @@ class ModelRow(QFrame):
         self.more_button.setToolTip("More: show the folder, remove from the list, delete"); self.more_button.setAccessibleName(f"More actions for {rec['title']}")
         for b in (self.load_button, self.details_button, self.more_button): top.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
         box.addLayout(top)
-        self.details = QWidget(); self.details.setStyleSheet("background: transparent;"); grid = QGridLayout(self.details); grid.setContentsMargins(0, 4, 0, 0); grid.setHorizontalSpacing(18); grid.setVerticalSpacing(5)
-        for row, (name, value) in enumerate(rec["facts"]):
-            key = QLabel(name); key.setObjectName("muted"); val = QLabel(value); val.setWordWrap(True)
-            val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            grid.addWidget(key, row, 0, Qt.AlignmentFlag.AlignTop); grid.addWidget(val, row, 1)
-        grid.setColumnStretch(1, 1); grid.setColumnMinimumWidth(0, 130)
+        self.details = QWidget(); self.details.setStyleSheet("background: transparent;")
         self.details.setVisible(False); box.addWidget(self.details)
         self.details_button.toggled.connect(self._toggle_details)
         self.load_button.clicked.connect(lambda: self.load_requested.emit(rec["path"]))
         self.more_button.clicked.connect(self._open_menu)
         self.loaded = loaded
+
+    def set_loaded(self, loaded):
+        if self.loaded != loaded:
+            self.loaded = loaded
+            self.loaded_badge.setVisible(loaded)
+            self.load_button.setEnabled(not loaded)
+            self.load_button.setText("Loaded" if loaded else "Load")
 
     def _open_menu(self):
         menu = QMenu(self); round_popup(menu); menu.setToolTipsVisible(True)
@@ -88,7 +79,16 @@ class ModelRow(QFrame):
         elif remove and action == remove: self.remove_requested.emit(self.rec["path"])
         elif action == delete: self.delete_requested.emit(self.rec["path"])
 
+    def _build_details(self):
+        grid = QGridLayout(self.details); grid.setContentsMargins(0, 4, 0, 0); grid.setHorizontalSpacing(18); grid.setVerticalSpacing(5)
+        for row, (name, value) in enumerate(self.rec["facts"]):
+            key = QLabel(name); key.setObjectName("muted"); val = QLabel(value); val.setWordWrap(True)
+            val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            grid.addWidget(key, row, 0, Qt.AlignmentFlag.AlignTop); grid.addWidget(val, row, 1)
+        grid.setColumnStretch(1, 1); grid.setColumnMinimumWidth(0, 130)
+
     def _toggle_details(self, shown: bool):
+        if shown and self.details.layout() is None: self._build_details()
         self.details.setVisible(shown); self.details_button.setText("Hide details" if shown else "Details")
 
 
@@ -116,24 +116,69 @@ class MyModelsPage(QWidget):
         layout.addStretch(1)
         self.find_button.clicked.connect(self.find_requested); self.add_button.clicked.connect(self.add_requested)
         self.refresh_button.clicked.connect(self.refresh_requested)
+        self._by_path = {}
+        self._batch = QTimer(self)
+        self._batch.setSingleShot(True)
+        self._batch.timeout.connect(self._add_rows)
+        self._records = None
         self.set_models([], "")
 
     def set_models(self, records: list[dict], loaded: str):
         """Show these display records (see library.record); ``loaded`` is the path of the model in memory, if any."""
-        _clear(self.rows)
+        self._loaded = loaded
+        if self._records == records:
+            for path, row in self._by_path.items():
+                row.set_loaded(path == loaded)
+            return
+        self._batch.stop()
+        self._records = records
+        by_path = {r["path"]: r for r in records}
+        while self.rows.count():
+            widget = self.rows.takeAt(0).widget()
+            widget.hide()
+            if not isinstance(widget, ModelRow):
+                widget.deleteLater()
+        for path, row in list(self._by_path.items()):
+            if row.rec != by_path.get(path):
+                del self._by_path[path]
+                row.hide()
+                row.deleteLater()
         total = sum(r["size"] for r in records)
         self.summary_badge.setText(f"{len(records)} model{'s' if len(records) != 1 else ''}  \u00b7  {format_size(total)} on disk")
         self.summary_badge.setVisible(bool(records))
         self.intro.setText("" if records else "No models found yet. Use Find models to download one, or add a model file you already have.")
         self.intro.setVisible(not records)
+        self._queue = []
         for heading, kind in (("TRANCE MODELS", "trance"), ("GGUF MODELS", "gguf")):
             group = sorted((r for r in records if r["kind"] == kind), key=lambda r: r["title"].lower())
-            if not group: continue
-            label = QLabel(heading); label.setObjectName("eyebrow"); self.rows.addWidget(label)
-            for rec in group:
-                row = ModelRow(rec, rec["path"] == loaded)
+            if group:
+                self._queue.append(heading)
+                self._queue.extend(group)
+        self._queue.reverse()
+        self._add_rows()
+
+    def _add_rows(self):
+        """Yield to Qt between batches of new widgets. Reusing a row costs very little."""
+        remaining = 16
+        while self._queue and remaining:
+            rec = self._queue.pop()
+            if isinstance(rec, str):
+                label = QLabel(rec)
+                label.setObjectName("eyebrow")
+                self.rows.addWidget(label)
+                continue
+            path = rec["path"]
+            row = self._by_path.get(path)
+            if row is None:
+                remaining -= 1
+                row = self._by_path[path] = ModelRow(rec, path == self._loaded)
                 row.load_requested.connect(self.load_requested)
                 row.delete_requested.connect(self.delete_requested)
                 row.remove_requested.connect(self.remove_requested)
                 row.folder_requested.connect(lambda folder: QDesktopServices.openUrl(QUrl.fromLocalFile(folder)))
-                self.rows.addWidget(row)
+            else:
+                row.set_loaded(path == self._loaded)
+            self.rows.addWidget(row)
+            row.show()
+        if self._queue:
+            self._batch.start(1)

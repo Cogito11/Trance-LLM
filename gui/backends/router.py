@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Signal, QProcess, QTimer
 
 from .. import capabilities
 from ..engine import EngineClient
@@ -35,6 +35,7 @@ class BackendRouter(QObject):
         self.trance = EngineClient(self, binary=binary)
         self.llama = LlamaServerBackend(resolver, self)
         self._active = self.trance
+        self._handoff = None
         self.loaded_model = ""          # path of the model currently held in memory, or ""
         self.capabilities = dict(capabilities.TEXT_ONLY)      # what the loaded model can do (see gui.capabilities)
         self._loaded_backend = None
@@ -63,46 +64,94 @@ class BackendRouter(QObject):
 
     @property
     def busy(self) -> bool:
-        return any(b.busy for b in self.backends)
+        return self._handoff is not None or any(b.busy for b in self.backends)
 
-    def _claim(self, model: str):
-        """Make `model`'s backend the only one holding memory, and forget a model that is about to be replaced."""
+    def _release_then(self, backend, continuation):
+        """Let Qt deliver process exit before another engine can claim GPU memory."""
+        proc = backend.process
+        if proc is None or proc.state() == QProcess.ProcessState.NotRunning:
+            backend.release()
+            continuation()
+            return
+        self._handoff = continuation
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(proc.kill)
+
+        def stopped(*_):
+            proc.finished.disconnect(stopped)
+            timer.stop()
+            timer.deleteLater()
+            resume, self._handoff = self._handoff, None
+            if resume is not None:
+                try:
+                    backend.release()
+                    resume()
+                except (OSError, RuntimeError) as exc:
+                    self.failed.emit(str(exc))
+
+        proc.finished.connect(stopped)
+        if backend is self.trance:
+            proc.kill()
+        else:
+            timer.start(2500)
+            proc.terminate()
+
+    def _claim(self, model, start, *, force=False):
+        if self.busy:
+            raise RuntimeError("The engine is already working")
         chosen = self.llama if backend_kind(model) == "gguf" else self.trance
-        for other in self.backends:           # only one backend may hold the GPU at a time
-            if other is not chosen:
-                self._clear_loaded(other)
-                other.release()
-        if self.loaded_model and self.loaded_model != str(Path(model).resolve()):
-            self._clear_loaded()              # one model at a time: the old one is unloaded, even if the new one then fails
+        other = self.trance if chosen is self.llama else self.llama
+        replacing = force or self.loaded_model != str(Path(model).resolve())
+        if replacing or self._loaded_backend is other:
+            self._clear_loaded()
         self._active = chosen
-        return chosen
+
+        def ready():
+            # Native loads reuse the process. llama.cpp uses a new process per model.
+            if chosen is self.llama and chosen.running and replacing:
+                self._release_then(chosen, lambda: start(chosen))
+            else:
+                start(chosen)
+
+        self._release_then(other, ready)
 
     def load(self, model: str, *, force: bool = False):
-        """Load a model now, replacing whatever is loaded; `loaded` fires when it is ready, `failed` if it cannot be.
-        `force` loads it again even if it is already in memory (a llama.cpp model started with a different context size)."""
-        if self.busy:
-            raise RuntimeError("The engine is already working")
-        chosen = self._claim(model)
-        if force and chosen is self.llama: self._clear_loaded(self.llama)      # the old server is about to be replaced; do not keep calling it loaded
-        if chosen is self.llama: chosen.load(model, force=force)
-        else: chosen.load(model)
+        def start(chosen):
+            if chosen is self.llama:
+                chosen.load(model, force=force)
+            else:
+                chosen.load(model)
+        self._claim(model, start, force=force)
 
     def generate(self, model: str, messages: list[dict], settings: dict):
-        if self.busy:
-            raise RuntimeError("The engine is already working")
-        chosen = self._claim(model)
-        if chosen is self.trance: settings = {k: v for k, v in settings.items() if k not in GGUF_ONLY_SETTINGS}   # the native engine takes every field literally
-        chosen.generate(model, messages, settings)
+        def start(chosen):
+            options = settings
+            if chosen is self.trance:
+                options = {k: v for k, v in settings.items() if k not in GGUF_ONLY_SETTINGS}
+            chosen.generate(model, messages, options)
+        self._claim(model, start)
 
     def cancel(self):
-        self._active.cancel()
+        if self._handoff is not None:
+            self._handoff = lambda: self.finished.emit({"reason": "cancelled", "generated_tokens": 0, "elapsed_seconds": 0})
+        elif self._active is self.llama:
+            self.llama.cancel_loading()
+        else:
+            self._active.cancel()
 
-    def release(self):
-        """Free all GPU memory (before training); callers must be idle."""
+    def release(self, after=None):
+        """GUI callers provide a continuation. Synchronous callers require all processes gone on return."""
         if self.busy:
             raise RuntimeError("Stop generation before starting training")
-        for backend in self.backends: backend.release()
         self._clear_loaded()
+        if after is None:
+            for backend in self.backends:
+                backend.release()
+        else:
+            self._release_then(self.trance, lambda: self._release_then(self.llama, after))
 
     def close(self):
-        for backend in self.backends: backend.close()
+        self._handoff = None
+        for backend in self.backends:
+            backend.close()

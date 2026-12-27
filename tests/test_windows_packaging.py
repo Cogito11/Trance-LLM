@@ -193,6 +193,7 @@ class WorkflowTests(unittest.TestCase):
         include = {e["platform"]: e for e in self.build["jobs"]["build"]["strategy"]["matrix"]["include"]}
         self.assertEqual(sorted(include), ["linux-x86_64", "windows-x86_64"])
         self.assertEqual((include["windows-x86_64"]["os"], include["windows-x86_64"]["output_name"]), ("windows-2022", "trance.exe"))
+        self.assertEqual(self.steps["Upload build artifact"]["with"]["retention-days"], 1)
         self.assertEqual(self.steps["Upload build artifact"]["with"]["name"], "trance-${{ matrix.platform }}")
 
     def test_windows_builds_and_verifies_the_desktop_app_before_packaging_just_as_linux_does(self):

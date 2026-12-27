@@ -1,8 +1,7 @@
 """A guess at how much memory a model will take once it is loaded. No Qt here.
 
 A GGUF model needs its weights, a cache that grows with the context window, llama.cpp's working buffers and, for a model
-that sees or speaks, the projector beside it. The Trance engine keeps each weight four times over (it can train) plus its
-own buffers. These are estimates for a hint, never a gate: nothing is refused because of them.
+that sees or speaks, the projector beside it. The native engine keeps weights, layer KV data and one chunk of scratch buffers. These are estimates for a hint, never a gate: nothing is refused because of them.
 """
 from __future__ import annotations
 
@@ -44,10 +43,10 @@ def gguf_bytes(info: dict, context: int, *, files_size=_files_size) -> int:
 def trance_bytes(info: dict) -> int:
     ctx, width, layers = info.get("context_length", 0), info.get("width", 0), info.get("layers", 0)
     heads, ff, vocab = info.get("heads", 0), info.get("feed_forward_dim", 0), info.get("vocab_size", 0)
-    weights = 4 * info.get("parameters", 0) * 4                     # weight, gradient and both optimizer moments
-    rows, per_layer = ctx, ctx * width
-    cache = 4 * (per_layer * (11 * layers + 8) + rows * ff * (2 * layers + 2) + layers * heads * ctx * ctx + 2 * rows * vocab)
-    return weights + cache + RUNTIME
+    rows = min(ctx, 128)  # native/inference.cuh, inference_cache
+    kv = 2 * layers * ctx * width
+    scratch = rows * (heads * ctx + 8 * width + 2 * ff + 3) + vocab
+    return 4 * (info.get("parameters", 0) + kv + scratch) + RUNTIME
 
 
 def estimate(info: dict, context: int = 0, *, files_size=_files_size) -> int:
@@ -69,11 +68,6 @@ def fits(need: int, *, gpu_only: bool = False) -> tuple[str, str]:
 def rounded(size: int) -> str:
     """An estimate's size without digits it cannot promise: "560 MB", "5.9 GB"."""
     return format_size(size) if size >= 995 * MB else f"{round(size / MB, -1):.0f} MB"
-
-
-def short(info: dict, context: int = 0) -> str:
-    """"~6.4 GB memory", with a warning when this computer looks short of it."""
-    return _describe(info, estimate(info, context))
 
 
 def _describe(info, need):

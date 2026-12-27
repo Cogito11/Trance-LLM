@@ -59,17 +59,23 @@ def pick_projector(model_name: str, candidates: list[str]) -> str | None:
     return min(sorted(named), key=rank)
 
 
-def find_projector(model: str | Path) -> Path | None:
+def find_projector(model: str | Path, *, directories=None) -> Path | None:
     """The multimodal projector that belongs to a GGUF model on disk, or None (see ``pick_projector``).
 
     Pass the path the model is *listed* by: in the Hugging Face cache the real file is a blob in another folder, and
     the projector sits beside the link.
     """
     path = Path(model)
-    try: found = {p.name: p for p in path.parent.iterdir() if p.suffix.lower() == ".gguf" and helper_kind(p) == "projector" and p.is_file()}
-    except OSError: return None
-    chosen = pick_projector(path.name, sorted(found))
-    return found[chosen] if chosen else None
+    if directories is None:
+        directories = {}
+    if path.parent not in directories:
+        try:
+            directories[path.parent] = sorted(p.name for p in path.parent.iterdir()
+                if p.suffix.lower() == ".gguf" and helper_kind(p) == "projector" and p.is_file())
+        except OSError:
+            directories[path.parent] = []
+    chosen = pick_projector(path.name, directories[path.parent])
+    return path.parent / chosen if chosen else None
 
 
 def speech_hint(*names: str) -> bool:

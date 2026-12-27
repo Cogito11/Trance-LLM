@@ -14,7 +14,7 @@ from .update_card import UpdateCard
 from .home_ui import StorageCard
 from . import storage
 from .version import install_format, system_description
-from .widgets import DropdownButton, NoWheelComboBox, ShrinkableLabel, discard
+from .widgets import DropdownButton, ShrinkableLabel, discard
 
 
 class ThemePreview(QWidget):

@@ -63,7 +63,7 @@ static void engine_generate(Model *m, const Config *c, Cache *z, const Tokenizer
     std::vector<int> history;
     for(size_t i=0;i<encoded.n;i++) history.push_back(encoded.x[i]);
     free(encoded.x); free(encoded.mask);
-    std::vector<int> work(c->ctx,EOT);
+    std::vector<Candidate> candidates;
     std::vector<float> logits(c->vocab);
     RNG rng={(uint64_t)(seed ? seed : 1)};
     tj::Value start=engine_event("generation_started",id);
@@ -74,11 +74,10 @@ static void engine_generate(Model *m, const Config *c, Cache *z, const Tokenizer
     for(int pos=0;pos<max;pos++) {
         if(g_cancel_generation) { reason="cancelled"; break; }
         int use=(int)history.size();
-        for(int i=0;i<c->ctx;i++) work[i]=i<use ? history[i] : EOT;
-        forward(m,c,z,work.data(),1);
-        CUDA_CHECK(cudaMemcpy(logits.data(),z->logits+(size_t)(use-1)*c->vocab,
+        decode(m,c,z,history.data(),pos ? use-1 : 0,use);
+        CUDA_CHECK(cudaMemcpy(logits.data(),z->logits,
                              (size_t)c->vocab*sizeof(float),cudaMemcpyDeviceToHost));
-        int token=sample_token(logits.data(),c->vocab,(float)temp,topk,(float)topp,&rng);
+        int token=sample_token(logits.data(),c->vocab,(float)temp,topk,(float)topp,&rng,candidates);
         if(IS_SPECIAL(token)) { reason="end_of_turn"; break; }
         history.push_back(token); produced++;
         // A BPE token can contain only part of a UTF-8 character. Transport
@@ -135,7 +134,7 @@ static void engine_loop() {
                 if(m.tok.w) { cache_free(&z); model_free(&m); }
                 defaults(&c); c.batch=1;
                 if(!load_model(path.c_str(),&m,&c,&step)) throw std::runtime_error("Cannot load model");
-                tok=next_tok; z=cache_new(&c);
+                tok=next_tok; z=inference_cache(&c);
                 tj::Value loaded=engine_event("loaded",id);
                 loaded.object["model"]=path; loaded.object["parameters"]=(double)parameter_count(&m);
                 loaded.object["step"]=(double)step; loaded.object["context_length"]=c.ctx;

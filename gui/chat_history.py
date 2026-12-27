@@ -5,6 +5,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from .chat_store import ChatStore
+from .media import message_files
 
 
 class ChatHistory:
@@ -70,6 +71,12 @@ class ChatHistory:
         for chat in self.chats:
             if "messages" not in chat:
                 yield from self.store.summaries[chat["id"]]["files"]
+
+    def saved_media(self):
+        """Check authoritative references, including the last durable version of a failed edit."""
+        for key, path in self.store.paths.items():
+            for message in self.store.read_chat(key, path)["messages"]:
+                yield from message_files(message)
 
     def save(self, chat, protected=()):
         if chat.get("temporary") or chat.get("messages") == []:

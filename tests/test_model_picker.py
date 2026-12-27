@@ -162,6 +162,37 @@ class OneModelAtATimeTests(AppCase):
     def holders(self):
         return count_processes("[f]ake_engine.py engine") + count_processes("[f]ake_llama_server.py")
 
+    def test_async_release_resumes_only_after_the_process_exits(self):
+        for path in (self.t1, self.g1):
+            self.load(path)
+            released = []
+            self.router.release(after=lambda: released.append(self.holders()))
+            self.assertTrue(self.router.busy)
+            self.assertEqual(released, [])
+            self.assertTrue(pump(self.app, lambda: not self.router.busy))
+            self.assertEqual(released, [0])
+
+    def test_cancel_during_handoff_does_not_start_the_replacement(self):
+        self.load(self.g1)
+        rec = Recorder(self.router, "finished")
+        with patch.object(self.router.trance, "load") as load:
+            self.router.load(self.t1)
+            self.router.cancel()
+            self.assertTrue(pump(self.app, lambda: not self.router.busy))
+            load.assert_not_called()
+        self.assertEqual(rec.events[-1][1]["reason"], "cancelled")
+        self.assertEqual(self.holders(), 0)
+
+    def test_cancel_while_the_server_starts_allows_the_next_load(self):
+        rec = Recorder(self.router, "finished")
+        self.router.load(self.g1)
+        self.assertTrue(pump(self.app, lambda: self.router.llama.process.state().name == "Running"))
+        self.router.cancel()
+        self.assertTrue(pump(self.app, lambda: not self.router.busy))
+        self.assertEqual(rec.events[-1][1]["reason"], "cancelled")
+        self.load(self.g2)
+        self.assertEqual(self.router.loaded_model, self.g2)
+
     def test_every_swap_leaves_exactly_one_model_in_memory(self):
         self.assertEqual(self.holders(), 0)
         for path in (self.g1, self.g2, self.t1, self.t2, self.g1):

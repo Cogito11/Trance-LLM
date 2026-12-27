@@ -108,6 +108,21 @@ class HistoryTests(unittest.TestCase):
         history.delete(history.chats.pop()["id"])
         self.assertFalse(list(history.unopened_media()))
 
+    def test_incomplete_index_cannot_authorize_media_deletion(self):
+        name = media.store(self.root, b"attached", "txt")
+        orphan = media.store(self.root, b"unused", "txt")
+        self.chats[0]["messages"][0]["files"] = [dict(file=name)]
+        self.store.save(self.chats[0], self.chats, [])
+        self.store.save_order(self.chats, [])
+        index = read_json(self.root / ".sidebar.json")
+        index["catalog"]["A.json"]["files"] = []
+        atomic_json(self.root / ".sidebar.json", index)
+        h = ChatHistory(self.root)
+        self.assertEqual(media.collect_garbage(self.root, h.chats, keep=set(h.unopened_media()), verify=h.saved_media), 1)
+        self.assertIsNotNone(media.path_of(self.root, name))
+        self.assertIsNone(media.path_of(self.root, orphan))
+        self.assertNotIn("messages", h.chats[0])
+
     def test_replaced_file_never_opens_under_another_id(self):
         history = ChatHistory(self.root)
         atomic_json(self.root / "A.json", self.chats[1])

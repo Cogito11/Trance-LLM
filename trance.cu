@@ -103,7 +103,7 @@ typedef struct { int vocab, ctx, d, layers, heads, ff, batch, steps, eval_every,
                  char train[MAX_PATH], valid[MAX_PATH], output[MAX_PATH], resume[MAX_PATH]; } Config;
 
 typedef struct { uint64_t state; } RNG;
-/* All four buffers below are DEVICE pointers (cudaMalloc'd). */
+/* All allocated buffers are device pointers. Inference only needs w. */
 typedef struct { float *w, *g, *m, *v; size_t n; } Tensor;
 typedef struct { Tensor tok, pos, lnfg, lnfb, headw, headb; Tensor *p; int nt; } Model;
 typedef struct { int vocab, ctx, d, layers, heads, ff; uint64_t step; uint32_t has_optimizer; } FileHeader;
@@ -129,7 +129,7 @@ typedef struct {
     float *h_lossbuf; /* HOST pointer: persistent scratch for the loss readback, sized R */
     unsigned char *d_lmask; float *d_rownorm; /* loss-mask + per-row normalizer, sized R */
     int *d_ids,*d_targets;
-    int R; /* rows currently allocated for = cap_batch*ctx */
+    int R; /* scratch rows: batch*ctx in training, one prompt chunk for inference */
 } Cache;
 
 static Tensor *P(Model*m,int l,int k);
@@ -145,9 +145,11 @@ static float normal(RNG *r) { float a=fmaxf(frand(r),1e-7f), b=frand(r); return 
 static float dget(const float*dp, size_t i){ float v; CUDA_CHECK(cudaMemcpy(&v, dp+i, sizeof(float), cudaMemcpyDeviceToHost)); return v; }
 static void dset(float*dp, size_t i, float v){ CUDA_CHECK(cudaMemcpy(dp+i, &v, sizeof(float), cudaMemcpyHostToDevice)); }
 
-static Tensor tensor(size_t n) {
+static Tensor tensor(size_t n, bool training) {
     Tensor t={0}; t.n=n;
-    CUDA_CHECK(cudaMalloc(&t.w,n*sizeof(float))); CUDA_CHECK(cudaMalloc(&t.g,n*sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&t.w,n*sizeof(float)));
+    if (!training) return t;
+    CUDA_CHECK(cudaMalloc(&t.g,n*sizeof(float)));
     CUDA_CHECK(cudaMalloc(&t.m,n*sizeof(float))); CUDA_CHECK(cudaMalloc(&t.v,n*sizeof(float)));
     CUDA_CHECK(cudaMemset(t.w,0,n*sizeof(float))); CUDA_CHECK(cudaMemset(t.g,0,n*sizeof(float)));
     CUDA_CHECK(cudaMemset(t.m,0,n*sizeof(float))); CUDA_CHECK(cudaMemset(t.v,0,n*sizeof(float)));
@@ -155,7 +157,7 @@ static Tensor tensor(size_t n) {
 }
 static void free_tensor(Tensor *t) { cudaFree(t->w);cudaFree(t->g);cudaFree(t->m);cudaFree(t->v); memset(t,0,sizeof(*t)); }
 static void zero_grads(Model *m) { int i; Tensor *base[]={&m->tok,&m->pos,&m->lnfg,&m->lnfb,&m->headw,&m->headb}; for(i=0;i<6;i++)CUDA_CHECK(cudaMemset(base[i]->g,0,base[i]->n*4)); for(i=0;i<m->nt;i++)CUDA_CHECK(cudaMemset(m->p[i].g,0,m->p[i].n*4)); }
-static void register_tensor(Model *m, int *i, size_t n) { m->p[*i]=tensor(n); (*i)++; }
+
 static void init_tensor(Tensor *t, RNG *r, float scale, int zero) {
     float *h=(float*)malloc(t->n*sizeof(float)); size_t i;
     if (zero) memset(h,0,t->n*sizeof(float)); else for(i=0;i<t->n;i++) h[i]=normal(r)*scale;
@@ -383,18 +385,15 @@ static void attn_back(const float*q,const float*k,const float*v,const float*pr,c
 
 /* ===================== model / cache lifecycle ===================== */
 
-static void model_init(Model *m, const Config *c, RNG *rng) {
+static void model_init(Model *m, const Config *c, RNG *rng, bool training=true) {
+    auto allocate = [training](size_t n) { return tensor(n,training); };
+    auto register_tensor = [training](Model *model, int *index, size_t n) {
+        model->p[(*index)++] = tensor(n,training);
+    };
     int l,i=0; float s=1.f/sqrtf((float)c->d); memset(m,0,sizeof(*m));
-    m->tok=tensor((size_t)c->vocab*c->d); m->pos=tensor((size_t)c->ctx*c->d);
-    m->lnfg=tensor(c->d); m->lnfb=tensor(c->d); m->headw=tensor((size_t)c->vocab*c->d); m->headb=tensor(c->vocab);
+    m->tok=allocate((size_t)c->vocab*c->d); m->pos=allocate((size_t)c->ctx*c->d);
+    m->lnfg=allocate(c->d); m->lnfb=allocate(c->d); m->headw=allocate((size_t)c->vocab*c->d); m->headb=allocate(c->vocab);
     m->nt=c->layers*16; m->p=(Tensor*)xmalloc((size_t)m->nt*sizeof(Tensor));
-    init_tensor(&m->tok,rng,s,0);init_tensor(&m->pos,rng,s,0);init_tensor(&m->headw,rng,s,0);init_tensor(&m->headb,rng,s,1);
-    {
-        float *ones=(float*)malloc((size_t)c->d*sizeof(float));
-        for(i=0;i<c->d;i++) ones[i]=1.f;
-        CUDA_CHECK(cudaMemcpy(m->lnfg.w,ones,(size_t)c->d*sizeof(float),cudaMemcpyHostToDevice));
-        free(ones);
-    }
     i=0;
     for(l=0;l<c->layers;l++) {
         register_tensor(m,&i,c->d);register_tensor(m,&i,c->d); /* ln1 */
@@ -405,6 +404,15 @@ static void model_init(Model *m, const Config *c, RNG *rng) {
         register_tensor(m,&i,c->d);register_tensor(m,&i,c->d); /* ln2 */
         register_tensor(m,&i,(size_t)c->ff*c->d);register_tensor(m,&i,c->ff); /* w1 */
         register_tensor(m,&i,(size_t)c->d*c->ff);register_tensor(m,&i,c->d); /* w2 */
+    }
+    // Checkpoint and model loads replace every weight, including all biases.
+    if (!rng) return;
+    init_tensor(&m->tok,rng,s,0);init_tensor(&m->pos,rng,s,0);init_tensor(&m->headw,rng,s,0);init_tensor(&m->headb,rng,s,1);
+    {
+        float *ones=(float*)malloc((size_t)c->d*sizeof(float));
+        for(i=0;i<c->d;i++) ones[i]=1.f;
+        CUDA_CHECK(cudaMemcpy(m->lnfg.w,ones,(size_t)c->d*sizeof(float),cudaMemcpyHostToDevice));
+        free(ones);
     }
     for(i=0;i<m->nt;i++) init_tensor(&m->p[i],rng,s, (i%16==1||i%16==3||i%16==5||i%16==7||i%16==9||i%16==11||i%16==13||i%16==15));
     {
@@ -557,12 +565,20 @@ static int load_file(const char*path,Model*m,Config*c,uint64_t*step,int want_opt
     CHECK(memcmp(h.magic,MAGIC,7)==0&&h.version==VERSION&&h.dtype==1,"incompatible model %s",path);
     CHECK(h.f.vocab>EOT&&h.f.ctx>0&&h.f.d>0&&h.f.layers>0&&h.f.heads>0&&h.f.d%h.f.heads==0,"invalid architecture in %s",path);
     c->vocab=h.f.vocab;c->ctx=h.f.ctx;c->d=h.f.d;c->layers=h.f.layers;c->heads=h.f.heads;c->ff=h.f.ff;
-    RNG r={1};model_init(m,c,&r);n=tensors(m,&a);
+    model_init(m,c,nullptr,want_opt!=0);n=tensors(m,&a);
     for(i=0;i<n;i++){
         float *buf=(float*)malloc(a[i]->n*sizeof(float));
         CHECK(fread(buf,4,a[i]->n,f)==a[i]->n,"truncated weights in %s",path);
         CUDA_CHECK(cudaMemcpy(a[i]->w,buf,a[i]->n*sizeof(float),cudaMemcpyHostToDevice));
-        if(h.f.has_optimizer){
+        if(h.f.has_optimizer && !want_opt){
+            // Seek over Adam moments without copying them to the GPU.
+            long long bytes=2LL*a[i]->n*sizeof(float);
+#ifdef _WIN32
+            CHECK(_fseeki64(f,bytes-1,SEEK_CUR)==0 && fgetc(f)!=EOF,"truncated optimizer in %s",path);
+#else
+            CHECK(fseeko(f,bytes-1,SEEK_CUR)==0 && fgetc(f)!=EOF,"truncated optimizer in %s",path);
+#endif
+        } else if(h.f.has_optimizer){
             CHECK(fread(buf,4,a[i]->n,f)==a[i]->n,"truncated optimizer in %s",path);
             CUDA_CHECK(cudaMemcpy(a[i]->m,buf,a[i]->n*sizeof(float),cudaMemcpyHostToDevice));
             CHECK(fread(buf,4,a[i]->n,f)==a[i]->n,"truncated optimizer in %s",path);
@@ -1017,13 +1033,14 @@ static void train(const char*config_path) {
 
 /* ===================== sampling / generation ===================== */
 
-typedef struct { float p; int id; } Candidate;
-static int cmp_candidate(const void*a,const void*b){float x=((const Candidate*)a)->p,y=((const Candidate*)b)->p;return x<y?1:x>y?-1:0;}
-static int sample_token(const float*logits,int V,float temp,int topk,float topp,RNG*r){Candidate*a=(Candidate*)xmalloc((size_t)V*sizeof(*a));int i,n=V;float mx=-FLT_MAX,sum=0,u,acc=0;if(temp<=0)temp=1e-5f;for(i=0;i<V;i++)if(logits[i]/temp>mx)mx=logits[i]/temp;for(i=0;i<V;i++){a[i].id=i;a[i].p=expf(logits[i]/temp-mx);sum+=a[i].p;}for(i=0;i<V;i++)a[i].p/=sum;qsort(a,(size_t)V,sizeof(*a),cmp_candidate);if(topk>0&&topk<n)n=topk;if(topp>0&&topp<1){float s=0;int keep=0;for(i=0;i<n;i++){s+=a[i].p;keep++;if(s>=topp)break;}n=keep;}sum=0;for(i=0;i<n;i++)sum+=a[i].p;u=frand(r)*sum;for(i=0;i<n;i++){acc+=a[i].p;if(acc>=u){int id=a[i].id;free(a);return id;}}i=a[n-1].id;free(a);return i;}
+#include "native/inference.cuh"
+#include "native/sampling.h"
+
 static void generate(Model*m,const Config*c,Cache*z,const Tokenizer*tok,const char*prompt,int max,float temp,int topk,float topp,uint64_t seed,int show_prompt,bool chat_output=false){
     Data encoded=bpe_encode_text(tok,prompt);
     size_t cap=encoded.n+(size_t)max+2,outcap=(size_t)max*MAX_TOKEN_BYTES+1,outn=0;
-    int *hist=(int*)xmalloc(cap*sizeof(int)),*work=(int*)xmalloc((size_t)c->ctx*sizeof(int));
+    int *hist=(int*)xmalloc(cap*sizeof(int));
+    std::vector<Candidate> candidates;
     char*out=(char*)xmalloc(outcap); int n=(int)encoded.n,pos; RNG r={seed?seed:1};
     CHECK(max>=0,"max-new-tokens must not be negative");
     { size_t hi; for(hi=0;hi<encoded.n;hi++) hist[hi]=encoded.x[hi]; } /* element-wise: hist is int*, encoded.x is tok_t* -- sizes differ, a raw memcpy here previously over-read encoded.x and corrupted hist with garbage token ids */
@@ -1031,11 +1048,11 @@ static void generate(Model*m,const Config*c,Cache*z,const Tokenizer*tok,const ch
     if(n==0)hist[n++]=EOT;
     float *hostrow=(float*)malloc((size_t)c->vocab*sizeof(float));
     for(pos=0;pos<max;pos++){
-        int use=n<c->ctx?n:c->ctx,start=n-use,id,t;
-        for(t=0;t<c->ctx;t++)work[t]=t<use?hist[start+t]:EOT;
-        forward(m,c,z,work,1);
-        CUDA_CHECK(cudaMemcpy(hostrow,z->logits+(size_t)(use-1)*c->vocab,(size_t)c->vocab*sizeof(float),cudaMemcpyDeviceToHost));
-        id=sample_token(hostrow,c->vocab,temp,topk,topp,&r);
+        int use=n<c->ctx?n:c->ctx,start=n-use;
+        int prefix=pos && n<=c->ctx ? use-1 : 0;
+        decode(m,c,z,hist+start,prefix,use);
+        CUDA_CHECK(cudaMemcpy(hostrow,z->logits,(size_t)c->vocab*sizeof(float),cudaMemcpyDeviceToHost));
+        int id=sample_token(hostrow,c->vocab,temp,topk,topp,&r,candidates);
         /* Stop cleanly on any role/turn boundary. These are now real single
          * tokens, so this is an exact check -- the previous version had to
          * string-search the decoded output for "<user>"/"<assistant>", which
@@ -1046,7 +1063,7 @@ static void generate(Model*m,const Config*c,Cache*z,const Tokenizer*tok,const ch
         hist[n++]=id;
     }
     if(show_prompt)fputs(prompt,stdout); fputs(chat_output&&out[0]=='\n'?out+1:out,stdout); putchar('\n');
-    free(out);free(hist);free(work);free(hostrow);
+    free(out);free(hist);free(hostrow);
 }
 static void inspect(const char*path){Config c;Model m={0};uint64_t step;defaults(&c);CHECK(load_model(path,&m,&c,&step),"cannot load %s",path);Tensor**a;int n=tensors(&m,&a),i;size_t q=0;for(i=0;i<n;i++)q+=a[i]->n;printf("model: %s\ntrance version: %s, file format: %u, dtype: FP32\narchitecture: vocab=%d context=%d embedding=%d layers=%d heads=%d feed_forward=%d\nparameters: %zu\ntraining_step: %llu\n",path,TRANCE_VERSION,VERSION,c.vocab,c.ctx,c.d,c.layers,c.heads,c.ff,q,(unsigned long long)step);free(a);model_free(&m);}
 static void load_for_cli(const char*path,Model*m,Config*c,Tokenizer*t,uint64_t*step);
@@ -1087,13 +1104,13 @@ static void chat_loop(Model*m,const Config*c,Cache*z,const Tokenizer*tok,uint64_
         if(*p)ask_model(m,c,z,tok,p,seed,max_new);
     }
 }
-static int console_load(const char*path,Model*m,Config*c,Tokenizer*t,Cache*z,uint64_t*step){FILE*f=fopen(path,"rb");if(!f)return 0;fclose(f);if(m->tok.w){cache_free(z);model_free(m);}load_for_cli(path,m,c,t,step);*z=cache_new(c);return 1;}
+static int console_load(const char*path,Model*m,Config*c,Tokenizer*t,Cache*z,uint64_t*step){FILE*f=fopen(path,"rb");if(!f)return 0;fclose(f);if(m->tok.w){cache_free(z);model_free(m);}load_for_cli(path,m,c,t,step);*z=inference_cache(c);return 1;}
 static void console_help(void){puts("Main menu commands:\n  help                         Show this menu\n  status                       Show the loaded model\n  load [MODEL]                 Load a model (default: models/trance1-stem-3b.bin)\n  chat                         Enter chat mode; /exit returns here\n  prompt \"MESSAGE\"           Send one conversational message\n  generate \"PROMPT\"          Generate from raw text\n  evaluate [DATA]              Evaluate loaded model (default validation file)\n  inspect [MODEL]              Inspect a model file\n  train [CONFIG]               Train (default: configs/trance1.json)\n  test                         Run numerical and serialization tests\n  exit                         Leave Trance\n\nDirect CLI Access is available, ex: trance train --config configs/trance1.json.");}
 static void print_banner(void){
     char gpu[320]; gpu_name(gpu,sizeof gpu);
     printf("\n Trance LLM Interactive Console\n\n Version:   %s\n Using GPU: %s\n",TRANCE_VERSION,gpu);
 }
-static void terminal_repl(void){Config c={0};Model m={0};Tokenizer tok;Cache z={0};uint64_t step=0,seed=1;char path[MAX_PATH]="models/trance1-stem-3b.bin",line[4096];int loaded=console_load(path,&m,&c,&tok,&z,&step);print_banner();putchar('\n');if(loaded)print_model_summary(path,&m,&c,step);else puts("No default model is loaded. Train one with: train configs/trance1.json");putchar('\n');console_help();while(fputs("trance> ",stdout),fflush(stdout),fgets(line,sizeof line,stdin)){char *cmd=trim(line),*arg=cmd;while(*arg&&!isspace((unsigned char)*arg))arg++;if(*arg)*arg++=0;arg=unquote(arg);if(!strcmp(cmd,"exit")||!strcmp(cmd,"quit"))break;if(!strcmp(cmd,"help")){console_help();continue;}if(!strcmp(cmd,"status")){if(loaded)print_model_summary(path,&m,&c,step);else puts("No model loaded.");continue;}if(!strcmp(cmd,"load")){const char*target=*arg?arg:"models/trance1-stem-3b.bin";if(console_load(target,&m,&c,&tok,&z,&step)){strncpy(path,target,sizeof(path)-1);path[sizeof(path)-1]=0;loaded=1;print_model_summary(path,&m,&c,step);}else fprintf(stderr,"error: cannot open %s\n",target);continue;}if(!strcmp(cmd,"inspect")){inspect(*arg?arg:(loaded?path:"models/trance1-stem-3b.bin"));continue;}if(!strcmp(cmd,"test")){run_tests();continue;}if(!strcmp(cmd,"train")){const char*config=*arg?arg:"configs/trance1.json";Config trained;config_load(config,&trained);train(config);if(console_load(trained.output,&m,&c,&tok,&z,&step)){strncpy(path,trained.output,sizeof(path)-1);path[sizeof(path)-1]=0;loaded=1;print_model_summary(path,&m,&c,step);}continue;}if(!loaded){puts("No model loaded. Use train, load, inspect, help, or exit.");continue;}if(!strcmp(cmd,"chat")){chat_loop(&m,&c,&z,&tok,&seed);continue;}if(!strcmp(cmd,"prompt")){if(!*arg)puts("usage: prompt \"your message\"");else ask_model(&m,&c,&z,&tok,arg,&seed,gen_safety_cap(&c));continue;}if(!strcmp(cmd,"generate")){if(!*arg)puts("usage: generate \"raw prompt\"");else generate(&m,&c,&z,&tok,arg,gen_safety_cap(&c),.8f,40,.95f,seed++,1);continue;}if(!strcmp(cmd,"evaluate")){Data raw,d;const char*data=*arg?arg:"data/trance1/validation.txt";raw=raw_file_list(data);d=bpe_encode_raw(&tok,&raw);printf("loss %.4f\n",evaluate(&m,&c,&z,&d));free(raw.x);free(raw.mask);free(d.x);free(d.mask);continue;}puts("Unknown command. Type help.");}if(loaded){cache_free(&z);model_free(&m);}}
+static void terminal_repl(void){Config c={0};Model m={0};Tokenizer tok;Cache z={0};uint64_t step=0,seed=1;char path[MAX_PATH]="models/trance1-stem-3b.bin",line[4096];int loaded=console_load(path,&m,&c,&tok,&z,&step);print_banner();putchar('\n');if(loaded)print_model_summary(path,&m,&c,step);else puts("No default model is loaded. Train one with: train configs/trance1.json");putchar('\n');console_help();while(fputs("trance> ",stdout),fflush(stdout),fgets(line,sizeof line,stdin)){char *cmd=trim(line),*arg=cmd;while(*arg&&!isspace((unsigned char)*arg))arg++;if(*arg)*arg++=0;arg=unquote(arg);if(!strcmp(cmd,"exit")||!strcmp(cmd,"quit"))break;if(!strcmp(cmd,"help")){console_help();continue;}if(!strcmp(cmd,"status")){if(loaded)print_model_summary(path,&m,&c,step);else puts("No model loaded.");continue;}if(!strcmp(cmd,"load")){const char*target=*arg?arg:"models/trance1-stem-3b.bin";if(console_load(target,&m,&c,&tok,&z,&step)){strncpy(path,target,sizeof(path)-1);path[sizeof(path)-1]=0;loaded=1;print_model_summary(path,&m,&c,step);}else fprintf(stderr,"error: cannot open %s\n",target);continue;}if(!strcmp(cmd,"inspect")){inspect(*arg?arg:(loaded?path:"models/trance1-stem-3b.bin"));continue;}if(!strcmp(cmd,"test")){run_tests();continue;}if(!strcmp(cmd,"train")){const char*config=*arg?arg:"configs/trance1.json";Config trained;config_load(config,&trained);train(config);if(console_load(trained.output,&m,&c,&tok,&z,&step)){strncpy(path,trained.output,sizeof(path)-1);path[sizeof(path)-1]=0;loaded=1;print_model_summary(path,&m,&c,step);}continue;}if(!loaded){puts("No model loaded. Use train, load, inspect, help, or exit.");continue;}if(!strcmp(cmd,"chat")){chat_loop(&m,&c,&z,&tok,&seed);continue;}if(!strcmp(cmd,"prompt")){if(!*arg)puts("usage: prompt \"your message\"");else ask_model(&m,&c,&z,&tok,arg,&seed,gen_safety_cap(&c));continue;}if(!strcmp(cmd,"generate")){if(!*arg)puts("usage: generate \"raw prompt\"");else generate(&m,&c,&z,&tok,arg,gen_safety_cap(&c),.8f,40,.95f,seed++,1);continue;}if(!strcmp(cmd,"evaluate")){Data raw,d;const char*data=*arg?arg:"data/trance1/validation.txt";raw=raw_file_list(data);d=bpe_encode_raw(&tok,&raw);cache_free(&z);z=cache_new(&c);printf("loss %.4f\n",evaluate(&m,&c,&z,&d));cache_free(&z);z=inference_cache(&c);free(raw.x);free(raw.mask);free(d.x);free(d.mask);continue;}puts("Unknown command. Type help.");}if(loaded){cache_free(&z);model_free(&m);}}
 
 static void run_tests(void){
     Config c;Model m={0},loaded={0};Cache z;Tokenizer tok,loaded_tok;RNG r={123};
@@ -1314,13 +1331,38 @@ static void run_tests(void){
     save_model("/tmp/trance-test.bin",&m,&c,7); defaults(&c);
     CHECK(load_model("/tmp/trance-test.bin",&loaded,&c,&step),"serialization load");
     CHECK(step==7&&fabsf(dget(loaded.tok.w,3)-dget(m.tok.w,3))<1e-7f,"serialization mismatch");
+    CHECK(!loaded.tok.g && !loaded.tok.m && !loaded.tok.v,"inference allocated optimizer state");
+    {
+        Cache live=inference_cache(&c);
+        live.R=2;  // Force multi-chunk prefill even for this tiny context.
+        forward(&loaded,&c,&z,in,1);
+        std::vector<float> expected((size_t)c.ctx*c.vocab),actual(c.vocab);
+        CUDA_CHECK(cudaMemcpy(expected.data(),z.logits,expected.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        // Compare multiple prefill lengths and every subsequent cached step.
+        for(int start=1;start<=c.ctx;++start) for(int count=start;count<=c.ctx;++count){
+            decode(&loaded,&c,&live,in,count==start?0:count-1,count);
+            CUDA_CHECK(cudaMemcpy(actual.data(),live.logits,c.vocab*sizeof(float),cudaMemcpyDeviceToHost));
+            for(int v=0;v<c.vocab;++v){
+                float ref=expected[(count-1)*c.vocab+v];
+                CHECK(fabsf(actual[v]-ref)<0.01f*(1+fabsf(ref)),"cached logits differ from full attention");
+            }
+        }
+        cache_free(&live);
+    }
     model_free(&loaded);
     printf("[PASS] Serialization: model save/load round-trip\n");
     save_checkpoint("/tmp/trance-checkpoint.bin",&m,&c,8);
+    CHECK(load_model("/tmp/trance-checkpoint.bin",&loaded,&c,&step)&&step==8,"checkpoint inference load");
+    CHECK(!loaded.headw.m && dget(loaded.headw.w,1)==dget(m.headw.w,1),"checkpoint moment skip");
+    CHECK(dget(P(&loaded,c.layers-1,14)->w,1)==dget(P(&m,c.layers-1,14)->w,1),"checkpoint offset");
+    model_free(&loaded);
     CHECK(load_checkpoint("/tmp/trance-checkpoint.bin",&loaded,&c,&step)&&step==8,"checkpoint load");
+    CHECK(loaded.tok.g && loaded.tok.m && loaded.tok.v,"missing training buffers");
     model_free(&loaded);
     printf("[PASS] Serialization: checkpoint save/load round-trip (with optimizer state)\n");
-    generate(&m,&c,&z,&tok,"Hi",4,.8f,8,.9f,5,0);
+    Cache live=inference_cache(&c);
+    generate(&m,&c,&live,&tok,"Hi",4,.8f,8,.9f,5,0);
+    cache_free(&live);
     printf("[PASS] Generation: sampling ran without error\n");
     cache_free(&z);model_free(&m);
     printf("-------------------\n");
@@ -1369,7 +1411,7 @@ int main(int argc,char**argv){
     if((prompt=option(argc,argv,"--max-new-tokens")))max=atoi(prompt);
     uint64_t seed=1;if((prompt=option(argc,argv,"--seed")))seed=strtoull(prompt,NULL,10);
     if(!strcmp(argv[1],"inspect")){inspect(model);return 0;}
-    load_for_cli(model,&m,&c,&tok,&step);z=cache_new(&c);
+    load_for_cli(model,&m,&c,&tok,&step);z=!strcmp(argv[1],"evaluate")?cache_new(&c):inference_cache(&c);
     if(!strcmp(argv[1],"evaluate")){Data raw,d;data=option(argc,argv,"--data");CHECK(data,"evaluate requires --data FILE");raw=raw_file_list(data);d=bpe_encode_raw(&tok,&raw);printf("loss %.4f\n",evaluate(&m,&c,&z,&d));free(raw.x);free(raw.mask);free(d.x);free(d.mask);}
     else if(!strcmp(argv[1],"generate")){prompt=option(argc,argv,"--prompt");CHECK(prompt,"generate requires --prompt TEXT");generate(&m,&c,&z,&tok,prompt,max,temp,topk,topp,seed,1);}
     else if(!strcmp(argv[1],"chat")){chat_loop(&m,&c,&z,&tok,&seed);}

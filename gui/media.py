@@ -61,7 +61,7 @@ def message_files(message: dict) -> set[str]:
     return names
 
 
-def collect_garbage(state: Path, chats: list[dict], *, keep: set[str] = frozenset()) -> int:
+def collect_garbage(state: Path, chats: list[dict], *, keep: set[str] = frozenset(), verify=None) -> int:
     """Delete media files that no saved chat refers to. ``keep`` names files still in use elsewhere (an open temporary
     chat, pictures waiting in the message box). Returns how many files were removed."""
     used = set(keep)
@@ -70,10 +70,20 @@ def collect_garbage(state: Path, chats: list[dict], *, keep: set[str] = frozense
     removed = 0
     try: files = list(media_dir(state).iterdir())
     except OSError: return 0
-    for file in files:
-        if _SAFE_NAME.match(file.name) and file.name not in used:
-            try: file.unlink(); removed += 1
-            except OSError: pass
+    candidates = {file.name for file in files if _SAFE_NAME.match(file.name)} - used
+    # A sidebar summary can prevent deletion, but cannot authorize it. Only
+    # consult the original files if there is actually something to remove.
+    if candidates and verify is not None:
+        try:
+            candidates.difference_update(verify())
+        except (OSError, ValueError, TypeError):
+            return 0
+    for name in candidates:
+        try:
+            (media_dir(state) / name).unlink()
+            removed += 1
+        except OSError:
+            pass
     return removed
 
 

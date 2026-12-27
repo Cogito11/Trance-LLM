@@ -6,6 +6,7 @@ come after the general and architecture keys in files written by llama.cpp.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import mmap
 import os
 import re
@@ -167,6 +168,16 @@ def _walk_metadata(path: Path, visit) -> None:
 
 def read_chat_template(path: Path) -> str:
     """The model's Jinja chat template, or "" if it has none. Raises ValueError for unreadable files."""
+    path = Path(path)
+    try:
+        stat = path.stat()
+    except OSError as error:
+        raise ValueError(f"Cannot read GGUF file: {error}") from error
+    return _cached_template(path, stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=128)
+def _cached_template(path, mtime_ns, size):
     found = []
     def visit(key, kind, m, pos):
         if key != "tokenizer.chat_template" or kind != _STRING: return False

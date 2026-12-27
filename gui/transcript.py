@@ -124,7 +124,7 @@ class Transcript(QTextBrowser):
         self._stream_key = None
         self.setUndoRedoEnabled(False)
         self._rendering = False                    # true while `render` is replacing the document: the viewport resizes itself then, and that is not the reader resizing it
-        self._reflow = QTimer(self); self._reflow.setSingleShot(True); self._reflow.setInterval(60); self._reflow.timeout.connect(self.restyle)
+        self._reflow = QTimer(self); self._reflow.setSingleShot(True); self._reflow.timeout.connect(self._reflow_if_needed)
         self._players = []                         # (message index, document position of its audio player line), in order
         self._audio = None                         # the window's AudioPlayback; without one a reply's audio is not drawn (the comparison view has none)
         self._media_state: Path | None = None      # the folder that holds pictures and audio (see gui.media)
@@ -272,7 +272,7 @@ class Transcript(QTextBrowser):
         for index, position in self._mores:
             rect = layout.blockBoundingRect(self.document().findBlock(position))
             if rect.bottom() - value > 0 and rect.top() - value < height:
-                self._loading = True; QTimer.singleShot(0, lambda i=index: self.show_more_reasoning(i)); return
+                self._loading = True; QTimer.singleShot(0, self, lambda i=index: self.show_more_reasoning(i)); return
 
     def _redraw_keeping(self, from_bottom: bool):
         """Redraw with the reader's place held: counted from the end when text was added above them, from the top when below."""
@@ -382,10 +382,6 @@ class Transcript(QTextBrowser):
             return True
         return False
 
-    def scroll_to_end(self):
-        self.follow_end(); self.restyle()
-        self.view_changed.emit()
-
     def show_more_reasoning(self, index: int):
         self._loading = False
         message = self._message(index)
@@ -446,7 +442,7 @@ class Transcript(QTextBrowser):
         QGuiApplication.clipboard().setText(code)
         self._copied = code
         self.restyle()
-        QTimer.singleShot(1600, lambda: self._forget_copied(code))
+        QTimer.singleShot(1600, self, lambda: self._forget_copied(code))
 
     def _forget_copied(self, code: str):
         if self._copied == code:
@@ -911,17 +907,29 @@ class Transcript(QTextBrowser):
             if rect.bottom() < 0 or rect.top() > height: continue
             yield rect
 
-    def _queue_reflow(self):
+    def _needs_reflow(self):
         """Size the bubbles, and the live line of a collapsed thinking box, again if the viewport is not the width they were sized for."""
         width = self.viewport().width()
-        if (self._bubbles and width != self._bubble_width) or (self._think_width and width != self._think_width): self._reflow.start()
+        return (self._bubbles and width != self._bubble_width) or (self._think_width and width != self._think_width)
+
+    def _reflow_if_needed(self):
+        if self._needs_reflow(): self.restyle()
+
+    def _queue_reflow(self, delay=0):
+        if self._needs_reflow(): self._reflow.start(delay)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         # While `render` swaps the document the scroll bar briefly goes away and comes back, which resizes the viewport
         # twice. Reacting to that started another render, whose own swap started another, and so on forever: the
         # transcript redrew itself about sixteen times a second, which is the jitter seen when scrolled to the bottom.
-        if not self._rendering: self._queue_reflow()
+        if not self._rendering:
+            # A scrollbar can change the viewport while the outer width stays
+            # fixed. Settle that immediately, but debounce live window resizes.
+            width = self.width()
+            delay = 60 if getattr(self, "_outer_width", width) != width else 0
+            self._outer_width = width
+            self._queue_reflow(delay)
 
     # ---- the audio player under a spoken reply ---------------------------------------------------------------------
 
@@ -1257,10 +1265,10 @@ class Transcript(QTextBrowser):
         elif name == "copy":
             QGuiApplication.clipboard().setText(str(self._message(index).get("content", "")))
             self._reply_copied = index; self.viewport().update()
-            QTimer.singleShot(1600, lambda: self._forget_reply_copied(index))
+            QTimer.singleShot(1600, self, lambda: self._forget_reply_copied(index))
         elif name == "delete" and self._armed != index:      # the first click only arms the button; a second one deletes
             self._armed = index; self.viewport().update()
-            QTimer.singleShot(3000, lambda: self._disarm(index))
+            QTimer.singleShot(3000, self, lambda: self._disarm(index))
         else:
             self._armed = -1
             self.message_action.emit(name, index)

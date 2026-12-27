@@ -260,7 +260,7 @@ The engine runs on its own, without the app.
 | **Activation** | GELU |
 | **Optimizer** | Adam with gradient clipping |
 
-Linear layers and attention products run through cuBLAS (SGEMM and strided-batched SGEMM); embeddings, LayerNorm, GELU, softmax, cross-entropy and Adam are small CUDA kernels. There is no KV-cache and no context packing. The article *How the CUDA engine is built* walks through the source, and the other articles explain the ideas behind it.
+Linear layers and attention products run through cuBLAS (SGEMM and strided-batched SGEMM); embeddings, LayerNorm, GELU, softmax, cross-entropy and Adam are small CUDA kernels. Generation caches keys and values for each layer and reuses them within a reply. Training uses unpacked contexts. The article *How the CUDA engine is built* walks through the source, and the other articles explain the ideas behind it.
 
 ---
 
@@ -270,7 +270,7 @@ Linear layers and attention products run through cuBLAS (SGEMM and strided-batch
 
 Three workflows in `.github/workflows/` do the work:
 
-- `build.yml` is a reusable workflow (`workflow_call`). For Linux (Ubuntu 24.04) and Windows (Windows 2022) it installs CUDA 12.6, compiles the engine with `-arch=all-major`, builds and verifies the desktop app (the Linux AppImage with `tools/build_appimage.py` and `tools/verify_appimage.py`, the Windows program folder with `tools/build_windows.py` and `tools/verify_windows.py`), lays out the zip described above and uploads it as a workflow artifact. Its one input, `package_prefix`, names the zip and the folder inside it.
+- `build.yml` is a reusable workflow (`workflow_call`). For Linux (Ubuntu 24.04) and Windows (Windows 2022) it installs CUDA 12.6, compiles the engine with `-arch=all-major`, builds and verifies the desktop app (the Linux AppImage with `tools/build_appimage.py` and `tools/verify_appimage.py`, the Windows program folder with `tools/build_windows.py` and `tools/verify_windows.py`), lays out the zip described above and uploads it as a workflow artifact retained for one day. Published release files are separate. Its one input, `package_prefix`, names the zip and the folder inside it.
 - `rolling-release.yml` runs only on request. In GitHub, open **Actions → Rolling Release → Run workflow**, select **main**, and click **Run workflow**. This replaces the `rolling` pre-release and then publishes `update-manifest.json` for the in-app updater. The workflow signs the manifest when the `UPDATE_SIGNING_KEY` secret is set. Selecting another branch builds the packages without publishing them.
 - `tagged-release.yml` runs when a `v*` tag is pushed and publishes a normal GitHub Release with generated notes, naming the zips `trance-<tag>-<platform>.zip`.
 
@@ -335,8 +335,8 @@ QT_QPA_PLATFORM=offscreen ./trance-gui --screenshot /tmp/trance-llm.png
 
 | Path | What it is |
 |---|---|
-| `trance.cu` | The whole engine: tokenizer, model, training, generation, CLI |
-| `native/` | Small headers the engine uses (`json.h`, `engine.h`) |
+| `trance.cu` | CUDA entry point, tokenizer, model, training and CLI |
+| `native/` | Inference cache, sampler, engine protocol and JSON headers |
 | `gui/` | The PySide6 app; `gui/articles/` holds the offline documentation |
 | `gui/backends/` | Chat backends: the Trance engine and managed `llama-server`, behind one interface |
 | `packaging/` | AppImage entry point, desktop file, the `.deb` launcher (`deb/`), the Windows installer script (`windows/`) and packaging requirements |

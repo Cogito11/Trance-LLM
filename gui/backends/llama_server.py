@@ -177,6 +177,24 @@ class LlamaServerBackend(QObject):
             self._stop_process()
             self._finish({"reason": "cancelled", "generated_tokens": 0, "elapsed_seconds": 0})
 
+    def cancel_loading(self):
+        """From the window, keep the engine busy until the abandoned process has exited."""
+        if not self.busy or self._phase != "loading" or not self.running:
+            self.cancel()
+            return
+        self._cancelled = True
+        self._retire_waiter()
+        self.process.kill()
+
+    def _retire_waiter(self):
+        waiter, self._waiter = self._waiter, None
+        if waiter is None: return
+        waiter.cancel()
+        if waiter.isFinished():
+            waiter.deleteLater()
+        else:
+            waiter.finished.connect(waiter.deleteLater)
+
     def release(self):
         """Free GPU memory (before training or when another backend needs it); callers must be idle."""
         if self.busy:
@@ -190,6 +208,8 @@ class LlamaServerBackend(QObject):
         if self._speech is not None:
             self._speech.cancel(); self._speech.wait(2000)
         self._stop_process()
+        for waiter in self.findChildren(_HealthWaiter):
+            waiter.wait()
 
     # ---- server lifecycle
     def _context_for(self, model: str) -> int:
@@ -222,9 +242,13 @@ class LlamaServerBackend(QObject):
         self.state_changed.emit("Loading model\u2026")
         proc.start()
         self._waiter = _HealthWaiter(self._port, self.load_timeout, self, token=self._token, projector=projector)
-        self._waiter.ready.connect(lambda caps, m=model: self._server_ready(m, caps))
+        self._waiter.ready.connect(self._health_ready)
         self._waiter.failed.connect(self._load_failed)
         self._waiter.start()
+
+    def _health_ready(self, caps):
+        if self.sender() is self._waiter and self.busy:
+            self._server_ready(self._pending["model"], caps)
 
     def _server_ready(self, model: str, caps: dict | None = None):
         if not self.busy or self._phase != "loading": return
@@ -397,17 +421,19 @@ class LlamaServerBackend(QObject):
         if self._stopping: return
         had_model, self._model = bool(self._model), ""
         if had_model: self.unloaded.emit()      # the server died on its own; the model is gone
-        if self._waiter is not None: self._waiter.cancel()
-        if self.busy and self._phase == "loading" and not self._cancelled:
-            self._fail(self._server_message(f"llama-server could not load this model (exit {code})."))
+        self._retire_waiter()
+        if self.busy and self._phase == "loading":
+            if self._cancelled:
+                self._finish({"reason": "cancelled", "generated_tokens": 0, "elapsed_seconds": 0})
+            else:
+                self._fail(self._server_message(f"llama-server could not load this model (exit {code})."))
 
     def _load_failed(self, message: str):
-        if self.busy and self._phase == "loading":
+        if self.sender() is self._waiter and self.busy and self._phase == "loading":
             self._stop_process(); self._fail(message)
 
     def _stop_process(self):
-        if self._waiter is not None:
-            self._waiter.cancel(); self._waiter.wait(2000); self._waiter = None
+        self._retire_waiter()
         proc, self.process, self._model = self.process, None, ""
         if proc is not None and proc.state() != QProcess.ProcessState.NotRunning:
             self._stopping = True

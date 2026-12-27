@@ -1,0 +1,413 @@
+"""Model library, loading, deletion, runtime selection and thinking capabilities."""
+from __future__ import annotations
+
+from functools import partial
+from pathlib import Path
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QFileDialog
+from . import capabilities
+from .model_catalog import scan_templates, thinking_info
+from .backends.llama_server import NO_RUNTIME
+from .backends.router import backend_kind
+from .gguf import default_context, default_model_folders, read_chat_template, read_gguf_info
+from .library import delete_files, deletion_plan, format_size, record as library_record
+from . import storage
+from .storage import read_json, model_info
+from .widgets import ThinkButton
+from .ui_helpers import human_size, model_label, friendly
+
+
+class ModelManagementMixin:
+    def _gguf_info(self, path):
+        key = str(Path(path).resolve())
+        return key, next((m for m in self.models if m["path"] == key), None)
+
+    def _chosen_context(self, key, native, *, estimate=False):
+        saved = self._model_sampling.get(key, {}).get("context")
+        if isinstance(saved, int) and saved > 0 and (not native or saved <= native): return saved
+        cached = self._think_cache.get(key)
+        thinking = bool(cached and cached[1]) if estimate else self._thinking_info(key)[0]
+        return default_context(native, thinking)
+
+    def _prepare_gguf(self, path):
+        """Tell the llama.cpp backend which context window to start this model with."""
+        key, info = self._gguf_info(path)
+        llama = getattr(self.engine, "llama", None)
+        if llama is not None:
+            llama.contexts[key] = self._chosen_context(key, (info or {}).get("context_length") or 0)
+            llama.projectors[key] = (info or {}).get("projector", "")          # the file that lets the model see pictures or speak, if one sits beside it
+
+    def _models_found(self, result):
+        self.models, self._model_records, self.memory_estimates = result
+        paths = [m["path"] for m in self.models if m.get("kind") == "gguf"]
+        if paths:
+            self.jobs.submit("templates", partial(scan_templates, paths, self._think_cache.copy(), read_chat_template),
+                             self._templates_found, cancellable=True)
+        if self._initial_discovery:
+            self._initial_discovery = False
+            if self.preferences.get("default_model"):
+                QTimer.singleShot(0, self, self._load_default_model)
+        if "compare_a" in vars(self): self._fill_compare_models()
+        self._refresh_default_card()
+        self._active_model_changed()
+
+    def _templates_found(self, thoughts):
+        if not thoughts: return
+        self._think_cache.update(thoughts)
+        if self.model_picker.isVisible(): self._refresh_model_ui()
+        if "my_models_page" in vars(self): self._refresh_library()
+
+    def _fill_compare_models(self):
+        for combo in (self.compare_a,self.compare_b):
+            previous = combo.currentData(); combo.blockSignals(True); combo.clear(); combo.addItem("Choose a model…","")
+            for info in self.models:
+                combo.addItem(model_label(info),info["path"])
+            index = combo.findData(previous)
+            if index < 1 and combo is not self.compare_b and self.models: index = 1
+            combo.setCurrentIndex(max(0,index)); combo.blockSignals(False)
+            combo.view().setMinimumWidth(combo.view().sizeHintForColumn(0) + 84)   # the closed box is narrow; the list shows full names
+
+    @property
+    def download_folder(self):
+        """Where Find models saves downloads. Defaults to the Models folder in this home."""
+        return Path(self.preferences.get("download_dir") or storage.ROOT / "Models")
+
+    def _set_model_folders(self, paths):
+        self.preferences["model_folders"] = paths
+        self._save_preferences()
+        self.models = [m for m in self.models if not m.get("folder") or m["path"] == self.active_model]
+        self.refresh_models()
+
+    def _set_download_folder(self, folder):
+        self.preferences["download_dir"] = folder; self._save_preferences()
+        self.refresh_models()
+
+    def _refresh_library(self):
+        """Rebuild the My models page from the models found (and mark the one that is loaded)."""
+        records = []
+        for info in self.models:
+            base = self._model_records.get(info["path"])
+            if base is None: continue
+            try:
+                entry = {**base, "facts": list(base["facts"])}
+                context = self._chosen_context(info["path"], info["context_length"], estimate=True) if info.get("kind") == "gguf" else info["context_length"]
+                memory = self.memory_estimates.short(info, context)
+                entry["summary"] = [memory, *entry["summary"]]
+                entry["facts"].append(("Memory when loaded", f"{memory[0].upper()}{memory[1:]}, with a {context:,} token context (an estimate)"))
+                records.append(entry)
+            except OSError: continue
+        self.my_models_page.set_models(records, self.active_model)
+
+    def _models_downloaded(self, paths):
+        """A download finished: make sure it is found even if it went somewhere the app does not normally scan."""
+        first = str(Path(paths[0]).resolve())
+        scanned = [Path(f).resolve() for f in default_model_folders()]
+        if not any(Path(first).is_relative_to(folder) for folder in scanned):
+            saved = [p for p in self.preferences.get("gguf_paths", []) if p != first]
+            self.preferences["gguf_paths"] = saved + [first]; self._save_preferences()
+        self.refresh_models()
+
+    @property
+    def active_model(self):
+        """Path of the model that is loaded right now, or "" when there is none."""
+        return self.engine.loaded_model or ""
+
+    def _model_entries(self):
+        """Build rows with memory estimates only when the picker needs them."""
+        entries = []
+        missing = self.runtimes.resolve() is None                     # no llama.cpp runtime: GGUF rows say so
+        for info in self.models:
+            if info.get("kind") == "gguf":
+                quant = f" {info['quantization']}" if info.get("quantization") else ""
+                memory = f"  \u00b7  {self.memory_estimates.short(info, self._chosen_context(info['path'], info['context_length'], estimate=True))}"
+                details = f"GGUF{quant}  \u00b7  {human_size(info['size_bytes'])}{memory}  \u00b7  {info['context_length']:,} token context"
+                words = capabilities.describe(self._abilities_of(info))
+                if words: details += "  \u00b7  " + ", ".join(words)
+                entries.append({"path":info["path"],"title":info["title"],"details":details,"needs_runtime":missing})
+            else:
+                memory = f"  \u00b7  {self.memory_estimates.short(info)}"
+                details = f"Trance  \u00b7  {info['parameters']/1e6:.1f}M parameters{memory}  \u00b7  {info['context_length']:,} token context"
+                entries.append({"path":info["path"],"title":friendly(info["path"]),"details":details})
+        return entries
+
+    def _refresh_model_ui(self, *, opening=False):
+        """Bring the model button and the picker's list in line with what is loaded or loading."""
+        loaded, loading = self.active_model, self._loading_model
+        if loading: self.model_button.set_label(f"Loading {self._model_name(loading)}\u2026")
+        elif loaded: self.model_button.set_label(self._model_name(loaded))
+        else: self.model_button.set_label("Select a model", placeholder=True)
+        if opening or self.model_picker.isVisible():
+            self.model_picker.set_models(self._model_entries(), loaded, can_eject=self._can_eject(), loading=bool(loading))
+        self._update_welcome()
+
+    def _can_eject(self):
+        return bool(self.engine.loaded_model) and not (self._busy or self.engine.busy) and not self.training_active
+
+    def _open_model_picker(self):
+        if (self._busy and not self._loading_model) or self.training_active: return      # while a model loads the picker opens to offer Cancel
+        self._refresh_model_ui(opening=True)
+        self.model_picker.open()
+
+    def _picker_closed(self):
+        if self.pages.currentIndex() == 0: self.composer.setFocus()
+
+    def _load_model(self, path, *, offer_runtime=True, reload=False):
+        """Load a model now, unloading the one in memory. Returns False when nothing was started.
+
+        A GGUF model with no llama.cpp runtime installed opens the install popup (unless `offer_runtime` is False, as
+        for the launch default, which must not greet the person with a dialog)."""
+        if not path or self.engine.busy or self.flow.waiting or self.training_active: return False
+        if str(Path(path).resolve()) == self.engine.loaded_model and not reload: return True      # already loaded
+        if backend_kind(path) == "gguf" and self.runtimes.resolve() is None:
+            self.statusBar().showMessage(NO_RUNTIME)
+            if offer_runtime: self._offer_runtime(path)
+            return False
+        if backend_kind(path) == "gguf": self._prepare_gguf(path)
+        self._loading_model, self.operation, self._engine_error = path, "load", False
+        self._set_busy(True)
+        try: self.engine.load(path, force=True) if reload else self.engine.load(path)
+        except RuntimeError as error:
+            self._loading_model, self.operation = "", None
+            self._set_busy(False); self.statusBar().showMessage(str(error)); return False
+        return True
+
+    def _offer_runtime(self, path):
+        """Tell the person a runtime is needed and offer the recommended one, remembering which model to load afterwards."""
+        if self._closing: return
+        self._runtime_model = path
+        name = self._model_name(path)
+        flavor = next((f for f in self.runtimes.flavors if f.id == self.runtimes.recommended()), None)
+        if flavor is None and self.runtimes.flavors: flavor = self.runtimes.flavors[0]
+        self.runtime_prompt.offer(name, flavor=flavor.label if flavor else "", size_mb=flavor.approx_mb if flavor else 0)
+        if self.runtimes.installing: self.runtime_prompt.set_installing()      # already downloading (started in Settings): just wait for it
+        self.runtime_prompt.open()
+
+    def _install_runtime_for_model(self):
+        self.runtime_prompt.set_installing()
+        self.runtimes.start_install(self.runtimes.recommended())
+
+    def _close_anyway(self):
+        self._close_confirmed = True; self.close()
+
+    def _runtimes_changed(self):
+        self._refresh_model_ui()                                                # the "Needs runtime" tags follow what is installed
+        prompt = self.runtime_prompt
+        if prompt.installing and not self.runtimes.installing and self.runtimes.resolve() is not None:
+            path = self._runtime_model
+            prompt.finish()                                                     # installed: close, then load what was picked
+            if path: self._load_model(path)
+
+    def _load_default_model(self):
+        path = self.preferences.get("default_model","")
+        if self._closing or not path or self.engine.loaded_model or self.engine.busy or self.training_active: return
+        if not any(m["path"] == path for m in self.models):
+            self.statusBar().showMessage(f"Default model not found: {Path(path).name}"); return
+        self._load_model(path, offer_runtime=False)
+
+    def _refresh_default_card(self):
+        if "settings_page" not in vars(self): return
+        self.settings_page.set_models([(m["path"],model_label(m)) for m in self.models], self.preferences.get("default_model",""))
+
+    def _choose_default_model(self):
+        """Settings asked to choose the launch default: show the model picker in its "choose a default" form."""
+        self._refresh_model_ui(opening=True)
+        self.model_picker.open(mode="default", default=self.preferences.get("default_model",""))
+
+    def _set_default_model(self, path):
+        self.preferences["default_model"] = path
+        self._save_preferences()
+        self._refresh_default_card()
+        self.statusBar().showMessage(f"Default model: {self._model_name(path)}" if path else "No default model: the app will start with nothing loaded")
+
+    def _browse_model(self, load=True, make_default=False):
+        path, _ = QFileDialog.getOpenFileName(self,"Choose a model",str(storage.ROOT/"Models"),"Models (*.bin *.gguf);;Trance models (*.bin);;GGUF models (*.gguf)")
+        if not path: return
+        try:
+            if backend_kind(path) == "gguf":
+                info = read_gguf_info(Path(path))
+                self._forget_added(info["path"], keep_default=True)       # adding it again must not change which model starts up
+                self.preferences["gguf_paths"] = self.preferences.get("gguf_paths", []) + [str(Path(path).absolute())]   # as picked: a link stays a link
+                self._save_preferences()
+            else: info = model_info(Path(path))
+            self.models.append(info); self.refresh_models()
+            if make_default: self._set_default_model(info["path"])      # choosing a file while picking the launch default makes it the default
+            if load: self._load_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
+        except (OSError,ValueError) as error: self.statusBar().showMessage(str(error))
+
+    def _forget_added(self, path, listed=None, *, keep_default=False):
+        """Drop a model from the list of files the person added (by whichever spelling was saved), and from being the default.
+        `listed` is the link the model was added by, which no longer resolves to `path` once the link itself has been deleted."""
+        def same(saved):
+            if listed and saved == listed: return True
+            try: return str(Path(saved).resolve()) == path
+            except OSError: return saved == path
+        self.preferences["gguf_paths"] = [p for p in self.preferences.get("gguf_paths", []) if not same(p)]
+        if not keep_default and self.preferences.get("default_model") == path: self.preferences["default_model"] = ""
+
+    def _remove_model(self, path):
+        """Take an added model off the list. The file is not touched."""
+        info = next((m for m in self.models if m["path"] == path), None)
+        if info is None: return
+        if path == self.active_model: self.statusBar().showMessage("Eject this model before removing it from the list"); return
+        if self._loading_model and str(Path(self._loading_model).resolve()) == path:
+            self.statusBar().showMessage("Wait for this model to finish loading, or cancel it, before removing it from the list"); return
+        self._forget_added(path, info.get("listed_path")); self._save_preferences()
+        self.models.remove(info); self.refresh_models()
+        self.statusBar().showMessage(f"Removed {self._model_name(path)} from the list. The file was not touched.")
+
+    def _delete_blocked(self, info, plan):
+        """Why this model cannot be deleted right now, or "" when it can."""
+        path = info["path"]
+        if path == self.active_model: return "Eject this model before deleting it"
+        if self._loading_model and str(Path(self._loading_model).resolve()) == path: return "Wait for this model to finish loading, or cancel it, before deleting it"
+        if self.operation == "compare": return "Wait for the comparison to finish before deleting a model"
+        if self.training_active and info.get("kind") != "gguf": return "Stop training before deleting a Trance model"
+        if "find_models_page" in vars(self) and self.find_models_page.is_downloading_into(plan["files"]): return "Wait for the download from this model's repository to finish"
+        return ""
+
+    def _ask_delete_model(self, path):
+        info = next((m for m in self.models if m["path"] == path), None)
+        if info is None: return
+        try: plan = deletion_plan(info)
+        except OSError as error:
+            self.statusBar().showMessage(f"Could not read the model's files: {error}"); return
+        if not plan["files"]:                        # already gone: just bring the list up to date
+            self.models.remove(info); self.refresh_models(); return
+        blocked = self._delete_blocked(info, plan)
+        if blocked: self.statusBar().showMessage(blocked); return
+        source = library_record(info, project_models=storage.ROOT / "Models", download_folder=self.download_folder,
+                                saved=self.preferences.get("gguf_paths", []))["source"]
+        if source in ("LM Studio", "Hugging Face cache"):
+            owner = "LM Studio" if source == "LM Studio" else "the Hugging Face cache"
+            plan["notes"].insert(0, f"These files belong to {owner}, so other programs that use them will lose this model too.")
+        if info.get("kind") != "gguf" and self._is_resume_checkpoint(path):
+            plan["notes"].insert(0, "This is the saved checkpoint from your last stopped training run. If you delete it, that run can no longer be resumed.")
+        self.delete_prompt.ask(path, self._model_name(path), plan)
+
+    def _is_resume_checkpoint(self, path):
+        status = read_json(self.training_dir/"status.json", {}) if self.training_dir else {}
+        checkpoint = status.get("checkpoint")
+        try: return status.get("status") == "stopped" and bool(checkpoint) and str((storage.ROOT/checkpoint).resolve()) == path
+        except OSError: return False
+
+    def _delete_model(self, path, plan):
+        info = next((m for m in self.models if m["path"] == path), None)
+        if info is None: return
+        blocked = self._delete_blocked(info, plan)   # things may have changed while the question was open
+        if blocked: self.statusBar().showMessage(blocked); return
+        name = self._model_name(path)
+        error = delete_files(plan["files"], tidy=[storage.ROOT / "Models", self.download_folder], keep=default_model_folders())
+        if not error:
+            self.models.remove(info)
+            self._forget_added(path, info.get("listed_path")); self._save_preferences()
+        self.refresh_models()
+        if "find_models_page" in vars(self): self.find_models_page.files_changed()
+        self.downloads_page.files_changed()
+        self.statusBar().showMessage(error or f"Deleted {name} and freed {format_size(plan['size'])}")
+
+    def _model_name(self, path):
+        info = next((m for m in self.models if m["path"] == path), None)
+        if info and info.get("kind") == "gguf": return info["title"]
+        return friendly(path) if backend_kind(path) == "trance" else Path(path).stem
+
+    def _eject_model(self):
+        if self._loading_model:                      # while a model is loading the picker's button reads Cancel loading
+            self.engine.cancel(); return
+        if not self._can_eject(): return
+        name = self._model_name(self.engine.loaded_model)
+        def released():
+            self._set_busy(False)
+            self.statusBar().showMessage(f"Ejected {name}; its memory is free")
+        self._set_busy(True)
+        self.engine.release(after=released)
+
+    def _update_eject(self):
+        self.model_picker.set_eject_state(self._can_eject(), bool(self._loading_model))
+
+    def _model_unloaded(self):
+        self._update_eject(); self._update_status(); self._active_model_changed()
+
+    def _model_loaded(self, info):
+        name = friendly(info["model"]) if backend_kind(info["model"]) == "trance" else Path(info["model"]).stem
+        size = f" \u00b7 {info['parameters']/1e6:.2f}M parameters" if info.get("parameters") else ""
+        if backend_kind(info["model"]) == "gguf" and info.get("context_length"): self._engine_context[info["model"]] = info["context_length"]
+        if self.operation == "load":                 # a model picked on purpose is now ready
+            self.operation, self._loading_model = None, ""
+            self._set_busy(False)
+        self.statusBar().showMessage(f"Loaded {name}{size}")
+        self._update_eject(); self._update_status(); self._active_model_changed()
+
+    def _set_llama_path(self, value):
+        self.preferences["llama_server_path"] = value; self._save_preferences()
+
+    def _set_llama_runtime(self, value):
+        self.preferences["llama_runtime"] = value; self._save_preferences()
+
+    def _set_runtime_latest(self, value):
+        """Keep the newest build a check found (or forget it), so the Runtimes page still knows it after a restart."""
+        if value: self.preferences["runtime_latest"] = value
+        else: self.preferences.pop("runtime_latest", None)
+        self._save_preferences()
+
+    def _set_runtime_channel(self, value):
+        self.preferences["runtime_channel"] = value; self._save_preferences()
+
+    def _active_model_changed(self):
+        """The loaded model changed (or there is none): refresh everything that depends on it."""
+        path = self.active_model
+        self._update_welcome()
+        info = next((m for m in self.models if m["path"]==path),None)
+        kind = backend_kind(path) if path else "trance"
+        if info and info.get("kind") == "gguf":
+            quant = f" \u00b7 {info['quantization']}" if info.get("quantization") else ""
+            self.model_button.setToolTip(f"GGUF ({info['architecture']}) \u00b7 {info['context_length']:,} token context{quant} \u00b7 {human_size(info['size_bytes'])}")
+        elif info:
+            self.model_button.setToolTip(f"{info['parameters']/1e6:.2f}M parameters · {info['context_length']:,} token context · Step {info['step']:,}")
+        elif path: self.model_button.setToolTip(path)
+        else: self.model_button.setToolTip("Choose a model to load. Only one model is loaded at a time.")
+        if hasattr(self,"setting_rows"): self._show_model_settings()
+        if hasattr(self,"max_tokens"):
+            context = (self._engine_context.get(path) if kind == "gguf" else 0) or (info["context_length"] if info else 0)
+            self._apply_max_tokens(kind, context-1 if context else (131071 if kind=="gguf" else 1023))
+        if hasattr(self,"think_button"): self._update_think_button()
+        if hasattr(self,"attach_button"): self._update_media_controls()
+        if hasattr(self,"context_label"): self._update_context()
+        self._refresh_model_ui()
+        if "my_models_page" in vars(self): self._refresh_library()
+
+    def _thinking_info(self, model):
+        """(has a thinking mode, its levels, can be switched off) for a GGUF model's chat template, read once per file then remembered."""
+        if backend_kind(model) != "gguf": return False, (), False
+        try: stamp = Path(model).stat().st_mtime
+        except OSError: return False, (), False
+        cached = self._think_cache.get(model)
+        if cached is None or cached[0] != stamp:
+            cached = self._think_cache[model] = (stamp, *thinking_info(model, read_chat_template))
+        return cached[1:]
+
+    def _thinking_support(self, model):
+        """Whether a GGUF model's chat template has a thinking mode."""
+        return self._thinking_info(model)[0]
+
+    def _chosen_thinking_level(self, levels, can_off):
+        """The level to use with a model that has these levels: the one picked on the button, or the remembered one."""
+        choices = levels + (ThinkButton.OFF,) if can_off else levels
+        for level in (self.think_button.level(), self.preferences.get("thinking_level")):
+            if level in choices: return level
+        return "medium" if "medium" in levels else levels[len(levels) // 2]
+
+    def _update_think_button(self):
+        model = self.active_model
+        supported, levels, can_off = self._thinking_info(model) if model else (False, (), False)
+        if not model: enabled, tip = False, "Thinking mode, for models that support it. Load a model first."
+        elif backend_kind(model) == "trance": enabled, tip = False, "Trance models do not have a thinking mode."
+        elif levels: enabled, tip = True, "Choose how much this model thinks before it answers. The reasoning is shown in a fold above the reply."
+        elif supported: enabled, tip = True, "Let the model think before it answers. The reasoning is shown in a fold above the reply."
+        else: enabled, tip = False, "This model does not have a thinking mode."
+        self.think_button.blockSignals(True)                      # picking a model is not the person changing a setting
+        if levels and enabled: self.think_button.set_levels(levels, self._chosen_thinking_level(levels, can_off), can_off)   # reads "Think: Medium" and so on
+        elif self.think_button.has_levels():                      # back to a plain toggle: it shows the person's own on/off choice again
+            self.think_button.set_levels(()); self.think_button.setChecked(self.preferences.get("thinking", False) is True)
+        self.think_button.blockSignals(False)
+        self.think_button.setEnabled(enabled); self.think_button.setToolTip(tip)
+        if hasattr(self,"think_combo"): self._sync_thinking_combo()

@@ -66,6 +66,7 @@ class ChatStreamTests(AppCase):
 
     def tearDown(self):
         self.server.shutdown()
+        self.server.server_close()
 
     def run_stream(self, payload, headers=None, url=None):
         stream = ChatStream(url or self.url, payload, self.auth if headers is None else headers)
