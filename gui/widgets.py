@@ -4,33 +4,44 @@ from __future__ import annotations
 import html
 import math
 import re
+import unicodedata
 from urllib.parse import unquote
 
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal, QPoint, QPointF, QRect, QRectF, QSize
-from PySide6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QIcon, QImage, QImageReader, QPainter, QPainterPath, QPen,
+from PySide6.QtGui import (QTextLayout, QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QFontMetricsF, QGuiApplication, QIcon, QImage, QImageReader, QPainter, QPainterPath, QPen,
                            QPixmap, QTextCursor, QTextDocument, QTextTable, QTextOption)
-from PySide6.QtWidgets import (QSlider, QVBoxLayout, QComboBox, QDoubleSpinBox, QSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+from PySide6.QtWidgets import (QApplication, QStyleOptionViewItem, QSlider, QVBoxLayout, QComboBox, QDoubleSpinBox, QSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTextBrowser, QToolTip, QWidget)
 
 from . import media
-from .markdown import CODE_BODY_PAD, CODE_HEAD_PAD, COPY_SCHEME, TABLE_PAD, mark_copied, to_html as to_markdown_html
+from .markdown import CODE_BODY_PAD, CODE_HEAD_PAD, COPY_SCHEME, TABLE_PAD, mark_copied, named_targets, to_html as to_markdown_html
 from .library import format_size
 from .theme import STYLE, COLORS as C  # STYLE re-exported for existing imports
 
 
 REPLYING_ROLE = Qt.ItemDataRole.UserRole + 1     # on a chat row: a reply is being written into this chat right now
+KIND_ROLE = Qt.ItemDataRole.UserRole + 2         # what a sidebar row is: "chat", "folder" or "section"; UserRole holds its id
+DEPTH_ROLE = Qt.ItemDataRole.UserRole + 3        # nesting level
+OPEN_ROLE = Qt.ItemDataRole.UserRole + 4       # whether a folder is open
+INDENT = 14
 
 
 class ChatItemDelegate(QStyledItemDelegate):
-    """Draws a ⋯ affordance on the hovered or active chat so rename/delete is discoverable, and a dot on the chat a reply is being written into."""
+    """Nested chat and folder rows with a reply indicator and a menu button."""
     DOTS = 28
     MARK = 18                                      # room kept for the dot
+    CHEVRON = 42                                   # the chevron and folder at the start of a folder row
 
     def _marked(self, option):
         return bool(option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_Selected)) \
             and bool(option.state & QStyle.StateFlag.State_Enabled)
+
+    def _buttons(self, option, kind) -> int:
+        """The width the buttons at the right of a row take up, while they show."""
+        if not self._marked(option) or kind == "section": return 0
+        return self.DOTS
 
     def sizeHint(self, option, index):
         # Only the height matters. Left alone, a row is as wide as its whole title, and a title longer than the sidebar
@@ -38,43 +49,78 @@ class ChatItemDelegate(QStyledItemDelegate):
         # be seen, hovered or clicked. A zero width lets the list give every row exactly the viewport's width.
         size = super().sizeHint(option, index)
         size.setWidth(0)
+        if index.data(KIND_ROLE) == "section": size.setHeight(26)
         return size
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
-        replying = bool(index.data(REPLYING_ROLE))
-        if self._marked(option) or replying:  # leave room so long titles never run under the dots or the marker
-            room = option.rect.width() - 16 - (self.DOTS if self._marked(option) else 0) - (self.MARK if replying else 0)
+        kind = index.data(KIND_ROLE) or "chat"
+        if kind == "section": option.text = ""; return                                   # painted here, small
+        replying, buttons = bool(index.data(REPLYING_ROLE)), self._buttons(option, kind)
+        lead = self.CHEVRON if kind == "folder" else 0  # chat indentation is already in option.rect
+        room = option.rect.width() - 16 - lead - buttons - (self.MARK if replying else 0)
+        if lead or buttons or replying:       # leave room so long titles never run under the buttons or the marker
             option.text = option.fontMetrics.elidedText(option.text, Qt.TextElideMode.ElideRight, room)
+        if kind == "folder": option.text = ""                                            # painted beside the chevron
 
     def paint(self, painter, option, index):
-        super().paint(painter, option, index)
+        kind = index.data(KIND_ROLE) or "chat"
+        if kind == "section":
+            painter.save()
+            font = QFont(option.font); font.setPixelSize(10); font.setBold(True); painter.setFont(font)
+            painter.setPen(QColor(C["text_muted"]))
+            painter.drawText(option.rect.adjusted(8, 4, -8, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, str(index.data()))
+            painter.restore(); return
+        depth = index.data(DEPTH_ROLE) or 0
+        lead = INDENT * depth + (26 if depth and kind == "chat" else 0)
+        lead = min(lead, max(0, option.rect.width() - (125 if kind == "folder" else 95)))
+        if lead:
+            shifted = QStyleOptionViewItem(option); shifted.rect = option.rect.adjusted(lead, 0, 0, 0)
+            super().paint(painter, shifted, index)
+        else: super().paint(painter, option, index)
+        marked, buttons = self._marked(option), self._buttons(option, kind)
+        painter.save(); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        middle = option.rect.center().y() + 0.5
+        if kind == "folder":
+            left = option.rect.left() + lead + 6
+            draw_line_icon(painter, "chevron_down" if index.data(OPEN_ROLE) else "chevron_right", QPointF(left + 6, middle), C["text_muted"], size=11, width=1.4)
+            draw_line_icon(painter, "folder", QPointF(left + 22, middle), C["text_muted"], size=14, width=1.3)
+            replying = bool(index.data(REPLYING_ROLE))
+            text = option.rect.adjusted(self.CHEVRON + lead, 0, -(buttons or 6) - (self.MARK if replying else 0), 0)
+            painter.setPen(QColor(C["text"]))
+            painter.drawText(text, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                             option.fontMetrics.elidedText(str(index.data()), Qt.TextElideMode.ElideRight, text.width()))
         if index.data(REPLYING_ROLE):                 # an accent dot: the reply is being written here, whichever chat is open
-            right = option.rect.right() - (self.DOTS if self._marked(option) else 6)
-            painter.save(); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(C["accent"]))
-            painter.drawEllipse(QPointF(right - 8, option.rect.center().y() + 0.5), 3.5, 3.5)
-            painter.restore()
-        if self._marked(option):
+            painter.drawEllipse(QPointF(option.rect.right() - (buttons or 6) - 8, middle), 3.5, 3.5)
+        if marked:
             hovered = getattr(option.widget, "dots_row", -1) == index.row()
             area = QRect(option.rect.right() - self.DOTS, option.rect.top(), self.DOTS, option.rect.height())
-            painter.save()
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if hovered:                                   # the pointer is over the dots themselves: a small rounded button
-                button = QRect(area.center().x() - 11, area.center().y() - 11, 22, 22)
-                painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(C["pressed"])); painter.drawRoundedRect(button, 6, 6)
+            if hovered:
+                face = QRect(area.center().x() - 11, area.center().y() - 11, 22, 22)
+                painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(C["pressed"])); painter.drawRoundedRect(face, 6, 6)
             painter.setPen(QColor(C["text"] if hovered else C["text_muted"]))
             painter.drawText(area, Qt.AlignmentFlag.AlignCenter, "\u22ef")
-            painter.restore()
+        painter.restore()
 
 
 class ConversationList(QListWidget):
+    """A draggable sidebar tree rendered as a flat list of visible rows."""
+    folder_toggled = Signal(str)                 # a folder id
+    chat_dropped = Signal(str, str, str, bool)   # chat id, target kind ("chat", "folder", "section", "end"), target id, below its middle
+    folder_dropped = Signal(str, str, object)    # folder id, destination id, before/after or None to nest
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setItemDelegate(ChatItemDelegate(self))
         self.dots_row = -1                      # the row whose ⋯ button the pointer is over, or -1
         self._selection_locked = False
+        self.draggable = True                   # off while the list is filtered by a search
+        self._press = None                      # (kind, id, point) of a row being pressed
+        self._drag = None                       # (kind, id) once it is being dragged
+        self._drop = None                       # (row or -1 for the end, below its middle)
+        self._scroller = QTimer(self); self._scroller.setInterval(40); self._scroller.timeout.connect(self._auto_scroll)
 
     def set_selection_locked(self, locked: bool):
         """While a reply is being written the open chat cannot change, but each chat's ⋯ menu stays usable.
@@ -90,21 +136,30 @@ class ConversationList(QListWidget):
     def selection_locked(self) -> bool:
         return self._selection_locked
 
-    def _over_dots(self, position) -> bool:
-        item = self.itemAt(position)
-        return item is not None and position.x() >= self.visualItemRect(item).right() - ChatItemDelegate.DOTS
+    @staticmethod
+    def kind(item) -> str:
+        return item.data(KIND_ROLE) or "chat"
 
-    def _set_dots_row(self, row):
+    # ---- the buttons on a row --------------------------------------------------------------------------------------
+
+    def _button_at(self, position) -> str:
+        item = self.itemAt(position)
+        if item is None or self.kind(item) == "section": return ""
+        row = self.visualItemRect(item)
+        if position.x() >= row.right() - ChatItemDelegate.DOTS: return "dots"
+        return ""
+
+    def _set_hover(self, position):
+        name = self._button_at(position) if position is not None else ""
+        row = self.row(self.itemAt(position)) if name else -1
         if row != self.dots_row:
             self.dots_row = row
-            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if row >= 0 else Qt.CursorShape.ArrowCursor)
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if name else Qt.CursorShape.ArrowCursor)
             self.viewport().update()
 
     def sync_hover(self):
         """Re-read what is under the pointer. The rows move under a resting pointer when the list is rebuilt or scrolled."""
-        if not self.viewport().underMouse(): self._set_dots_row(-1); return
-        position = self.viewport().mapFromGlobal(QCursor.pos())
-        self._set_dots_row(self.row(self.itemAt(position)) if self._over_dots(position) else -1)
+        self._set_hover(self.viewport().mapFromGlobal(QCursor.pos()) if self.viewport().underMouse() else None)
 
     def scrollContentsBy(self, dx, dy):
         super().scrollContentsBy(dx, dy)
@@ -112,22 +167,24 @@ class ConversationList(QListWidget):
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if event.type() == QEvent.Type.EnabledChange: self._set_dots_row(-1)   # a disabled list has no live ⋯ and must not keep a pointing hand
-
-    def mouseMoveEvent(self, event):
-        super().mouseMoveEvent(event)
-        position = event.position().toPoint()
-        self._set_dots_row(self.row(self.itemAt(position)) if self._over_dots(position) else -1)
+        if event.type() == QEvent.Type.EnabledChange: self._set_hover(None)    # a disabled list has no live ⋯ and must not keep a pointing hand
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
-        self._set_dots_row(-1)
+        self._set_hover(None)
 
     def keyPressEvent(self, event):
+        if self._drag is not None and event.key() == Qt.Key.Key_Escape:
+            self._end_drag(); event.accept(); return
+        item = self.currentItem()
+        if item is not None and self.kind(item) == "folder" and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.folder_toggled.emit(item.data(Qt.ItemDataRole.UserRole)); event.accept(); return
         if self._selection_locked and event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_PageUp, Qt.Key.Key_PageDown,
                                                        Qt.Key.Key_Home, Qt.Key.Key_End):
             event.accept(); return                          # arrow keys would open another chat mid-reply
         super().keyPressEvent(event)
+
+    # ---- clicking and dragging -------------------------------------------------------------------------------------
 
     def mousePressEvent(self, event):
         # A context-menu action should not switch away from an unsent draft
@@ -135,17 +192,101 @@ class ConversationList(QListWidget):
         if event.button() == Qt.MouseButton.RightButton:
             event.accept()
             return
-        if event.button() == Qt.MouseButton.LeftButton:
-            position = event.position().toPoint()
-            if self._over_dots(position):
-                # The ⋯ button opens the same menu as right-click.
-                self.customContextMenuRequested.emit(position)
-                event.accept()
-                return
-            if self._selection_locked:                      # the row itself does nothing until the reply has finished
-                event.accept()
-                return
-        super().mousePressEvent(event)
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event); return
+        position = event.position().toPoint()
+        item = self.itemAt(position)
+        event.accept()
+        if item is None: return
+        button = self._button_at(position)
+        if button == "dots":                                # the ⋯ button opens the same menu as right-click
+            self.customContextMenuRequested.emit(position); return
+        if self.kind(item) == "section": return
+        # The row is opened when the button is let go, so that dragging a chat does not open it.
+        self._press = (self.kind(item), item.data(Qt.ItemDataRole.UserRole), position)
+
+    def mouseMoveEvent(self, event):
+        position = event.position().toPoint()
+        if self._press is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            if self._drag is None and self.draggable and (position - self._press[2]).manhattanLength() >= QApplication.startDragDistance():
+                self._drag = self._press[:2]
+                self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor); self._scroller.start()
+            if self._drag is not None:
+                self._drop = self._target(position); self.viewport().update()
+            return
+        super().mouseMoveEvent(event)
+        self._set_hover(position)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event); return
+        press, drag, drop = self._press, self._drag, self._drop
+        self._press = None
+        position = event.position().toPoint()
+        event.accept()
+        if drag is not None:
+            self._end_drag()
+            if drop is not None and self.viewport().rect().adjusted(-20, -20, 20, 20).contains(position): self._dropped(drag, drop)
+            return
+        if press is None: return
+        item = self.itemAt(position)
+        if item is None or item.data(Qt.ItemDataRole.UserRole) != press[1] or self.kind(item) != press[0]: return
+        if press[0] == "folder": self.folder_toggled.emit(press[1])
+        elif not self._selection_locked:                    # the row itself does nothing until the reply has finished
+            self.setFocus(Qt.FocusReason.MouseFocusReason); self.setCurrentItem(item)
+
+    def _end_drag(self):
+        self._press = self._drag = self._drop = None
+        self._scroller.stop()
+        self.viewport().setCursor(Qt.CursorShape.ArrowCursor); self.viewport().update()
+
+    def _target(self, position):
+        """(row, below its middle) a drag at `position` would drop on, row -1 meaning after everything; None if nowhere."""
+        item = self.itemAt(position)
+        if item is None:
+            return (-1, True) if self.count() and position.y() > self.visualItemRect(self.item(self.count() - 1)).bottom() else None
+        rect = self.visualItemRect(item)
+        below = position.y() > rect.center().y()
+        if self._drag[0] == "folder":
+            if self.kind(item) == "section": return (self.row(item), None)
+            if self.kind(item) != "folder": return None
+            if abs(position.y() - rect.center().y()) <= 6: below = None
+        return (self.row(item), below)
+
+    def _dropped(self, drag, drop):
+        kind, key = drag
+        row, below = drop
+        item = self.item(row) if row >= 0 else None
+        if kind == "folder":
+            target = item.data(Qt.ItemDataRole.UserRole) if item and self.kind(item) == "folder" else ""
+            self.folder_dropped.emit(key, target, below)
+            return
+        if item is None: self.chat_dropped.emit(key, "end", "", True)
+        else: self.chat_dropped.emit(key, self.kind(item), item.data(Qt.ItemDataRole.UserRole) or "", below)
+
+    def _auto_scroll(self):
+        """Dragging near the top or bottom edge scrolls the list."""
+        if self._drag is None: return
+        position = self.viewport().mapFromGlobal(QCursor.pos())
+        bar = self.verticalScrollBar()
+        step = -1 if 0 <= position.y() < 24 else 1 if self.viewport().height() - 24 < position.y() <= self.viewport().height() else 0
+        if step: bar.setValue(bar.value() + step * max(1, bar.singleStep()))
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._drag is None or self._drop is None: return
+        row, below = self._drop
+        item = self.item(row if row >= 0 else self.count() - 1)
+        if item is None or item.isHidden(): return
+        rect = self.visualItemRect(item)
+        painter = QPainter(self.viewport()); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(C["accent"]), 2))
+        if row >= 0 and (below is None or self._drag[0] == "chat" and self.kind(item) != "chat"):        # into a folder or under a heading: ring the row
+            painter.drawRoundedRect(QRectF(rect).adjusted(2, 2, -2, -2), 6, 6)
+        else:
+            y = rect.bottom() if below else rect.top() + 1
+            painter.drawLine(QPointF(rect.left() + 6, y), QPointF(rect.right() - 6, y))
+        painter.end()
 
 
 class DropdownButton(QPushButton):
@@ -283,6 +424,14 @@ def line_icon(kind: str) -> QPainterPath:
         p.moveTo(6, 3.5); p.lineTo(10.5, 8); p.lineTo(6, 12.5)
     elif kind == "close":
         p.moveTo(3.5, 3.5); p.lineTo(12.5, 12.5); p.moveTo(12.5, 3.5); p.lineTo(3.5, 12.5)
+    elif kind == "search":
+        p.addEllipse(QPointF(6.75, 6.75), 4.75, 4.75)
+        p.moveTo(10.25, 10.25); p.lineTo(14, 14)
+    elif kind == "folder":
+        p.moveTo(2, 12.5); p.lineTo(2, 3.5); p.lineTo(6.2, 3.5); p.lineTo(7.8, 5.2); p.lineTo(14, 5.2); p.lineTo(14, 12.5); p.closeSubpath()
+    elif kind == "new_folder":
+        p.moveTo(2, 12.5); p.lineTo(2, 3.5); p.lineTo(6.2, 3.5); p.lineTo(7.8, 5.2); p.lineTo(14, 5.2); p.lineTo(14, 12.5); p.closeSubpath()
+        p.moveTo(8, 6.9); p.lineTo(8, 10.9); p.moveTo(6, 8.9); p.lineTo(10, 8.9)
     elif kind == "speaker":                                                              # a cone and two sound waves
         p.moveTo(2, 6); p.lineTo(4.6, 6); p.lineTo(8, 3.2); p.lineTo(8, 12.8); p.lineTo(4.6, 10); p.lineTo(2, 10); p.closeSubpath()
         p.moveTo(10.2, 5.8); p.quadTo(11.8, 8, 10.2, 10.2); p.moveTo(12.1, 4); p.quadTo(15, 8, 12.1, 12)
@@ -298,6 +447,16 @@ def draw_line_icon(painter: QPainter, kind: str, center: QPointF, color, size: f
     painter.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     painter.drawPath(line_icon(kind))
     painter.restore()
+
+
+def sidebar_icon(kind):
+    pixmap = QPixmap(32, 32)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    draw_line_icon(painter, kind, QPointF(16, 16), C["text_subtle"], size=32)
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    return QIcon(pixmap)
 
 
 class LineIconButton(QPushButton):
@@ -926,10 +1085,12 @@ AUDIO_MARK = "\u2060"                       # an invisible character: it marks t
 PLAYER_HEIGHT, PLAYER_WIDTH, PLAYER_BUTTON = 44, 440, 30     # the audio player's row: its height, its widest, and the round play button
 IMAGE_HEIGHT = 120                           # a picture in your message, in pixels tall
 MORE_MARK = "\u2061"                       # an invisible character: it marks the line under reasoning that is only partly shown
-MARKS = (FOOTER_MARK, BUBBLE_MARK, THINK_MARK, AUDIO_MARK, MORE_MARK)
+MESSAGE_MARK = "\u206a"                     # an invisible character: it sits where each message starts, so the chat can jump to one
+MARKS = (FOOTER_MARK, BUBBLE_MARK, THINK_MARK, AUDIO_MARK, MORE_MARK, MESSAGE_MARK)
 # A long conversation is not laid out whole: redrawing it takes time in proportion to what is shown.
 WINDOW_CHARS, WINDOW_MESSAGES = 40_000, 40          # how much of a chat is drawn at first, and added each time you scroll back
 THINK_PAGE = 16_000                                 # characters of reasoning shown at a time
+THINK_PREVIEW_LINES = 3                              # how many wrapped lines a folded box shows while the model is still thinking
 CODE_RADIUS = 8
 PAGE_SIDE = 28                               # the text's distance from the viewport's edge: the page's margin plus the document's
 
@@ -951,6 +1112,37 @@ def reply_status(message: dict) -> str:
     return " \u00b7 ".join(words)
 
 
+def _slug(words: str) -> str:
+    """The name GitHub would give a heading, which is what models usually write after the "#"."""
+    return re.sub(r"[^\w\- ]", "", words.strip().casefold()).replace(" ", "-")
+
+
+def _bare(words: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKC", words).casefold() if ch.isalnum())
+
+
+def find_section(wanted: str, sections: list) -> int | None:
+    """The position of the section ``wanted`` names, from ``[(position, words, rank)]``. Models are not exact about these
+    names, so closer forms are tried first and looser ones after."""
+    name, key = wanted.strip().casefold(), _bare(wanted)
+    if not key: return None
+    seen, slugs = {}, []
+    for _position, words, _rank in sections:
+        slug = _slug(words); number = seen.get(slug, 0); seen[slug] = number + 1
+        slugs.append(f"{slug}-{number}" if number else slug)
+    ordered = sorted(range(len(sections)), key=lambda n: sections[n][2])
+    unnumbered = lambda text: text.lstrip("0123456789")
+    parts = set(re.findall(r"[^\W_]+", name))
+    for same in (lambda n: slugs[n] == name,
+                 lambda n: _bare(sections[n][1]) == key,
+                 lambda n: unnumbered(key) and unnumbered(_bare(sections[n][1])) == unnumbered(key),
+                 lambda n: min(len(key), len(_bare(sections[n][1]))) >= 4 and (_bare(sections[n][1]).startswith(key) or key.startswith(_bare(sections[n][1]))),
+                 lambda n: parts and parts <= set(re.findall(r"[^\W_]+", sections[n][1].casefold()))):
+        for n in ordered:
+            if same(n): return sections[n][0]
+    return None
+
+
 class Transcript(QTextBrowser):
     """The conversation view: plain text for you, rendered markdown for the model, and a collapsible thinking block.
 
@@ -961,6 +1153,8 @@ class Transcript(QTextBrowser):
     response, and Copy is handled here. Without ``actions`` a reply's note is shown as plain text instead (the comparison page does this).
     """
     message_action = Signal(str, int)              # "edit" / "branch" / "delete" / "regenerate" / "respond", and the index of the message in the list given to render
+
+    view_changed = Signal()                    # redrawn, or jumped: what is on screen may be different
 
     def __init__(self, parent=None, *, actions: bool = False):
         super().__init__(parent)
@@ -982,6 +1176,10 @@ class Transcript(QTextBrowser):
         self._reply_copied = -1                    # index of the reply whose text was just copied
         self._armed = -1                           # index of the reply whose Delete button has been clicked once
         self._first, self._window_of = 0, None     # the first message drawn, and the list it is an index into
+        self._end = None                           # one past the last message drawn, after jumping back in a long chat; None = through the newest
+        self._places = {}                          # message index -> document position where it starts
+        self._jumped = None                        # (message index, scroll position) of the last jump, until the view moves
+        self._click = None                         # where the pointer was last released, to know which reply a link is in
         self._think_pages: dict[int, int] = {}     # id(message) -> pages of its reasoning being shown
         self._mores = []                           # (message index, document position) under partly shown reasoning
         self._codes = []                           # document positions of the code blocks' top bars
@@ -1062,11 +1260,12 @@ class Transcript(QTextBrowser):
     def follow_end(self):
         """Resume following the newest text (a new chat was opened, or a message was just sent)."""
         self._stick, self._restore = True, None
+        if self._end is not None: self._end, self._window_of = None, None        # draw the newest part again
 
     def _value_changed(self, value):
         if self._programmatic: return
         self._restore = None                                   # the reader moved: forget any position we were holding for them
-        self._stick = value >= self.verticalScrollBar().maximum() - 6
+        self._stick = self._end is None and value >= self.verticalScrollBar().maximum() - 6
         if not self._rendering: self._load_what_is_in_sight(value)
 
     def wheelEvent(self, event):
@@ -1095,6 +1294,7 @@ class Transcript(QTextBrowser):
         if messages is not self._window_of:                      # another chat (or a new list): start from its end
             self._window_of, self._first = messages, self._window_start(messages, len(messages))
             self._think_pages.clear()
+            self._end = None
         elif self._stick and (len(messages) - self._first > 2 * WINDOW_MESSAGES or sum(map(self._cost, messages[self._first:])) > 2 * WINDOW_CHARS):
             self._first = self._window_start(messages, len(messages))      # it grew while being followed: let the oldest part go
         self._first = max(0, min(self._first, len(messages) - 1))
@@ -1104,6 +1304,8 @@ class Transcript(QTextBrowser):
         if self._loading: return
         if self._first > 0 and value <= 40:
             self._loading = True; QTimer.singleShot(0, self.show_earlier); return
+        if self._end is not None and value >= self.verticalScrollBar().maximum() - 40:
+            self._loading = True; QTimer.singleShot(0, self.show_later); return
         layout, height = self.document().documentLayout(), self.viewport().height()
         for index, position in self._mores:
             rect = layout.blockBoundingRect(self.document().findBlock(position))
@@ -1126,6 +1328,101 @@ class Transcript(QTextBrowser):
         if self._first <= 0 or messages is not self._window_of: return
         self._first = self._window_start(messages, self._first)
         self._redraw_keeping(from_bottom=True)
+
+    def show_later(self):
+        """The other way from `show_earlier`, after jumping back: draw the next part of the chat."""
+        self._loading = False
+        messages = getattr(self, "_last", ([],))[0]
+        if self._end is None or messages is not self._window_of: return
+        self._end = self._window_end(messages, self._end)
+        self._redraw_keeping(from_bottom=False)
+
+    def _window_end(self, messages: list, start: int):
+        """Where drawing stops if it starts at `start`: one window's worth on, at least two messages. None at the end."""
+        end, total = start, 0
+        while end < len(messages) and (end - start < 2 or (total <= WINDOW_CHARS and end - start < WINDOW_MESSAGES)):
+            total += self._cost(messages[end]); end += 1
+        return None if end >= len(messages) else end
+
+    # ---- moving between messages (see gui/ticks.py) ------------------------------------------------------------------
+
+    def messages(self) -> list:
+        return getattr(self, "_last", ([],))[0]
+
+    def partly_drawn(self) -> bool:
+        return self._first > 0 or self._end is not None
+
+    def _top_of(self, position: int) -> float:
+        return self.document().documentLayout().blockBoundingRect(self.document().findBlock(position)).top()
+
+    def current_message(self) -> int:
+        """The message being read: the one covering the top of the view (the newest, at the end)."""
+        if not self._places: return -1
+        bar = self.verticalScrollBar()
+        if self._jumped and self._jumped[1] == bar.value() and self._jumped[0] in self._places: return self._jumped[0]
+        if self._end is None and bar.maximum() and bar.value() >= bar.maximum() - 6: return max(self._places)
+        line, found = bar.value() + 48, min(self._places)
+        for index, position in self._places.items():
+            if self._top_of(position) > line: break
+            found = index
+        return found
+
+    def jump_to(self, index: int):
+        """Scroll so that a message starts at the top of the view, drawing that part of a long chat first if need be."""
+        messages = self.messages()
+        if not 0 <= index < len(messages): return
+        if index not in self._places:
+            start = index if index == 0 or messages[index].get("role") == "user" else index - 1
+            self._window_of, self._first, self._end = messages, start, self._window_end(messages, start)
+            self._stick, self._restore = False, None
+            self.restyle()
+        if index not in self._places: return
+        bar = self.verticalScrollBar()
+        self._restore = None
+        bar.setValue(max(0, min(bar.maximum(), round(self._top_of(self._places[index])) - 8)))
+        self._stick = self._end is None and bar.value() >= bar.maximum() - 6
+        self._jumped = (index, bar.value())
+        self.view_changed.emit()
+
+    # -- links to a section ("[Setup](#setup)") ----------------------------------------------------------------------
+
+    def _sections(self, index: int):
+        """(position, words, rank) of what a link could mean in one drawn message: headings (rank 0, or 1 inside a box
+        such as the thinking box), and lines that are bold all through, which some models use as headings (rank 2)."""
+        start = self._places[index]
+        stop = min((p for p in self._places.values() if p > start), default=self.document().characterCount())
+        block = self.document().findBlock(start)
+        while block.isValid() and block.position() < stop:
+            words = self._strip(block.text()).strip()
+            if words:
+                if block.blockFormat().headingLevel():
+                    yield block.position(), words, 1 if QTextCursor(block).currentTable() else 0
+                elif len(words) <= 120 and all(f.charFormat().fontWeight() >= QFont.Weight.DemiBold for f in _fragments(block)):
+                    yield block.position(), words, 2
+            block = block.next()
+
+    def go_to_section(self, fragment: str) -> bool:
+        """Scroll to the section a link names, looking in the reply the link is in before the others."""
+        if not self._places: return False
+        point, self._click = self._click, None
+        clicked = (self.cursorForPosition(point) if point is not None else self.textCursor()).position()
+        here = max((i for i, position in self._places.items() if position <= clicked), default=min(self._places))
+        for index in sorted(self._places, key=lambda i: (i != here, i > here, abs(i - here))):
+            message = self.messages()[index]
+            wanted = named_targets(str(message.get("content", ""))).get(fragment, fragment)
+            position = find_section(wanted, list(self._sections(index)))
+            if position is None: continue
+            bar = self.verticalScrollBar()
+            self._restore = self._jumped = None
+            bar.setValue(max(0, min(bar.maximum(), round(self._top_of(position)) - 8)))
+            self._stick = self._end is None and bar.value() >= bar.maximum() - 6
+            self.view_changed.emit()
+            return True
+        return False
+
+    def scroll_to_end(self):
+        self.follow_end(); self.restyle()
+        self.view_changed.emit()
 
     def show_more_reasoning(self, index: int):
         self._loading = False
@@ -1153,6 +1450,11 @@ class Transcript(QTextBrowser):
     def _link_clicked(self, url):
         if url.scheme() == "earlier":
             self.show_earlier()
+        elif url.scheme() == "later":
+            self.show_later()
+        elif not url.scheme() and not url.path() and url.hasFragment():
+            if not self.go_to_section(url.fragment()):
+                QToolTip.showText(QCursor.pos(), "There is no section by that name in this reply", self)
         elif url.scheme() == "more":
             if url.path().isdigit(): self.show_more_reasoning(int(url.path()))
         elif url.scheme() == "think":
@@ -1198,14 +1500,28 @@ class Transcript(QTextBrowser):
         return message.get("status") == "generating" and not message.get("content")
 
     @staticmethod
-    def _preview_text(thinking: str) -> str:
-        """The line the model is writing right now, as plain text: the last line with any words in it, without markdown marks."""
-        for line in reversed(thinking[-4000:].splitlines()):
-            plain = re.sub(r"^\s*(?:#{1,6}\s+|>+\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
-            plain = re.sub(r"[*_`$]+", "", plain)
-            plain = " ".join(plain.split())
-            if plain: return plain
-        return ""
+    def _preview_lines(thinking: str, font: QFont, width: int, limit: int = THINK_PREVIEW_LINES) -> list[str]:
+        """The last few lines of what the model is writing, as plain text without markdown marks, wrapped to ``width`` as
+        the open block would wrap them."""
+        option = QTextOption(); option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        out, end = [], len(thinking)
+        while end > 0 and len(out) < limit:
+            start = thinking.rfind("\n", 0, end) + 1
+            # A very long paragraph is wrapped from a point that moves only now and then, so its lines hold still.
+            begin = start + max(0, end - start - 4000) // 2000 * 2000
+            line = re.sub(r"^\s*(?:#{1,6}\s+|>+\s*|[-*+]\s+|\d+[.)]\s+)", "", thinking[begin:end])
+            plain = " ".join(re.sub(r"(?<!\w)[*_]+|[*_]+(?!\w)|[`$]+", "", line).split())
+            end = start - 1
+            if not plain: continue
+            layout = QTextLayout(plain, font); layout.setTextOption(option); layout.beginLayout()
+            units, rows = plain.encode("utf-16-le", "surrogatepass"), []          # Qt counts in UTF-16
+            while (row := layout.createLine()).isValid():
+                row.setLineWidth(width)
+                first = row.textStart() * 2
+                rows.append(units[first:first + row.textLength() * 2].decode("utf-16-le", "replace").rstrip())
+            layout.endLayout()
+            out[:0] = rows
+        return out[-limit:]
 
     def _thinking_font(self) -> QFont:
         font = QFont("DejaVu Sans"); font.setPixelSize(12); font.setItalic(True)                  # the thinking text's own style (see gui/markdown.py)
@@ -1230,10 +1546,10 @@ class Transcript(QTextBrowser):
         if opened:
             inner = self._reasoning_html(index, message, thinking)
             head_gap = 6
-        else:                                                                                       # still thinking, folded: the line being written, cut to one line
+        else:                                                                                       # still thinking, folded: the last few lines written
             room = max(40, self.viewport().width() - 2 * PAGE_SIDE - 2 * THINK_PAD - 16)
-            line = QFontMetrics(self._thinking_font()).elidedText(self._preview_text(thinking), Qt.TextElideMode.ElideLeft, room)
-            inner = (f'<p style="margin-top:0px;margin-bottom:0px;color:{muted};font-size:12px;font-style:italic;white-space:pre">{html.escape(line)}</p>')
+            lines = "<br>".join(html.escape(line) for line in self._preview_lines(thinking, self._thinking_font(), room))
+            inner = (f'<p style="margin-top:0px;margin-bottom:0px;color:{muted};font-size:12px;font-style:italic;white-space:pre">{lines}</p>')
             head_gap = 4
         self._think_width = self.viewport().width()
         # The sides' padding is the cell's. The padding above and below is two blank lines (the first carries the mark): Qt's
@@ -1298,7 +1614,9 @@ class Transcript(QTextBrowser):
         bar = self.verticalScrollBar()
         target = self._restore if self._restore is not None else bar.value()      # where the reader was, before this redraw
         if messages: self._set_window(messages)
-        else: self._window_of, self._first = None, 0
+        else: self._window_of, self._first, self._end = None, 0, None
+        if self._end is not None and self._end >= len(messages): self._end = None
+        stop = len(messages) if self._end is None else self._end
         if not messages:
             body = f'<h2 style="color:{C["text"]}">{html.escape(empty_title)}</h2><p style="color:{C["text_muted"]}">{html.escape(empty_text)}</p>' if empty_title or empty_text else ""
         else:
@@ -1306,7 +1624,7 @@ class Transcript(QTextBrowser):
             if self._first:
                 blocks.append(f'<p align="center" style="font-size:12px;margin-top:0px;margin-bottom:18px"><a href="earlier:" style="color:{muted}">'
                               f'Show earlier messages ({self._first})</a></p>')
-            for index in range(self._first, len(messages)):
+            for index in range(self._first, stop):
                 m = messages[index]
                 user = m["role"] == "user"
                 role = "You" if user else (m.get("model_name") or "Trance")
@@ -1345,6 +1663,10 @@ class Transcript(QTextBrowser):
                 blocks.append(("" if bubble else f'<p style="color:{color};font-size:12px;margin-top:0px;margin-bottom:8px"><b>{html.escape(role.upper())}</b></p>')
                               + ("" if user else self._thinking_html(index, m)) + pictures + text + audio_html + note_html + footer_html
                               + f'<p style="margin-top:0px;margin-bottom:0px;font-size:{14 if footer else 26}px">&nbsp;</p>')     # the gap between messages
+                if self._actions: blocks[-1] = re.sub(r"(<(?:p|h[1-6]|li|pre)\b[^>]*>)", "\\1" + MESSAGE_MARK, blocks[-1], count=1)
+            if self._end is not None:
+                blocks.append(f'<p align="center" style="font-size:12px;margin-top:0px;margin-bottom:12px"><a href="later:" style="color:{muted}">'
+                              f'Show later messages ({len(messages) - stop})</a></p>')
             body = "".join(blocks)
             if self._copied: body = mark_copied(body, self._copied)
         # Redraw atomically. After setHtml returns, Qt still reports the scroll range of the *previous*, half-laid-out
@@ -1366,7 +1688,7 @@ class Transcript(QTextBrowser):
         try:
             self.setHtml('<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>')
             self.document().idealWidth()                       # lay the whole document out now instead of lazily
-            self._find_footers(order); self._find_bubbles(); self._find_thinks(); self._find_players(players); self._find_mores(); self._find_cards()
+            self._find_places(stop if messages else 0); self._find_footers(order); self._find_bubbles(); self._find_thinks(); self._find_players(players); self._find_mores(); self._find_cards()
             bar.setRange(0, max(0, round(self.document().size().height()) - viewport.height()))
             if self._stick:
                 bar.setValue(bar.maximum()); self._restore = None
@@ -1378,6 +1700,16 @@ class Transcript(QTextBrowser):
             if pinned: self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)     # it goes away now only if the new text really fits
             viewport.setUpdatesEnabled(True)
         self._queue_reflow()                                   # only if the scroll bar came or went and so changed the width the bubbles were sized for
+        self.view_changed.emit()
+
+    def _find_places(self, stop: int):
+        self._places = {}
+        if not self._actions: return
+        document, cursor = self.document(), QTextCursor(self.document())
+        for index in range(self._first, stop):
+            cursor = document.find(MESSAGE_MARK, cursor)
+            if cursor.isNull(): break
+            self._places[index] = cursor.selectionStart()
 
 
     # ---- the footer under each finished reply ----------------------------------------------------------------------
@@ -1904,6 +2236,7 @@ class Transcript(QTextBrowser):
             hit = self._part_at(event.position().toPoint())
             if hit is not None and hit[:2] == pressed[:2] and hit[4] and hit[1] != "speed": self._activate(hit[0], hit[1])
             event.accept(); return
+        self._click = event.position().toPoint()
         super().mouseReleaseEvent(event)
 
     def viewportEvent(self, event):

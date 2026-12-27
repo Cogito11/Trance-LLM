@@ -2,6 +2,7 @@
 
 CPU-only: no engine process is started.
 """
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,9 @@ from gui.app import GENERATION_WIDTH, MainWindow, SIDEBAR_WIDTH
 from gui.settings import ThemePreview
 from gui.storage import atomic_json, new_chat, read_json
 from gui.widgets import STYLE, ReflowRow
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from qt_cleanup import destroy_windows  # noqa: E402
 
 PAGES = ("chat", "compare", "training", "configs", "docs", "settings", "runtimes", "my models", "find models", "downloads")
 HALF_OF_1920 = 960
@@ -129,7 +133,7 @@ class WindowCase(unittest.TestCase):
 
     def tearDown(self):
         for window in self.windows: window.close()
-        self.app.processEvents()
+        destroy_windows(); self.windows.clear(); self.app.processEvents()
         for p in reversed(self.patches): p.stop()
         sheet = theme.apply_palette(theme.DEFAULT_PALETTE)
         self.app.setPalette(theme.build_palette())

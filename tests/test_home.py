@@ -234,7 +234,7 @@ from gui import runtime, storage
 assert storage.ROOT == target
 assert runtime.ENGINE.parent == runtime.BUNDLE
 assert (target / 'Settings/settings.json').is_file()
-assert (target / 'Chats/chats.json').is_file()
+assert not (target / 'Chats/chats.json').exists()
 assert not (target / 'data').exists()
 """
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(self.base / "qt"), HOME=str(self.base))

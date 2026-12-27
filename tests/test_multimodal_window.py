@@ -21,7 +21,9 @@ from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_gguf import chat_model, kv_bool, kv_str, write as write_gguf  # noqa: E402
+from qt_cleanup import destroy_windows  # noqa: E402
 
+from gui.chat_store import ChatStore
 from gui import media, theme  # noqa: E402
 from gui.app import MainWindow  # noqa: E402
 from gui.attachments import MAX_PICTURES  # noqa: E402
@@ -83,7 +85,7 @@ class WindowCase(unittest.TestCase):
         self.w.engine.generate = lambda model, prompt, settings: (self.sent.append((model, prompt, settings)), real(model, prompt, settings))[1]
 
     def tearDown(self):
-        self.w.close(); self.app.processEvents()
+        self.w.close(); destroy_windows(); self.app.processEvents()
         for p in reversed(self.patches): p.stop()
         theme_sheet = theme.apply_palette(theme.DEFAULT_PALETTE)
         if self.app.styleSheet() != theme_sheet: self.app.setStyleSheet(theme_sheet)
@@ -230,7 +232,7 @@ class SpeechWindowTests(WindowCase):
         stored = media.path_of(self.state, reply["audio"]["file"]); self.assertEqual(media.wav_info(stored.read_bytes())["sample_rate"], 24000)
         self.assertIn("of audio", reply["note"]); self.assertNotIn("audio_pending", reply); self.assertEqual(self.sent[-1][2]["speech"], {"mode": "reply", "voice": "female"})
         self.assertEqual(len(w.transcript._players), 1)                                                             # one player row under the reply
-        saved = read_json(self.state / "chats.json"); self.assertEqual(saved[0]["messages"][1]["audio"]["file"], reply["audio"]["file"])
+        saved = ChatStore(self.state).load()[0]; self.assertEqual(saved[0]["messages"][1]["audio"]["file"], reply["audio"]["file"])
 
     def test_the_chosen_voice_is_used_and_remembered_for_that_model(self):
         w = self.w; self.load("audio")

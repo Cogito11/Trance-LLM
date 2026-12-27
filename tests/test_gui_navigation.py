@@ -11,6 +11,7 @@ from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QMenu, QPushButton, QScrollArea
 
+from gui.chat_store import ChatStore
 from gui import APP_NAME, theme
 from gui.app import GREETINGS, SUGGESTIONS, MainWindow
 from gui.runtimes import RuntimeInfo
@@ -19,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_gguf import chat_model, write as write_gguf  # noqa: E402
 from gui.storage import read_json, atomic_json, new_chat
 from gui.widgets import STYLE
+from qt_cleanup import destroy_windows  # noqa: E402
 
 
 class ChatNavigationTests(unittest.TestCase):
@@ -42,6 +44,7 @@ class ChatNavigationTests(unittest.TestCase):
 
     def tearDown(self):
         self.window.close()
+        destroy_windows()
         self.app.processEvents()
         sheet=theme.apply_palette(theme.DEFAULT_PALETTE)   # a test may have switched themes
         if self.app.styleSheet()!=sheet:self.app.setStyleSheet(sheet)
@@ -136,7 +139,7 @@ class ChatNavigationTests(unittest.TestCase):
                 self.assertEqual(combo.currentIndex(),before,combo.accessibleName() or combo.objectName())
 
     def test_temporary_chat_keeps_context_but_never_enters_disk_history(self):
-        saved=read_json(self.state/"chats.json",[])
+        saved=ChatStore(self.state).load()[0]
         QTest.mouseClick(self.window.temporary_chat_button,Qt.MouseButton.LeftButton)
         temporary_id=self.window.current_chat["id"]
         self.assertTrue(self.window.temporary_notice.isVisible())
@@ -147,9 +150,9 @@ class ChatNavigationTests(unittest.TestCase):
         context=self.mock_generate.call_args.args[1]
         self.assertEqual([m["role"] for m in context],["user","assistant","user"])
         self.assertNotIn(temporary_id,[c["id"] for c in self.window.chats])
-        self.assertEqual(read_json(self.state/"chats.json",[]),saved)
+        self.assertEqual(ChatStore(self.state).load()[0],saved)
         self.window.close()
-        self.assertEqual(read_json(self.state/"chats.json",[]),saved)
+        self.assertEqual(ChatStore(self.state).load()[0],saved)
 
     def test_history_restores_saved_chat_and_discards_temporary_content(self):
         self.reply("saved greeting")
@@ -162,14 +165,14 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(self.window.current_chat["id"],saved_id)
         self.assertFalse(self.window.temporary_notice.isVisible())
         self.assertTrue(self.window.chat_list.isVisible())
-        self.assertNotIn("temporary secret",str(read_json(self.state/"chats.json")))
+        self.assertNotIn("temporary secret",str(ChatStore(self.state).load()[0]))
 
     def test_new_chat_after_temporary_chat_saves_only_the_new_conversation(self):
         self.window._new_chat(temporary=True)
         self.reply("temporary secret")
         self.window._new_chat()
         self.reply("persist this")
-        saved=read_json(self.state/"chats.json")
+        saved=ChatStore(self.state).load()[0]
         self.assertEqual(saved[0]["messages"][0]["content"],"persist this")
         self.assertNotIn("temporary secret",str(saved))
 
@@ -208,7 +211,7 @@ class ChatNavigationTests(unittest.TestCase):
         path=self.state/"export.json"
         with patch("gui.app.QFileDialog.getSaveFileName",return_value=(str(path),"JSON")):
             shown=self.choose_from_menu(lambda:QTest.mouseClick(self.window.chat_menu_button,Qt.MouseButton.LeftButton),"Export as JSON")
-        self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
+        self.assertEqual(shown,["Show in folder","Rename","Duplicate","Export","Delete"])
         self.assertEqual(read_json(path)["messages"][-1]["content"],"mock reply")
 
     def test_export_is_one_menu_item_that_opens_the_two_formats(self):
@@ -226,7 +229,7 @@ class ChatNavigationTests(unittest.TestCase):
         path=self.state/"chat.md"
         with patch("gui.app.QFileDialog.getSaveFileName",return_value=(str(path),"Markdown")) as dialog:
             shown=self.choose_from_menu(lambda:QTest.mouseClick(self.window.chat_menu_button,Qt.MouseButton.LeftButton),"Export as Markdown")
-        self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
+        self.assertEqual(shown,["Show in folder","Rename","Duplicate","Export","Delete"])
         self.assertTrue(dialog.call_args.args[2].endswith(".md"));self.assertIn("*.md",dialog.call_args.args[3])
         text=path.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("# What is 2+2?\n"));self.assertIn("## You\n\nWhat is 2+2?",text);self.assertIn("\n\nIt is **four**.\n",text)
@@ -250,23 +253,23 @@ class ChatNavigationTests(unittest.TestCase):
 
     def test_empty_drafts_only_enter_history_when_a_message_is_sent(self):
         self.assertEqual(self.window.chats,[])
-        self.assertEqual(read_json(self.state/"chats.json",[]),[])
+        self.assertEqual(ChatStore(self.state).load()[0],[])
         for _ in range(3): self.window._new_chat()
         draft_id=self.window.current_chat["id"]
         self.assertEqual(self.window.chat_list.count(),0)
-        self.assertEqual(read_json(self.state/"chats.json",[]),[])
+        self.assertEqual(ChatStore(self.state).load()[0],[])
         self.window.composer.setPlainText("unsent draft")
         self.window._new_chat()
         self.assertNotEqual(self.window.current_chat["id"],draft_id)
         self.assertEqual(self.window.chats,[])
         self.reply("first sent message")
-        saved=read_json(self.state/"chats.json")
+        saved=ChatStore(self.state).load()[0]
         self.assertEqual(len(saved),1)
         self.assertEqual(saved[0]["messages"][0]["content"],"first sent message")
         self.reply("second sent message")
-        self.assertEqual(len(read_json(self.state/"chats.json")),1)
+        self.assertEqual(len(ChatStore(self.state).load()[0]),1)
         self.window._new_chat();self.window.close()
-        self.assertEqual(len(read_json(self.state/"chats.json")),1)
+        self.assertEqual(len(ChatStore(self.state).load()[0]),1)
 
     def test_temporary_notice_occupies_the_empty_canvas_and_yields_to_messages(self):
         self.window._new_chat(temporary=True);self.app.processEvents()
@@ -289,7 +292,7 @@ class ChatNavigationTests(unittest.TestCase):
         try:
             self.assertEqual([c["id"] for c in window.chats],[sent["id"]])
         finally: window.close()
-        self.assertEqual(read_json(state/"chats.json"),[sent])
+        self.assertEqual(ChatStore(state).load()[0],[sent])
 
     def test_history_is_always_listed_and_settings_persist_across_restart(self):
         self.reply("persistent chat")
@@ -873,12 +876,12 @@ class ChatNavigationTests(unittest.TestCase):
         first_title=first["title"]
         position=w.chat_list.visualItemRect(w.chat_list.item(w.chats.index(first))).center()
         shown=self.choose_from_menu(lambda:w._chat_context_menu(position),"Duplicate")
-        self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
+        self.assertEqual(shown,["Show in folder","Rename","Duplicate","Export","Delete"])
         self.assertIs(w.current_chat,second,"the chat that was open stays open")
         copy_=w.chats[0];self.assertEqual(copy_["title"],f"{first_title} (copy)");self.assertNotEqual(copy_["id"],first["id"])
         self.assertEqual(copy_["messages"],first["messages"]);self.assertIsNot(copy_["messages"],first["messages"])
         copy_["messages"][0]["content"]="changed";self.assertNotEqual(first["messages"][0]["content"],"changed")      # a real copy, not a shared list
-        self.assertEqual(len(w.chats),3);self.assertEqual(len(read_json(self.state/"chats.json")),3)
+        self.assertEqual(len(w.chats),3);self.assertEqual(len(ChatStore(self.state).load()[0]),3)
         w._duplicate_chat(copy_["id"]);self.assertEqual(w.chats[0]["title"],f"{first_title} (copy 2)","copying a copy does not stack suffixes")
         w._duplicate_chat(first["id"]);self.assertEqual(w.chats[0]["title"],f"{first_title} (copy 3)")
 
@@ -1173,9 +1176,9 @@ class ChatNavigationTests(unittest.TestCase):
             QTest.mouseMove(vp,QPoint(rect.right()-12,rect.center().y()))
             self.assertEqual(lst.dots_row,1);self.assertEqual(vp.cursor().shape(),Qt.CursorShape.PointingHandCursor)
             with patch("gui.app.QMenu",Menu): QTest.mouseClick(vp,Qt.MouseButton.LeftButton,pos=QPoint(rect.right()-12,rect.center().y()))
-            self.assertEqual(states,[{"Rename":True,"Duplicate":True,"Export":True,"Delete":True}])   # another chat can be managed freely mid-reply
+            self.assertEqual(states,[{"Show in folder":True,"Rename":True,"Duplicate":True,"Export":True,"Delete":True}])   # another chat can be managed freely mid-reply
             with patch("gui.app.QMenu",Menu): w._show_chat_menu(current,QPoint(0,0))
-            self.assertEqual(states[-1],{"Rename":True,"Duplicate":True,"Export":True,"Delete":False})   # the chat being written into can be anything but deleted
+            self.assertEqual(states[-1],{"Show in folder":True,"Rename":True,"Duplicate":True,"Export":True,"Delete":False})   # the chat being written into can be anything but deleted
             states.pop()
             with patch("gui.app.QMenu",Menu): w.chat_list.customContextMenuRequested.emit(QPoint(rect.right()-12,rect.center().y()))
             self.assertEqual(len(states),2)                                          # right-click opens it too
@@ -1277,14 +1280,14 @@ class ChatNavigationTests(unittest.TestCase):
         for label,method in (("Rename","_rename_chat"),("Duplicate","_duplicate_chat"),("Export as JSON","_export_chat"),("Delete","_delete_chat")):
             with patch.object(self.window,method) as callback:
                 shown=self.choose_from_menu(lambda:self.window._chat_context_menu(position),label)
-                self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
+                self.assertEqual(shown,["Show in folder","Rename","Duplicate","Export","Delete"])
                 callback.assert_called_once_with(saved_id)
 
     def test_rename_persists_while_temporary_chat_remains_private(self):
         self.reply("saved chat");saved_id=self.window.current_chat["id"]
         self.window._new_chat(temporary=True);self.reply("temporary secret")
         self.window._rename_chat(saved_id);self.type_into_rename_popup("  My Aurora 🌌  ")
-        saved=read_json(self.state/"chats.json")
+        saved=ChatStore(self.state).load()[0]
         self.assertEqual(saved[0]["title"],"My Aurora 🌌")
         self.assertNotIn("temporary secret",str(saved))
         self.assertTrue(self.window.current_chat["temporary"])
@@ -1301,7 +1304,7 @@ class ChatNavigationTests(unittest.TestCase):
         QTest.keyClick(prompt.input,Qt.Key.Key_Return);self.assertTrue(prompt.isVisible())   # Enter does not save it either
         prompt.dismiss()
         self.assertEqual(chat["title"],"original title")
-        self.assertEqual(read_json(self.state/"chats.json")[0]["title"],"original title")
+        self.assertEqual(ChatStore(self.state).load()[0][0]["title"],"original title")
 
     def test_rename_is_an_in_app_popup_not_a_system_dialog(self):
         self.reply("first chat");chat=self.window.current_chat;prompt=self.window.rename_prompt
@@ -1309,7 +1312,7 @@ class ChatNavigationTests(unittest.TestCase):
         with patch("PySide6.QtWidgets.QInputDialog.getText") as native:
             shown=self.choose_from_menu(lambda:self.window._open_chat_menu(),"Rename")
             native.assert_not_called()
-        self.assertEqual(shown,["Rename","Duplicate","Export","Delete"])
+        self.assertEqual(shown,["Show in folder","Rename","Duplicate","Export","Delete"])
         self.assertTrue(prompt.isVisible());self.assertIs(prompt.parent(),self.window)          # drawn inside the window
         self.assertEqual(prompt.geometry(),self.window.rect())                                  # covering all of it
         self.assertEqual(prompt.input.text(),"first chat");self.assertEqual(prompt.input.selectedText(),"first chat")   # typing replaces the old name
@@ -1317,7 +1320,7 @@ class ChatNavigationTests(unittest.TestCase):
         prompt.input.setText("  Trip   plan  ");QTest.mouseClick(prompt.save_button,Qt.MouseButton.LeftButton)
         self.assertFalse(prompt.isVisible());self.assertEqual(chat["title"],"Trip plan")
         self.assertEqual(self.window.chat_list.item(0).text(),"Trip plan")
-        self.assertEqual(read_json(self.state/"chats.json")[0]["title"],"Trip plan")
+        self.assertEqual(ChatStore(self.state).load()[0][0]["title"],"Trip plan")
 
     def test_a_click_on_the_backdrop_closes_the_rename_popup_without_renaming(self):
         self.reply("keep this");chat=self.window.current_chat;prompt=self.window.rename_prompt
@@ -1337,7 +1340,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.window._delete_chat(newer_id)
         self.assertEqual(self.window.current_chat["id"],older_id)
         self.window._delete_chat(older_id)
-        self.assertEqual(read_json(self.state/"chats.json"),[])
+        self.assertEqual(ChatStore(self.state).load()[0],[])
         self.assertEqual(self.window.chat_title.text(),"New Chat")
         self.assertEqual(self.window.chat_list.count(),0)
 
@@ -1348,16 +1351,16 @@ class ChatNavigationTests(unittest.TestCase):
         self.window._delete_chat(saved_id)
         self.assertEqual(self.window.current_chat["id"],temporary_id)
         self.assertEqual(self.window.current_chat["messages"][0]["content"],"private content")
-        self.assertEqual(read_json(self.state/"chats.json"),[])
+        self.assertEqual(ChatStore(self.state).load()[0],[])
 
     def test_failed_history_writes_roll_back_rename_and_delete(self):
         self.reply("keep me");chat=self.window.current_chat
-        with patch("gui.app.atomic_json",side_effect=OSError("test disk failure")):
+        with patch("gui.chat_store.atomic_json",side_effect=OSError("test disk failure")):
             self.window._rename_chat(chat["id"]);self.type_into_rename_popup("replacement")
             self.window._delete_chat(chat["id"])
         self.assertEqual(chat["title"],"keep me")
         self.assertEqual(self.window.chats,[chat])
-        self.assertEqual(read_json(self.state/"chats.json"),[chat])
+        self.assertEqual(ChatStore(self.state).load()[0],[chat])
 
 
 if __name__=="__main__":unittest.main()

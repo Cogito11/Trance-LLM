@@ -21,7 +21,9 @@ from PySide6.QtWidgets import QApplication, QMenu
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_gguf import chat_model, write as write_gguf  # noqa: E402
+from qt_cleanup import destroy_windows  # noqa: E402
 
+from gui.chat_store import ChatStore
 from gui import theme  # noqa: E402
 from gui.app import MainWindow  # noqa: E402
 from gui.backends.router import BackendRouter  # noqa: E402
@@ -216,7 +218,7 @@ class WindowCase(AppCase):
 
     def tearDown(self):
         for window in getattr(self, "windows", []): window.close()
-        self.app.processEvents()
+        destroy_windows(); self.app.processEvents()
         for p in reversed(self.patches): p.stop()
         sheet = theme.apply_palette(theme.DEFAULT_PALETTE)
         if self.app.styleSheet() != sheet: self.app.setStyleSheet(sheet)
@@ -620,7 +622,7 @@ class ChatActionTests(WindowCase):
         self.assertEqual([c["id"] for c in w.chats], [chat["id"]])
         self.assertEqual(chat["title"], "Draft a polite apology")                             # named from the first message, like any chat
         self.assertEqual(w.chat_list.count(), 1); self.assertEqual(w.chat_list.currentRow(), 0)
-        saved = read_json(self.state / "chats.json")
+        saved = ChatStore(self.state).load()[0]
         self.assertEqual((len(saved), len(saved[0]["messages"]), "temporary" in saved[0]), (1, 4, False))
         self.assertEqual((w.chat_title.text(), w.temporary_chat_button.isChecked()), ("Chat", False))
         self.assertFalse(w.save_chat_button.isVisibleTo(w)); self.assertTrue(w.chat_menu_button.isVisibleTo(w))
@@ -635,7 +637,7 @@ class ChatActionTests(WindowCase):
         self.choose_from_menu(lambda: w._open_chat_menu(), "Rename")
         w.rename_prompt.input.setText("  My   plan "); QTest.keyClick(w.rename_prompt.input, Qt.Key.Key_Return)
         self.assertEqual(chat["title"], "My plan"); self.assertEqual(w.chats, [])             # renamed, still not in history
-        self.assertEqual(read_json(self.state / "chats.json", []), [])
+        self.assertEqual(ChatStore(self.state).load()[0], [])
         QTest.mouseClick(w.save_chat_button, Qt.MouseButton.LeftButton)
         self.assertEqual([c["title"] for c in w.chats], ["My plan"])
 
@@ -650,11 +652,11 @@ class ChatActionTests(WindowCase):
         w = self.w; chat = self.chat_with(w); w.chats.append(chat); self.show_chat(w, chat)
         w._save_temporary_chat(); self.assertEqual(len(w.chats), 1)
 
-    def test_header_menu_is_the_same_rename_duplicate_export_delete_as_the_sidebar(self):
+    def test_header_menu_offers_the_same_actions_as_the_sidebar(self):
         w = self.w; chat = self.chat_with(w); w.chats.append(chat); w._refresh_chats(); self.show_chat(w, chat)
         header = self.choose_from_menu(lambda: w._open_chat_menu(), "")
         sidebar = self.choose_from_menu(lambda: w._chat_context_menu(w.chat_list.visualItemRect(w.chat_list.item(0)).center()), "")
-        self.assertEqual([t for t, _ in header], ["Rename", "Duplicate", "Export", "Delete"])
+        self.assertEqual([t for t, _ in header], ["Show in folder", "Rename", "Duplicate", "Export", "Delete"])
         self.assertEqual(header, sidebar)
 
     def test_while_a_reply_is_written_the_open_chat_can_be_renamed_and_copied_but_not_deleted(self):
@@ -663,7 +665,7 @@ class ChatActionTests(WindowCase):
             w.operation = "chat"; w.reply_chat = chat; w._set_busy(True)               # the header menu always belongs to the open chat, which the reply is being written into
             shown = self.choose_from_menu(lambda: w._open_chat_menu(), "")
             w.operation = None; w._set_busy(False)
-        self.assertEqual(shown, [("Rename", True), ("Duplicate", True), ("Export", True), ("Delete", False)])
+        self.assertEqual(shown, [("Show in folder", True), ("Rename", True), ("Duplicate", True), ("Export", True), ("Delete", False)])
 
     def test_header_menu_actions_target_the_open_chat(self):
         w = self.w; chat = self.chat_with(w); w.chats.append(chat); w._refresh_chats(); self.show_chat(w, chat)
@@ -675,7 +677,7 @@ class ChatActionTests(WindowCase):
     def test_delete_from_the_header_removes_a_saved_chat_and_discards_a_temporary_one(self):
         w = self.w; saved = self.chat_with(w, (("keep me?", "no"),)); w.chats.append(saved); w._save_chats(); w._refresh_chats(); self.show_chat(w, saved)
         self.choose_from_menu(lambda: w._open_chat_menu(), "Delete")
-        self.assertEqual((w.chats, read_json(self.state / "chats.json")), ([], []))
+        self.assertEqual((w.chats, ChatStore(self.state).load()[0]), ([], []))
         self.assertEqual(w.chat_title.text(), "New Chat")
         temporary = self.chat_with(w, temporary=True, title="Temporary chat"); self.show_chat(w, temporary)
         self.choose_from_menu(lambda: w._open_chat_menu(), "Delete")

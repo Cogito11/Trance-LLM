@@ -35,9 +35,12 @@ class RenamePrompt(ModalOverlay):
         self.cancel_button.clicked.connect(self.dismiss)
 
     # ---- showing
-    def ask(self, chat_id: str, current_title: str):
-        """Open the popup for one chat, with its present name selected so typing replaces it."""
+    def ask(self, chat_id: str, current_title: str, *, heading: str = "Rename chat", placeholder: str = "Chat name", save: str = "Save"):
+        """Open the popup for one chat, with its present name selected so typing replaces it. Sidebar folders are named
+        here too, with their own words."""
         self._chat_id, self._original = chat_id, current_title
+        self.title.setText(heading); self.save_button.setText(save)
+        self.input.setPlaceholderText(placeholder); self.input.setAccessibleName(placeholder)
         self.input.setText(current_title)
         self._update_save()
         self.open()

@@ -3,6 +3,7 @@
 No engine process is started; generation is mocked out.
 """
 import copy
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,10 +14,14 @@ from PySide6.QtGui import QGuiApplication, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QToolTip
 
+from gui.chat_store import ChatStore
 from gui import theme
 from gui.app import MainWindow
-from gui.storage import atomic_json, completed_context, new_chat, read_json
+from gui.storage import completed_context, new_chat
 from gui.widgets import FOOTER_MARK, STYLE, Transcript, reply_status
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from qt_cleanup import destroy_windows  # noqa: E402
 
 
 def metrics(tokens=612, seconds=14.3, speed=42.66, reason="stop"):
@@ -48,7 +53,7 @@ class FooterCase(unittest.TestCase):
 
     def tearDown(self):
         for w in getattr(self, "windows", []): w.operation = None; w.close()
-        self.app.processEvents()
+        destroy_windows(); self.app.processEvents()
         sheet = theme.apply_palette(theme.DEFAULT_PALETTE)
         if self.app.styleSheet() != sheet: self.app.setStyleSheet(sheet)
         for p in self.patches: p.stop()
@@ -56,7 +61,9 @@ class FooterCase(unittest.TestCase):
 
     # ---- helpers ---------------------------------------------------------------------------------------------------
     def window(self, chats=()):
-        atomic_json(self.state / "chats.json", list(chats))
+        store = ChatStore(self.state)
+        for chat in chats:
+            store.save(chat, chats, [])
         w = MainWindow(state_dir=self.state, binary=Path("/unused-cpu-test-engine")); w.timer.stop()
         self.windows = getattr(self, "windows", []) + [w]
         p = patch.object(w.engine, "generate"); self.mock_generate = p.start(); self.addCleanup(p.stop)
@@ -82,7 +89,7 @@ class FooterCase(unittest.TestCase):
         w._set_busy(on)
 
     def saved_titles(self):
-        return [c["title"] for c in read_json(self.state / "chats.json")]
+        return [c["title"] for c in ChatStore(self.state).load()[0]]
 
 
 class SendStopButtonTests(FooterCase):
@@ -287,7 +294,7 @@ class EditTests(FooterCase):
         self.assertFalse(prompt.isVisible())
         message = w.current_chat["messages"][1]
         self.assertEqual((message["content"], message["edited"]), ("A better answer.", True))
-        self.assertEqual(read_json(self.state / "chats.json")[0]["messages"][1]["content"], "A better answer.")
+        self.assertEqual(ChatStore(self.state).load()[0][0]["messages"][1]["content"], "A better answer.")
         self.assertIn("A better answer.", w.transcript.toPlainText())
         self.assertEqual(self.parts(w, 1)["status"][1], "edited")
         self.assertEqual(message["metrics"]["generated_tokens"], 612, "the speed is still the original generation's")
@@ -324,7 +331,7 @@ class EditTests(FooterCase):
         w = self.window(); chat = saved_chat(exchanges=1); chat["temporary"] = True
         w.current_chat = chat; w._display_chat(); self.settle()
         self.click(w, 1, "edit"); w.edit_prompt.input.setPlainText("private edit"); QTest.mouseClick(w.edit_prompt.save_button, Qt.MouseButton.LeftButton)
-        self.assertEqual(chat["messages"][1]["content"], "private edit"); self.assertEqual(read_json(self.state / "chats.json"), [])
+        self.assertEqual(chat["messages"][1]["content"], "private edit"); self.assertEqual(ChatStore(self.state).load()[0], [])
 
 
 class BranchTests(FooterCase):
@@ -390,7 +397,7 @@ class DeleteTests(FooterCase):
         self.assertIn("Click again", self.parts(w, 3)["delete"][1])
         self.click(w, 3, "delete")
         self.assertEqual(w.current_chat["messages"], before[:3] + before[4:], "only the reply is gone: the question it answered stays")
-        self.assertEqual(read_json(self.state / "chats.json")[0]["messages"], before[:3] + before[4:])
+        self.assertEqual(ChatStore(self.state).load()[0][0]["messages"], before[:3] + before[4:])
         self.assertEqual([i for i, _ in w.transcript._footers], [0, 1, 2, 3, 4]); self.assertNotIn("answer 2", w.transcript.toPlainText())
         self.assertIn("question 2", w.transcript.toPlainText())
         self.assertEqual(w.transcript._armed, -1)
@@ -416,7 +423,7 @@ class DeleteTests(FooterCase):
         self.assertEqual([c["title"] for c in w.chats], ["Older"]); self.assertEqual(w.current_chat["title"], "Older")
         self.assertEqual(self.saved_titles(), ["Older"])
         for index in (1, 0): self.click(w, index, "delete"); self.click(w, index, "delete")
-        self.assertEqual(w.chats, []); self.assertEqual(w.chat_title.text(), "New Chat"); self.assertEqual(read_json(self.state / "chats.json"), [])
+        self.assertEqual(w.chats, []); self.assertEqual(w.chat_title.text(), "New Chat"); self.assertEqual(ChatStore(self.state).load()[0], [])
     def test_deleting_every_message_of_a_temporary_chat_leaves_an_empty_temporary_chat(self):
         w = self.window(); chat = saved_chat(exchanges=1); chat["temporary"] = True
         w.current_chat = chat; w._display_chat(); self.settle()
@@ -566,7 +573,7 @@ class YourMessageTests(FooterCase):
         message = w.current_chat["messages"][0]
         self.assertEqual((message["content"], message.get("edited")), ("a better question", True))
         self.assertEqual(w.current_chat["messages"][1], reply)
-        self.assertIn("edited", self.parts(w, 0)["status"][1]); self.assertEqual(read_json(self.state / "chats.json")[0]["messages"][0]["content"], "a better question")
+        self.assertIn("edited", self.parts(w, 0)["status"][1]); self.assertEqual(ChatStore(self.state).load()[0][0]["messages"][0]["content"], "a better question")
 
     def test_branch_at_your_message_stops_at_that_message_and_leaves_its_reply_behind(self):
         w = self.window([saved_chat(exchanges=3)]); original = copy.deepcopy(w.current_chat["messages"])
@@ -580,7 +587,7 @@ class YourMessageTests(FooterCase):
         self.click(w, 2, "delete"); self.assertEqual(w.current_chat["messages"], before, "the first click only arms it")
         self.assertIn("Click again", self.parts(w, 2)["delete"][1]); self.assertNotIn("reply", self.parts(w, 2)["delete"][1])
         self.click(w, 2, "delete")
-        self.assertEqual(w.current_chat["messages"], before[:2] + before[3:], "its reply stays"); self.assertEqual(read_json(self.state / "chats.json")[0]["messages"], before[:2] + before[3:])
+        self.assertEqual(w.current_chat["messages"], before[:2] + before[3:], "its reply stays"); self.assertEqual(ChatStore(self.state).load()[0][0]["messages"], before[:2] + before[3:])
         self.assertIn("answer 2", w.transcript.toPlainText()); self.assertNotIn("question 2", w.transcript.toPlainText())
     def test_deleting_both_messages_of_the_only_exchange_deletes_the_chat(self):
         w = self.window([saved_chat(exchanges=1)])

@@ -83,7 +83,8 @@ def _shown(name) -> str:
 def _note(entry: dict, text: str | None, path: str, can_read: bool) -> str:
     name, size = _shown(entry.get("name")), f"{entry.get('chars', 0):,} characters"
     if text is not None:
-        saved = f"; a copy is saved in the workspace as {path}" if path else ""
+        # The workspace copy can be edited, so say which version these words are.
+        saved = f"; a copy is saved in the workspace as {path}, and this is the text as it was attached" if path else ""
         return f"[Attached file: {name}, {size}{saved}]\n{_fenced(name, text)}"
     if not path:
         return f"[Attached file: {name}, {size}. Its contents are not included here, and there is no copy in the workspace to open.]"

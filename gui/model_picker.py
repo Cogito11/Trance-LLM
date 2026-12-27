@@ -95,6 +95,7 @@ class ModelPicker(ModalOverlay):
     browse_requested = Signal()
     browse_default_requested = Signal()
     refresh_requested = Signal()
+    CARD_WIDTH = 600                 # a row's details include the memory estimate and have to fit beside its badge
 
     def __init__(self, parent):
         super().__init__(parent)

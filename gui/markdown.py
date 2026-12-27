@@ -175,6 +175,34 @@ def _prepare_normal(lines: list[str], extras: _Extras, allow_callouts: bool) -> 
     return out
 
 
+# -- links to a section of the reply ("[Setup](#setup)") --------------------------------------------------------------
+# Some models mark the target themselves, with an empty HTML anchor or a "{#name}" after a heading. Those marks are not
+# shown; `named_targets` says which words each one stands for.
+_ANCHOR_TAG = re.compile(r"""<a\s+(?:name|id)\s*=\s*["']?([^"'<>\s]+)["']?\s*(?:/>|>\s*</a>)""", re.IGNORECASE)
+_HEADING_ID = re.compile(r"^([ \t]{0,3}#{1,6}[ \t]+.*?)[ \t]*\{#([\w:.-]+)\}[ \t]*$", re.MULTILINE)
+
+
+def _hide_anchors(text: str) -> str:
+    parts = _CODE_SPAN.split(text)
+    for n in range(0, len(parts), 2): parts[n] = _ANCHOR_TAG.sub("", parts[n])
+    return _HEADING_ID.sub(r"\1", "".join(parts))
+
+
+def named_targets(text: str) -> dict[str, str]:
+    """{name: the words it marks} for the anchors a text defines itself, outside code."""
+    lines = _extract_code(text, _Extras()).split("\n")
+    plain = lambda line: re.sub(r"^[ \t]*(?:#{1,6}[ \t]+|[-*+][ \t]+|>[ \t]*)?|[*_`]+|\{#[\w:.-]+\}", "", _ANCHOR_TAG.sub("", line)).strip()
+    found = {}
+    for n, line in enumerate(lines):
+        outside = _CODE_SPAN.sub("", line)                       # an anchor written inside `code` is only being talked about
+        names = [m.group(1) for m in _ANCHOR_TAG.finditer(outside)] + [m.group(2) for m in _HEADING_ID.finditer(outside)]
+        if not names: continue
+        words = next((plain(later) for later in lines[n:n + 4] if plain(later)), "")
+        if words:
+            for name in names: found.setdefault(name, words)
+    return found
+
+
 def prepare(text: str, extras: _Extras | None = None, allow_callouts: bool = True) -> str:
     """Make model text safe and faithful before it goes to the markdown reader."""
     extras = extras if extras is not None else _Extras()
@@ -357,7 +385,7 @@ def _style(body: str, style: str) -> str:
 def _body(text: str, style: str, depth: int = 0) -> str:
     """The themed HTML for markdown text, without its outer wrapper (callouts render their contents with this)."""
     extras = _Extras()
-    text = _extract_code(text, extras)
+    text = _hide_anchors(_extract_code(text, extras))
     document = QTextDocument()
     document.setMarkdown(prepare(text, extras, allow_callouts=depth < 2), QTextDocument.MarkdownFeature.MarkdownDialectGitHub)
     match = re.search(r"<body[^>]*>(.*)</body>", document.toHtml(), re.DOTALL)

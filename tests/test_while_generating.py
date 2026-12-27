@@ -3,6 +3,7 @@
 No engine process is started; generation is mocked out (see FooterCase).
 """
 import copy
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_message_footer import FooterCase, saved_chat, exchange  # noqa: E402
-from gui.storage import read_json  # noqa: E402
+from gui.chat_store import ChatStore
 from gui.widgets import BUBBLE_MARK, FOOTER_MARK, THINK_MARK, Transcript  # noqa: E402
 
 THOUGHT = "First, the moon pulls on the ocean.\n\nSecond, there is a far-side bulge.\n\nLast, the sun adds a little."
@@ -68,8 +69,8 @@ class ChatActionsWhileReplyingTests(ReplyingCase):
                 states.append({a.text(): a.isEnabled() for a in menu.actions()}); return None
         with patch("gui.app.QMenu", Menu):
             w._show_chat_menu(w.chats[0]["id"], QPoint(0, 0)); w._show_chat_menu(w.chats[1]["id"], QPoint(0, 0))
-        self.assertEqual(states[0], {"Rename": True, "Duplicate": True, "Export": True, "Delete": False})
-        self.assertEqual(states[1], {"Rename": True, "Duplicate": True, "Export": True, "Delete": True})
+        self.assertEqual(states[0], {"Show in folder": True, "Rename": True, "Duplicate": True, "Export": True, "Delete": False})
+        self.assertEqual(states[1], {"Show in folder": True, "Rename": True, "Duplicate": True, "Export": True, "Delete": True})
 
     def test_duplicating_the_chat_being_written_into_leaves_out_the_unfinished_reply(self):
         w = self.replying([saved_chat("Open", 1)])
@@ -83,7 +84,7 @@ class ChatActionsWhileReplyingTests(ReplyingCase):
         w._delta("wer"); w._finished({"reason": "stop", "generated_tokens": 3, "elapsed_seconds": 1.0})
         self.assertEqual(w.current_chat["messages"][-1]["content"], "half an answer")
         self.assertEqual(w.chats[0]["messages"][-1]["content"], "what next?", "the copy is not touched when the reply finishes")
-        self.assertEqual(read_json(self.state / "chats.json")[1]["messages"][-1]["content"], "half an answer")
+        self.assertEqual(ChatStore(self.state).load()[0][1]["messages"][-1]["content"], "half an answer")
 
     def test_the_chat_search_keeps_working_mid_reply(self):
         w = self.replying([saved_chat("Open", 1), saved_chat("Needle", 1)])
@@ -121,7 +122,7 @@ class ViewingOtherChatsTests(ReplyingCase):
         self.assertFalse(w._busy); self.assertIsNone(w.reply_chat); self.assertIs(w.current_chat, reading)
         self.assertEqual((writing["messages"][-1]["content"], writing["messages"][-1]["status"]), ("the whole answer", "complete"))
         self.assertEqual(reading["messages"], before); self.assertIn("Finished replying in", w.statusBar().currentMessage()); self.assertIn("Writing", w.statusBar().currentMessage())
-        self.assertEqual(read_json(self.state / "chats.json")[0]["messages"][-1]["content"], "the whole answer")
+        self.assertEqual(ChatStore(self.state).load()[0][0]["messages"][-1]["content"], "the whole answer")
         self.assertEqual(w.composer.placeholderText(), "Enter a Message\u2026")
 
     def test_nothing_can_be_sent_from_another_chat_until_the_reply_is_stopped(self):
@@ -236,28 +237,48 @@ class ThinkingBoxTests(FooterCase):
         self.assertGreater(rect.height(), 60)
 
     def test_the_box_can_be_collapsed_and_opened_again_while_it_is_still_thinking(self):
-        messages = self.messages(); t = self.transcript(messages)
+        messages = self.messages(); messages[1]["thinking"] += "\nThen a fourth line."
+        t = self.transcript(messages)
         t._link_clicked(QUrl("think:1"))
         self.assertIs(messages[1]["thinking_open"], False)
         text = t.toPlainText()
-        self.assertIn("Thinking\u2026", text); self.assertIn("Last, the sun adds a little.", text, "the line being written is shown")
+        self.assertIn("Thinking\u2026", text); self.assertIn("Then a fourth line.", text, "the line being written is shown")
         self.assertNotIn("First, the moon", text); self.assertEqual(len(t._thinks), 1, "still outlined")
         t._link_clicked(QUrl("think:1"))
         self.assertIs(messages[1]["thinking_open"], True); self.assertIn("First, the moon", t.toPlainText())
 
-    def test_the_collapsed_box_shows_one_line_and_is_the_same_height_however_much_has_been_written(self):
-        messages = self.messages(thinking_open=False); t = self.transcript(messages, width=520)
-        short = next(t._think_rects()).height()
-        messages[1]["thinking"] += "\n\n" + "and then a very long final line about tides and moons and suns " * 6
-        t.render(messages); self.settle()
-        self.assertAlmostEqual(next(t._think_rects()).height(), short, delta=1)
-        self.assertIn("\u2026", t.toPlainText()); self.assertNotIn("First, the moon", t.toPlainText())
+    def lines_shown(self, t):
+        """The preview's lines: everything in the box under its header."""
+        rows = [row for row in re.split("[\u2028\n]", t.toPlainText()) if "word" in row]
+        return rows
 
-    def test_the_live_line_is_cut_again_when_the_view_is_resized(self):
-        messages = self.messages(thinking_open=False, thinking="word " * 80); t = self.transcript(messages, width=900)
-        wide = t.toPlainText()
+    def test_a_long_line_in_the_collapsed_box_goes_on_to_the_next_line(self):
+        messages = self.messages(thinking_open=False, thinking=" ".join(f"word{i}" for i in range(20))); t = self.transcript(messages, width=420)
+        rows = self.lines_shown(t)
+        self.assertGreater(len(rows), 1); self.assertEqual(" ".join(rows).split(), [f"word{i}" for i in range(20)], "nothing is cut off")
+        self.assertEqual(t.horizontalScrollBar().maximum(), 0)
+
+    def test_the_collapsed_box_keeps_the_last_few_lines_and_stops_growing(self):
+        messages = self.messages(thinking_open=False); t = self.transcript(messages, width=520)
+        messages[1]["thinking"] += "\n\n" + "and then a very long final line about tides and moons and suns " * 12
+        t.render(messages); self.settle()
+        height = next(t._think_rects()).height()
+        messages[1]["thinking"] += "and then a very long final line about tides and moons and suns " * 12 + "\n\nthe newest words"
+        t.render(messages); self.settle()
+        self.assertAlmostEqual(next(t._think_rects()).height(), height, delta=2)
+        self.assertIn("the newest words", t.toPlainText()); self.assertNotIn("First, the moon", t.toPlainText())
+
+    def test_the_preview_is_wrapped_again_when_the_view_is_resized(self):
+        messages = self.messages(thinking_open=False, thinking="word " * 40); t = self.transcript(messages, width=900)
+        wide = self.lines_shown(t)
         t.resize(480, 460); QTest.qWait(200); self.settle()
-        self.assertLess(len(t.toPlainText()), len(wide), "a narrower view shows less of the line")
+        self.assertGreater(len(self.lines_shown(t)), len(wide))
+
+    def test_emoji_do_not_upset_the_wrapping(self):
+        text = "\U0001F319 word " * 60
+        t = Transcript(actions=True)
+        lines = t._preview_lines(text, t._thinking_font(), 200)
+        self.assertEqual(len(lines), 3); self.assertTrue(all(line.strip("\U0001F319 word") == "" for line in lines), lines)
 
     def test_a_finished_collapsed_block_is_just_its_header_with_room_below_it(self):
         messages = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "The answer", "status": "complete", "thinking": THOUGHT, "thinking_seconds": 9.0}]

@@ -25,7 +25,7 @@ MAX_SEARCH_BYTES = 20 << 20         # how much one search reads before it gives 
 MAX_SEARCH_MATCHES = 60
 MAX_DEPTH = 6
 MAX_COPY_BYTES = 100 << 20          # what a branched or duplicated chat takes with it
-ATTACHMENTS = "attachments"         # where the person's attached files are copied; the model may read them but not change them
+ATTACHMENTS = "attachments"         # where the person's attached files are copied; the model works on these copies like any file
 MAX_PICTURE_BYTES = 20 << 20
 PICTURE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
 # A folder the person chose elsewhere is often a project: bigger and deeper than one made here.
@@ -335,10 +335,11 @@ class Workspace:
             raise WorkspaceError(f"That path cannot be used: {getattr(error, 'strerror', None) or error}") from error
         return current, "/".join(parts)
 
-    def _locate_for_writing(self, relative) -> tuple[Path, str]:
+    def _locate_new_file(self, relative) -> tuple[Path, str]:
+        """Where a new or renamed file may go."""
         path, shown = self._locate(relative)
-        if shown.split("/")[0].rstrip().casefold() == ATTACHMENTS:
-            raise WorkspaceError(f"Files in '{ATTACHMENTS}' are the user's originals and cannot be changed. Save your own version outside that folder.")
+        if shown.rstrip().casefold() == ATTACHMENTS:           # a file of this name would stop anything else being attached
+            raise WorkspaceError(f"'{ATTACHMENTS}' is the folder attached files are copied into. Give a file name inside it, or another name.")
         return path, shown
 
     def add_attachment(self, name: str, data: bytes) -> str:
@@ -464,7 +465,7 @@ class Workspace:
 
     def plan_create(self, relative, content) -> Change:
         if not isinstance(content, str): raise WorkspaceError("'content' must be text.")
-        path, shown = self._locate_for_writing(relative)
+        path, shown = self._locate_new_file(relative)
         if path.exists():
             raise WorkspaceError(f"'{shown}' already exists. Change it with edit_file, or choose another name.")
         if not self.external and len(self.list_files()[0]) >= MAX_FILES:
@@ -474,7 +475,7 @@ class Workspace:
     def plan_edit(self, relative, old_text, new_text) -> Change:
         if not isinstance(old_text, str) or not isinstance(new_text, str) or not old_text:
             raise WorkspaceError("Give 'old_text' (copied exactly from the file) and 'new_text'.")
-        path, shown = self._locate_for_writing(relative)
+        path, shown = self._locate(relative)
         before = self._read_bytes(path, shown)
         text = before.decode("utf-8-sig")
         newline = "\r\n" if "\r\n" in text else "\n"
@@ -488,7 +489,7 @@ class Workspace:
         return Change("edit", shown, before, after)
 
     def plan_folder(self, relative) -> Change:
-        path, shown = self._locate_for_writing(relative)
+        path, shown = self._locate(relative)
         if os.path.lexists(path): raise WorkspaceError(f"'{shown}' already exists.")
         if not self.external and len(self.scan()[1]) + len(shown.split("/")) > MAX_FOLDERS:
             raise WorkspaceError(f"This workspace already holds {MAX_FOLDERS} folders.")
@@ -496,8 +497,8 @@ class Workspace:
 
     def plan_rename(self, relative, new_relative) -> Change:
         """Rename or move one file within the workspace, never onto another."""
-        source, shown = self._locate_for_writing(relative)
-        target, new_shown = self._locate_for_writing(new_relative)
+        source, shown = self._locate(relative)
+        target, new_shown = self._locate_new_file(new_relative)
         try: info = os.lstat(source)
         except OSError: raise WorkspaceError(f"There is no file named '{shown}' in the workspace.") from None
         if not stat.S_ISREG(info.st_mode): raise WorkspaceError(f"'{shown}' is not a file. Only files can be renamed.")
@@ -510,7 +511,7 @@ class Workspace:
 
     def apply(self, change: Change) -> None:
         """Make an approved change. Everything is checked again: time has passed since it was planned."""
-        path, shown = self._locate_for_writing(change.path)
+        path, shown = self._locate(change.path)
         try:
             if change.kind == "folder":
                 self.plan_folder(change.path)

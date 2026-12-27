@@ -1,7 +1,7 @@
 """Pictures and text files attached to messages, and speech a model produced: where they are kept and how they are read.
 
-No Qt in here (``prepare_image`` is in ``gui/attachments.py``). Media never goes into ``chats.json``: each file lives in
-``<state>/media/`` under a random name and a message only remembers that name, as
+No Qt in here (``prepare_image`` is in ``gui/attachments.py``). Each chat JSON references files stored in
+``Chats/media/`` under randomly generated names, for example
 
 * a message of yours: ``"images": [{"file": "3fa9.jpg", "name": "cat.jpg", "width": 800, "height": 600}]`` and
   ``"files": [{"file": "9c1d.txt", "name": "data.csv", "chars": 1234}]`` (see ``gui/documents.py``)

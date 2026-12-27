@@ -96,15 +96,22 @@ class AttachmentWorkspaceTests(unittest.TestCase):
         self.assertEqual(safe_name("../../.env"), "env"); self.assertEqual(safe_name("CON.txt"), "CON_.txt")
         self.assertEqual(safe_name('a<b>:"c".md'), "a_b___c_.md"); self.assertLess(len(safe_name("é" * 300 + ".txt").encode()), 120)
 
-    def test_the_model_can_read_attachments_but_not_change_them(self):
+    def test_the_model_can_work_on_attachments_like_any_file(self):
         self.ws.add_attachment("a.txt", b"hello")
-        self.assertEqual(self.ws.read("attachments/a.txt"), "hello")
-        for attempt in (lambda: self.ws.plan_create("attachments/b.txt", "x"), lambda: self.ws.plan_create("Attachments/b.txt", "x"),
-                        lambda: self.ws.plan_create("./attachments/b.txt", "x"), lambda: self.ws.plan_edit("attachments/a.txt", "hello", "bye"),
-                        lambda: self.ws.plan_rename("attachments/a.txt", "a.txt"), lambda: self.ws.plan_folder("attachments/sub")):
+        self.ws.apply(self.ws.plan_edit("attachments/a.txt", "hello", "bye"))
+        self.ws.apply(self.ws.plan_create("attachments/b.txt", "x"))
+        self.ws.apply(self.ws.plan_folder("attachments/sub"))
+        self.ws.apply(self.ws.plan_rename("attachments/a.txt", "attachments/sub/a.txt"))
+        self.ws.apply(self.ws.plan_rename("attachments/b.txt", "b.txt"))
+        self.ws.apply(self.ws.plan_create("notes.txt", "n")); self.ws.apply(self.ws.plan_rename("notes.txt", "attachments/notes.txt"))
+        self.assertEqual(self.ws.read("attachments/sub/a.txt"), "bye")
+        self.assertEqual(self.ws.add_attachment("a.txt", b"hello"), "attachments/a.txt")          # attaching it again brings the original back
+
+    def test_nothing_can_take_the_name_of_the_attachments_folder(self):
+        self.ws.apply(self.ws.plan_create("x.txt", "x"))
+        for attempt in (lambda: self.ws.plan_create("attachments", "x"), lambda: self.ws.plan_create("./Attachments", "x"),
+                        lambda: self.ws.plan_rename("x.txt", "attachments")):
             with self.assertRaises(WorkspaceError): attempt()
-        self.ws.apply(self.ws.plan_create("notes.txt", "x"))
-        with self.assertRaises(WorkspaceError): self.ws.plan_rename("notes.txt", "attachments/notes.txt")
 
     def test_a_linked_attachments_folder_is_refused(self):
         outside = Path(self.temp.name) / "outside"; outside.mkdir()
@@ -158,6 +165,18 @@ class AttachmentWindowTests(WindowCase):
         w._attach([self.pic("cat.png")]); messages = self.send("look")
         self.assertEqual(messages[0]["images"][0]["path"], "attachments/cat.png")
         self.assertTrue((self.folder() / "attachments" / "cat.png").is_file())
+
+    def test_a_renamed_attachment_is_still_pointed_at(self):
+        w = self.w; self.load("plain"); self.switch("read_file", "rename_file")
+        w.settings_page.attachments_card.inline.click()
+        w._attach([self.text()]); self.send("look")
+        w.agent_tools.approval.setCurrentIndex(1)
+        with patch.object(w.engine, "generate"):
+            w.composer.setPlainText("rename it"); w._send_chat()
+            w._finished(dict(reason="stop", generated_tokens=1, elapsed_seconds=1.0, prompt_tokens=10, context_length=4096,
+                             tool_calls=[call("rename_file", {"path": "attachments/notes.txt", "new_path": "attachments/kept.txt"})]))
+        self.assertEqual(w.current_chat["messages"][0]["files"][0]["path"], "attachments/kept.txt")
+        self.assertTrue((self.folder() / "attachments" / "kept.txt").is_file())
 
     def test_a_temporary_chat_leaves_no_files_until_it_is_saved(self):
         w = self.w; self.load("plain")

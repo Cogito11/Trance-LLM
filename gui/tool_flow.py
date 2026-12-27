@@ -133,6 +133,7 @@ class ToolFlow(QObject):
 
     def _apply(self, change):
         outcome = agent_tools.apply(change, self._workspace())
+        if change.kind == "rename" and outcome.status == "ok": self.window._follow_attachment(self.window.reply_chat, change.path, change.new_path)
         self.window.refresh_workspace_label()
         return outcome
 
@@ -171,7 +172,7 @@ class ToolFlow(QObject):
         self._records, self._next = [], 0
         self._text_start, self._thinking_start = len(message.get("content", "")), len(message.get("thinking", ""))
         self._break_text = self._break_thinking = True
-        self.window._save_chats()
+        self.window._save_chats(self.window.reply_chat)
         self.window._render_active()
         self.window.engine.generate(self._model, session.messages(), session.request_settings())
 

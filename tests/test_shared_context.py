@@ -7,6 +7,7 @@ from unittest.mock import patch
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
+from gui.chat_store import ChatStore
 from gui import shared_context
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -70,7 +71,11 @@ class SharedContextTests(WindowCase):
         self.assertIn("Trance", model.detail.text())
         self.load(self.gguf[0])
         self.assertIn("Qwen Tiny", model.detail.text())
-        QTest.qWait(30)
+        # Nested scroll layouts may need several Qt event turns after the model changes.
+        for _ in range(30):
+            QTest.qWait(10)
+            if all(s.height() >= s.heightForWidth(s.width()) for s in w.tools.switches.values()):
+                break
         for switch in w.tools.switches.values():
             self.assertGreaterEqual(switch.height(), switch.heightForWidth(switch.width()))
         w.tools.clear()
@@ -91,7 +96,7 @@ class SharedContextTests(WindowCase):
             w.tools.clear()
             self.assertEqual(self.send("again"), [dict(role="user", content="hello"), dict(role="assistant", content="reply"),
                                                     dict(role="user", content="again")])
-        self.assertNotIn("Shared context", (self.state / "chats.json").read_text())
+        self.assertNotIn("Shared context", str(ChatStore(self.state).load()[0]))
 
     def test_gguf_context_excludes_paths_and_uses_previous_turn_counts(self):
         w = self.w
@@ -111,7 +116,7 @@ class SharedContextTests(WindowCase):
             self.assertIn(expected, text)
         self.assertNotIn(str(self.state.parent), text)
         self.assertEqual(w.current_chat["messages"][-2]["content"], "how much?")
-        self.assertNotIn("Shared context", (self.state / "chats.json").read_text())
+        self.assertNotIn("Shared context", str(ChatStore(self.state).load()[0]))
 
     def test_per_chat_in_memory_only(self):
         w = self.w

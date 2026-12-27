@@ -21,7 +21,8 @@ FILE_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9:
               12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 32: "BF16"}
 _WANTED = {"general.architecture", "general.name", "general.file_type", "general.size_label", "general.license", "general.finetune",
            "general.quantized_by", "general.organization"}
-_ARCH_SUFFIXES = (".context_length", ".block_count", ".embedding_length", ".attention.head_count", ".expert_count")   # per-architecture keys
+_ARCH_SUFFIXES = (".context_length", ".block_count", ".embedding_length", ".attention.head_count", ".expert_count",
+                  ".attention.head_count_kv", ".attention.key_length", ".attention.value_length")   # per-architecture keys
 # One part of a split model: ``<stem>-00001-of-00003.gguf``. Every module that deals with split files uses this.
 SPLIT_PART = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<count>\d{5})(?P<ext>\.gguf)$", re.IGNORECASE)
 
@@ -118,7 +119,10 @@ def read_gguf_info(path: Path) -> dict:
             # more detail for the My models page
             "gguf_version": version, "tensor_count": tensors, "layers": int(meta.get(f"{architecture}.block_count") or 0),
             "width": int(meta.get(f"{architecture}.embedding_length") or 0), "heads": int(meta.get(f"{architecture}.attention.head_count") or 0),
-            "experts": int(meta.get(f"{architecture}.expert_count") or 0), "license": meta.get("general.license") or "",
+            "experts": int(meta.get(f"{architecture}.expert_count") or 0),
+            "kv_heads": int(meta.get(f"{architecture}.attention.head_count_kv") or 0),        # these three size the context cache
+            "key_length": int(meta.get(f"{architecture}.attention.key_length") or 0),
+            "value_length": int(meta.get(f"{architecture}.attention.value_length") or 0), "license": meta.get("general.license") or "",
             "finetune": meta.get("general.finetune") or "", "quantized_by": meta.get("general.quantized_by") or "",
             "organization": meta.get("general.organization") or ""}
 

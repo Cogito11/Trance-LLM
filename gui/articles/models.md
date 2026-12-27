@@ -6,6 +6,8 @@ Both pages are in the **More** section of the sidebar.
 
 Lists every model the app has found, in two groups, Trance and GGUF. Each row shows the format (and quantization for GGUF), the total size on disk (split models are added up), where the file lives, and where it came from: the home’s `Models/` folder, LM Studio, the Hugging Face cache, a file you added, or a download.
 
+Each row, and each model in the picker under the message box, also shows about how much memory the model will take once loaded, and says so if that looks like more than this computer has. It is worked out from the file's size, the context window you have chosen and, for a model that sees or speaks, its projector. Treat it as a guide: the real figure varies with the model's design and the llama.cpp build, and nothing is refused because of it.
+
 - **Details** shows what the file says about itself: architecture, parameter count, context length, layers, width, heads, license and tensor count for GGUF; parameters, layers, width, heads, vocabulary, training step and whether it is a finished model or a training checkpoint for Trance.
 - **Load** loads the model, **Details** shows everything known about it, and **Add a model file…** adds one from anywhere without loading it. The **⋯** button on each model holds **Show folder**, **Remove from list** (only for files you added with **Add a model file…**) and **Delete…**.
 - **Remove from list** only forgets a model you added; the file on disk is not touched, and you can add it again later.

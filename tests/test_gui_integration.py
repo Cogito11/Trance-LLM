@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
+from gui.chat_store import ChatStore
 from gui.app import MainWindow
 from gui.storage import ROOT, model_info, read_json
 from gui.widgets import STYLE
@@ -65,7 +66,7 @@ class GuiIntegrationTests(unittest.TestCase):
         second=self.send('What did I just say?')
         self.assertGreater(second['prompt_tokens'],first['prompt_tokens'])
         self.assertEqual(len(self.window.current_chat['messages']),4)
-        saved=read_json(self.state/'chats.json')
+        saved=ChatStore(self.state).load()[0]
         self.assertEqual(saved[0]['messages'][-1]['content'],second['content'])
         self.assertRegex(self.window.context_label.text(),r'^Context (<1|\d+)% Used$');self.assertRegex(self.window.context_label.toolTip(),r'^[\d,]+ / [\d,]+ tokens')
         self.assertTrue(self.window.send_button.isEnabled())
