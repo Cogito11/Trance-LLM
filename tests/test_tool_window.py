@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+import threading
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt, QUrl
@@ -43,8 +44,13 @@ class Case(WindowCase):
         if text: self.w._delta(text)
         self.w._finished(dict(reason="stop", generated_tokens=10, elapsed_seconds=1.0, prompt_tokens=200, context_length=4096,
                               tool_calls=list(calls), **extra))
+        self.wait_for_tools()
+
+    def wait_for_tools(self):
+        self.assertTrue(pump(self.app, lambda: not self.w.flow.working))
 
     def answers(self, text="Done."):
+        self.wait_for_tools()
         self.w._delta(text)
         self.w._finished(dict(reason="stop", generated_tokens=5, elapsed_seconds=0.5, prompt_tokens=300, context_length=4096))
 
@@ -128,6 +134,81 @@ class FlowTests(Case):
         self.send()
         self.asks(call("create_file", {"path": path, "content": content}, "c1"), **extra)
 
+    def test_slow_read_leaves_ui_responsive_and_stop_discards_late_results(self):
+        gate, entered, finished = threading.Event(), threading.Event(), threading.Event()
+        threads = []
+        def slow(*args, **kwargs):
+            threads.append(threading.get_ident())
+            entered.set()
+            gate.wait(5)
+            finished.set()
+            return agent_tools.Outcome("Read", "result")
+        w = self.w
+        self.send()
+        with patch.object(agent_tools, "prepare", slow):
+            try:
+                w._finished(dict(reason="stop", tool_calls=[call("read_file", {"path": "a.txt"})]))
+                self.assertTrue(entered.wait(2))
+                self.assertNotEqual(threads, [threading.get_ident()])
+                self.assertTrue(w.flow.working)
+                self.assertFalse(w._load_model(self.gguf[1]["path"]))
+                w._stop()
+                self.assertFalse(w._busy)
+                self.assertEqual(self.reply["tools"][0]["status"], "cancelled")
+                self.send("new question")
+            finally:
+                gate.set()
+        self.assertTrue(finished.wait(2))
+        QTest.qWait(30)
+        self.assertEqual(self.generate.call_count, 2)
+        self.answers()
+
+    def test_stop_during_approved_write_finishes_that_write_only(self):
+        w = self.w
+        self.send()
+        self.asks(call("create_file", {"path": "one.txt", "content": "Hello"}),
+                  call("create_file", {"path": "two.txt", "content": "No"}))
+        gate, entered = threading.Event(), threading.Event()
+        apply = agent_tools.apply
+        def slow(*args):
+            entered.set()
+            gate.wait(5)
+            return apply(*args)
+        with patch.object(agent_tools, "apply", slow):
+            try:
+                w.approval_prompt.approve_button.click()
+                self.assertTrue(entered.wait(2))
+                w._stop()
+                self.assertTrue(w._busy)
+            finally:
+                gate.set()
+            self.wait_for_tools()
+        self.assertFalse(w._busy)
+        self.assertEqual((self.folder / "one.txt").read_text(), "Hello")
+        self.assertFalse((self.folder / "two.txt").exists())
+        self.assertEqual([record["status"] for record in self.reply["tools"]], ["ok", "cancelled"])
+        self.assertEqual(self.generate.call_count, 1)
+
+    def test_close_during_approved_write_defers_until_the_change_is_recorded(self):
+        w = self.w
+        self.create()
+        gate = threading.Event()
+        apply = agent_tools.apply
+        def slow(*args):
+            gate.wait(5)
+            return apply(*args)
+        with patch.object(agent_tools, "apply", slow):
+            try:
+                w.approval_prompt.approve_button.click()
+                self.assertFalse(w.close())
+                self.assertTrue(w.isVisible())
+            finally:
+                gate.set()
+            self.assertTrue(pump(self.app, lambda: not w.isVisible()))
+        self.assertEqual(self.generate.call_count, 1)
+        self.assertEqual(self.reply["tools"][0]["status"], "ok")
+        self.assertEqual(self.reply["status"], "cancelled")
+
     def test_a_new_file_waits_for_approval_then_the_model_is_told(self):
         w = self.w
         self.create(text="I will make it.")
@@ -139,7 +220,7 @@ class FlowTests(Case):
         self.assertEqual(self.generate.call_count, 1)
         self.assertTrue(w._busy)
         self.assertEqual(self.reply["status"], "generating")
-        prompt.approve_button.click()
+        prompt.approve_button.click(); self.wait_for_tools()
         self.assertFalse(prompt.isVisible())
         self.assertEqual((self.folder / "notes.md").read_text(), "# Notes\n")
         sent, settings = self.sent()
@@ -199,7 +280,7 @@ class FlowTests(Case):
         w = self.w
         self.create(path="a.txt")
         self.switch("create_file")
-        w.approval_prompt.approve_button.click()
+        w.approval_prompt.approve_button.click(); self.wait_for_tools()
         self.assertFalse((self.folder / "a.txt").exists())
         self.asks(call("calculate", {"expression": "1+1"}))
         self.switch("calculate")
@@ -347,16 +428,16 @@ class ApprovalChoiceTests(Case):
         self.assertTrue(w.approval_prompt.isVisible())
         self.assertIn("site/images", w.approval_prompt.summary.text())
         self.assertFalse((self.folder / "site").exists())
-        w.approval_prompt.approve_button.click()
+        w.approval_prompt.approve_button.click(); self.wait_for_tools()
         self.assertTrue((self.folder / "site" / "images").is_dir())
         (self.folder / "a.txt").write_text("hi")
         self.asks(call("rename_file", {"path": "a.txt", "new_path": "site/b.txt"}))
         self.assertIn("To:   site/b.txt", w.approval_prompt.preview.toPlainText())
-        w.approval_prompt.decline_button.click()
+        w.approval_prompt.decline_button.click(); self.wait_for_tools()
         self.assertTrue((self.folder / "a.txt").exists())
         self.assertEqual(self.reply["tools"][-1]["label"], "Declined: rename a.txt to site/b.txt")
         self.asks(call("rename_file", {"path": "a.txt", "new_path": "site/b.txt"}))
-        w.approval_prompt.approve_button.click()
+        w.approval_prompt.approve_button.click(); self.wait_for_tools()
         self.assertEqual((self.folder / "site" / "b.txt").read_text(), "hi")
         self.asks(call("search_files", {"query": "HI"}))
         self.assertIn("site/b.txt:1: hi", self.sent()[0][-1]["content"])
@@ -475,7 +556,7 @@ class NamingTests(Case):
         self.asks(self.rename("A file"))
         self.assertEqual(self.sent()[1]["tool_choice"], "auto")
         self.asks(call("create_file", {"path": "a.txt", "content": "x"}))
-        w.approval_prompt.approve_button.click()
+        w.approval_prompt.approve_button.click(); self.wait_for_tools()
         self.assertTrue((self.folder / "a.txt").exists())
         self.assertEqual(self.sent()[1]["tool_choice"], "none")
         self.asks(self.rename("Another"))

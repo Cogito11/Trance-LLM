@@ -15,6 +15,7 @@ from PySide6.QtTest import QTest  # noqa: E402
 from test_gguf import chat_model, kv_str, kv_u32, write as write_gguf, _s  # noqa: E402
 from test_model_picker import WindowCase  # noqa: E402
 from gui.gguf import default_context, model_sampling_defaults, read_gguf_info, read_sampling_metadata  # noqa: E402
+from gui.load_options import LoadOptions
 from gui.storage import read_json  # noqa: E402
 
 
@@ -70,10 +71,80 @@ class SidebarTests(WindowCase):
         """Which rows are usable right now."""
         return {title: row.field.isEnabled() for title, row in w.setting_rows.items()}
 
+    def test_loading_popup_is_optional_and_cancel_does_not_change_the_model(self):
+        w = self.window()
+        path = self.gguf[0]["path"]
+        w._open_model_picker()
+        self.assertFalse(w.model_picker.loading_settings.isChecked())
+        w.model_picker.loading_settings.click()
+        QTest.mouseClick(w.model_picker.list.viewport(), Qt.MouseButton.LeftButton, pos=self.row(w, path))
+        popup = w.loading_prompt
+        self.assertTrue(popup.isVisible())
+        self.assertFalse(w.engine.busy)
+        popup.fields.layers.setValue(0)
+        popup.context.setValue(2048)
+        QTest.keyClick(popup, Qt.Key.Key_Escape)
+        self.assertFalse(popup.isVisible())
+        self.assertFalse(w.active_model)
+        self.assertNotIn(path, w._model_sampling)
+        w._choose_default_model()
+        self.assertFalse(w.model_picker.loading_settings.isVisible())
+        w.model_picker.dismiss()
+        w._select_model(self.trance[0]["path"])
+        self.idle(w)
+        self.assertFalse(popup.isVisible())
+        self.assertEqual(w.active_model, self.trance[0]["path"])
+
+    def test_loading_popup_and_generation_share_values_and_launch_flags(self):
+        w = self.window({"show_loading_settings": True})
+        path = self.gguf[0]["path"]
+        w._select_model(path)
+        d = w.loading_prompt
+        self.assertEqual(d.fields.values(), LoadOptions())
+        d.context.setValue(3072)
+        d.fields.layers.setValue(2)
+        d.fields.cache.setCurrentIndex(1)
+        d.fields.offload.setCurrentIndex(1)
+        d.load_button.click()
+        self.idle(w)
+        self.assertEqual(w.context_spin.value(), 3072)
+        self.assertEqual(w.loading_fields.values(), LoadOptions(2, "q8_0", False))
+        self.assertFalse(w.apply_context.isEnabled())
+        args = w.engine.llama.process.arguments()
+        self.assertIn("--no-kv-offload", args)
+        for flag, value in (("--gpu-layers", "2"), ("--cache-type-k", "q8_0"), ("--cache-type-v", "q8_0"), ("--flash-attn", "on")):
+            self.assertEqual(args[args.index(flag) + 1], value)
+        w.loading_fields.cache.setCurrentIndex(2)
+        self.assertTrue(w.apply_context.isEnabled())
+        self.assertNotIn("q4_0", w.engine.llama.process.arguments())
+        w.apply_context.click()
+        self.idle(w)
+        self.assertIn("q4_0", w.engine.llama.process.arguments())
+        w.close()
+        again = self.window()
+        again._select_model(path)
+        self.assertTrue(again.loading_prompt.isVisible())
+        self.assertEqual(again.loading_prompt.fields.values(), LoadOptions(2, "q4_0", False))
+        self.assertEqual(again.loading_prompt.context.value(), 3072)
+        again.loading_prompt.dismiss()
+        again._select_model(self.gguf[1]["path"])
+        self.assertEqual(again.loading_prompt.fields.values(), LoadOptions())
+
+    def test_prompt_bar_reflects_progress_only_until_generation(self):
+        w = self.window()
+        w.operation = "chat"
+        w.engine.prompt_progress.emit(800, 1000, 512)
+        self.assertTrue(w.prompt_bar.isVisible())
+        self.assertIn("80%", w.statusBar().currentMessage())
+        self.assertIn("512 cached", w.statusBar().currentMessage())
+        w.engine.state_changed.emit("Generating…")
+        self.assertFalse(w.prompt_bar.isVisible())
+        w.operation = None
+
     def test_every_setting_is_shown_and_only_the_ones_that_do_not_apply_are_dimmed(self):   # the speech section is shown only for a model that can speak
         w = self.window()
         SPEECH = ["Voice", "Reference voice", "Reference text", "Language", "Speed"]
-        every = ["Temperature", "Top P", "Top K", "Seed", "Max tokens", "Thinking", *SPEECH, "Context"]
+        every = ["Temperature", "Top P", "Top K", "Seed", "Max tokens", "Thinking", *SPEECH, "Context", "GPU layers", "KV cache", "KV offload"]
         self.assertEqual(list(w.setting_rows), every)
         self.assertFalse(w.setting_sections["speech"].isVisibleTo(w) or any(w.setting_rows[t].isVisibleTo(w) for t in SPEECH))      # a model that cannot speak is not shown speech options
         for state in ("none", "trance", "gguf"):
@@ -82,7 +153,7 @@ class SidebarTests(WindowCase):
             self.assertEqual({t for t, row in w.setting_rows.items() if row.isVisibleTo(w.settings)}, set(every) - set(SPEECH), state)      # all shown but the speech section, which only a model that speaks gets
             self.assertTrue(w.apply_context.isVisibleTo(w.settings))
             if state == "gguf": self.assertEqual({t for t, on in self.enabled(w).items() if not on}, set(SPEECH))          # none of these models speaks
-            else: self.assertEqual({t for t, on in self.enabled(w).items() if not on}, {"Thinking", *SPEECH, "Context"})
+            else: self.assertEqual({t for t, on in self.enabled(w).items() if not on}, {"Thinking", *SPEECH, "Context", "GPU layers", "KV cache", "KV offload"})
             if state == "trance": self.assertIn("fixed context window", w.setting_rows["Context"].toolTip())
             if state == "none": self.assertIn("Load a model", w.setting_rows["Context"].toolTip())
         self.load(w, self.gguf[0]["path"])                                         # a model with no thinking mode dims only Thinking

@@ -1,11 +1,15 @@
 """Model library, loading, deletion, runtime selection and thinking capabilities."""
 from __future__ import annotations
 
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
+
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QFileDialog
+
 from . import capabilities
+from .load_options import LoadOptions
 from .model_catalog import scan_templates, thinking_info
 from .backends.llama_server import NO_RUNTIME
 from .backends.router import backend_kind
@@ -29,11 +33,40 @@ class ModelManagementMixin:
         thinking = bool(cached and cached[1]) if estimate else self._thinking_info(key)[0]
         return default_context(native, thinking)
 
+    def _load_options(self, info):
+        if not info: return LoadOptions()
+        return LoadOptions.from_settings(self._model_sampling.get(info["path"], {}).get("loading"), info)
+
+    def _toggle_loading_prompt(self, enabled):
+        self.preferences["show_loading_settings"] = enabled
+        self._save_preferences()
+
+    def _select_model(self, path):
+        if backend_kind(path) != "gguf" or not self.model_picker.loading_settings.isChecked():
+            return self._load_model(path)
+        if self._busy or self.training_active: return
+        key, info = self._gguf_info(path)
+        if not info:
+            self.statusBar().showMessage("The selected model is no longer available.")
+            return
+        native = info.get("context_length") or 0
+        context, options = self._chosen_context(key, native), self._load_options(info)
+        if key == self.active_model:
+            context, options = self.context_spin.value(), self.loading_fields.values()
+        self.loading_prompt.choose(info, context, options, default_context(native, self._thinking_info(key)[0]))
+
+    def _load_with_options(self, key, context, options):
+        if self._busy or self.training_active or self.engine.busy: return
+        self._model_sampling.setdefault(key, {}).update(context=context, loading=asdict(options))
+        self._save_preferences()
+        self._load_model(key, reload=key == self.active_model)
+
     def _prepare_gguf(self, path):
         """Tell the llama.cpp backend which context window to start this model with."""
         key, info = self._gguf_info(path)
         llama = getattr(self.engine, "llama", None)
         if llama is not None:
+            llama.load_options[key] = self._load_options(info)
             llama.contexts[key] = self._chosen_context(key, (info or {}).get("context_length") or 0)
             llama.projectors[key] = (info or {}).get("projector", "")          # the file that lets the model see pictures or speak, if one sits beside it
 
@@ -91,7 +124,7 @@ class ModelManagementMixin:
             try:
                 entry = {**base, "facts": list(base["facts"])}
                 context = self._chosen_context(info["path"], info["context_length"], estimate=True) if info.get("kind") == "gguf" else info["context_length"]
-                memory = self.memory_estimates.short(info, context)
+                memory = self.memory_estimates.short(info, context, self._load_options(info).cache_type)
                 entry["summary"] = [memory, *entry["summary"]]
                 entry["facts"].append(("Memory when loaded", f"{memory[0].upper()}{memory[1:]}, with a {context:,} token context (an estimate)"))
                 records.append(entry)
@@ -119,7 +152,8 @@ class ModelManagementMixin:
         for info in self.models:
             if info.get("kind") == "gguf":
                 quant = f" {info['quantization']}" if info.get("quantization") else ""
-                memory = f"  \u00b7  {self.memory_estimates.short(info, self._chosen_context(info['path'], info['context_length'], estimate=True))}"
+                context = self._chosen_context(info["path"], info["context_length"], estimate=True)
+                memory = f"  ·  {self.memory_estimates.short(info, context, self._load_options(info).cache_type)}"
                 details = f"GGUF{quant}  \u00b7  {human_size(info['size_bytes'])}{memory}  \u00b7  {info['context_length']:,} token context"
                 words = capabilities.describe(self._abilities_of(info))
                 if words: details += "  \u00b7  " + ", ".join(words)
@@ -156,7 +190,7 @@ class ModelManagementMixin:
 
         A GGUF model with no llama.cpp runtime installed opens the install popup (unless `offer_runtime` is False, as
         for the launch default, which must not greet the person with a dialog)."""
-        if not path or self.engine.busy or self.flow.waiting or self.training_active: return False
+        if not path or self.engine.busy or self.flow.active or self.training_active: return False
         if str(Path(path).resolve()) == self.engine.loaded_model and not reload: return True      # already loaded
         if backend_kind(path) == "gguf" and self.runtimes.resolve() is None:
             self.statusBar().showMessage(NO_RUNTIME)
@@ -231,7 +265,7 @@ class ModelManagementMixin:
             else: info = model_info(Path(path))
             self.models.append(info); self.refresh_models()
             if make_default: self._set_default_model(info["path"])      # choosing a file while picking the launch default makes it the default
-            if load: self._load_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
+            if load: self._select_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
         except (OSError,ValueError) as error: self.statusBar().showMessage(str(error))
 
     def _forget_added(self, path, listed=None, *, keep_default=False):

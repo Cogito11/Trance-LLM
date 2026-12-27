@@ -1,3 +1,5 @@
+#include <functional>
+
 // Inference has one sequence. Keep K and V for each layer and reuse the
 // intermediate buffers across layers, processing long prompts in chunks.
 static Cache inference_cache(const Config *c) {
@@ -65,7 +67,8 @@ static void decode_attention(Cache *z, float *k, float *v, int rows, int total, 
 
 // [0, prefix) has already been processed for this request. Always reset
 // prefix on a new request or a sliding window (learned absolute positions).
-static void decode(Model *m, const Config *c, Cache *z, const int *ids, int prefix, int count) {
+static void decode(Model *m, const Config *c, Cache *z, const int *ids, int prefix, int count,
+                   const std::function<void(int)> &progress = {}) {
     CHECK(prefix>=0 && prefix<count && count<=c->ctx,"invalid decode range");
     const int d = c->d;
     int rows = 0;
@@ -73,6 +76,8 @@ static void decode(Model *m, const Config *c, Cache *z, const int *ids, int pref
         rows = count-prefix < z->R ? count-prefix : z->R;
         size_t offset = (size_t)prefix*d;
         CUDA_CHECK(cudaMemcpy(z->d_ids,ids+prefix,rows*sizeof(int),cudaMemcpyHostToDevice));
+        // The previous batch has been submitted. No extra device synchronization.
+        if (prefix && progress) progress(prefix);
         k_embed<<<gs(rows*d,256),256>>>(m->tok.w,m->pos.w+offset,z->x,z->d_ids,rows,rows,d);
         for (int l=0; l<c->layers; ++l) {
             size_t base = (size_t)l*c->ctx*d;

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QPushButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout)
 
 from .modal import ModalOverlay
@@ -137,6 +137,10 @@ class ModelPicker(ModalOverlay):
         self.eject_button.clicked.connect(self.eject_requested)
         foot.addWidget(self.browse_button); foot.addWidget(self.refresh_button); foot.addStretch(1); foot.addWidget(self.eject_button)
         box.addLayout(foot)
+        self.loading_settings = QCheckBox("Open Loading Settings Upon Selection")
+        self.loading_settings.setToolTip("Review context, GPU layers and KV cache before loading a GGUF model.")
+        self.loading_settings.setObjectName("filterCheck")
+        box.addWidget(self.loading_settings)
 
     # ---- content
     def set_models(self, entries: list[dict], loaded: str = "", *, can_eject: bool = False, loading: bool = False):
@@ -158,6 +162,7 @@ class ModelPicker(ModalOverlay):
         loading = self._loading and not default      # choosing the launch default has nothing to do with the model that is loading
         self.set_eject_state(self._can_eject and bool(self._loaded), self._loading)
         self.eject_button.setVisible(not default)                # there is nothing to eject while choosing a default
+        self.loading_settings.setVisible(not default and not loading)
         self.subtitle.setVisible(default)
         self.list.setEnabled(not loading); self.search.setEnabled(not loading)
         if loading:                                  # the rows are custom-painted, so they would not look unavailable by themselves

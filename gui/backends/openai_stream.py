@@ -79,6 +79,7 @@ class ChatStream(QThread):
     """One streamed completion. Emits started, delta* and then exactly one of done or failed.
 
     A model that asks for tools ends with ``done`` carrying ``tool_calls``: a list of {"id", "name", "arguments"}."""
+    prompt_progress = Signal(int, int, int)
     started_stream = Signal()
     delta = Signal(str)
     thinking = Signal(str)      # the model's reasoning, kept apart from its answer
@@ -120,7 +121,7 @@ class ChatStream(QThread):
             response = conn.getresponse()
             if response.status != 200:
                 self.failed.emit(_error_text(response.read(8192), response.status)); return
-            if not self._cancelled.is_set(): self.started_stream.emit()
+            last_progress = -1
             while not self._cancelled.is_set():
                 line = response.readline()
                 if not line: break
@@ -137,6 +138,13 @@ class ChatStream(QThread):
                     error = chunk["error"]
                     message = error.get("message") if isinstance(error, dict) else str(error)
                     self.failed.emit(f"The server stopped the reply: {message or 'no reason given'}"); return
+                progress = chunk.get("prompt_progress")
+                if isinstance(progress, dict) and "first_token_seconds" not in timings:
+                    processed, total, cache = (progress.get(k, 0) for k in ("processed", "total", "cache"))
+                    if (all(type(v) is int for v in (processed, total, cache)) and 0 < total < 2**31
+                            and last_progress < processed <= total and 0 <= cache <= total):
+                        self.prompt_progress.emit(processed, total, cache)
+                        last_progress = processed
                 stats = chunk.get("timings") or {}
                 if stats.get("predicted_per_second"):
                     speed = float(stats["predicted_per_second"])
@@ -156,6 +164,7 @@ class ChatStream(QThread):
                     piece = choice.get("delta") or {}
                     if "first_token_seconds" not in timings and any(piece.get(k) for k in ("content", "reasoning_content", "tool_calls")):
                         timings["first_token_seconds"] = time.monotonic() - started
+                        self.started_stream.emit()
                     if piece.get("reasoning_content"): self.thinking.emit(piece["reasoning_content"])
                     if piece.get("tool_calls"):
                         named = sum(bool(c["name"]) for c in calls.values())

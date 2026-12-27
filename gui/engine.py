@@ -16,6 +16,7 @@ from .runtime import ENGINE
 
 class EngineClient(QObject):
     delta = Signal(str)
+    prompt_progress = Signal(int, int, int)
     started = Signal(dict)
     finished = Signal(dict)
     failed = Signal(str)
@@ -105,7 +106,7 @@ class EngineClient(QObject):
         fields = {k: v for k, v in self._pending.items() if k != "model"}
         self._first_token_seconds = None
         self._sent_at = time.monotonic()
-        self._send("generate", **fields)
+        self._send("generate", prompt_progress=1, **fields)
 
     def _read(self):
         self._buffer += bytes(self.process.readAllStandardOutput())
@@ -139,11 +140,13 @@ class EngineClient(QObject):
                     self._generate()
             elif kind == "generation_started":
                 self._phase = "generating"
-                self.state_changed.emit("Generating…")
                 self.started.emit(event)
+            elif kind == "prompt_progress":
+                self.prompt_progress.emit(event["processed"], event["total"], 0)
             elif kind == "delta":
                 if self._first_token_seconds is None:
                     self._first_token_seconds = time.monotonic() - self._sent_at
+                    self.state_changed.emit("Generating…")
                 try:
                     text = self._decoder.decode(bytes.fromhex(event["bytes"]))
                 except (ValueError, KeyError):

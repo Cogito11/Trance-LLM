@@ -26,7 +26,7 @@ def _files_size(path, projector, fallback):
     return weights + (_size(projector) if projector else 0)
 
 
-def gguf_bytes(info: dict, context: int, *, files_size=_files_size) -> int:
+def gguf_bytes(info: dict, context: int, *, files_size=_files_size, cache_type="f16") -> int:
     weights = files_size(info.get("listed_path") or info["path"], info.get("projector"), info.get("size_bytes", 0))
     context = max(0, context)
     layers, width, heads = info.get("layers") or 0, info.get("width") or 0, info.get("heads") or 0
@@ -36,6 +36,8 @@ def gguf_bytes(info: dict, context: int, *, files_size=_files_size) -> int:
         cache = context * layers * (info.get("kv_heads") or heads) * (key + value) * 2      # 16-bit keys and values
     else:
         cache = context * 100_000                                   # the file does not say: a middling model's cost per token
+    # Each quantized block stores 32 values and a two-byte scale.
+    cache = cache * {"q8_0": 34, "q4_0": 18}.get(cache_type, 64) // 64
     buffers = BUFFERS + 512 * width * 128                           # 512 is llama-server's batch
     return weights + cache + buffers
 
@@ -49,9 +51,9 @@ def trance_bytes(info: dict) -> int:
     return 4 * (info.get("parameters", 0) + kv + scratch) + RUNTIME
 
 
-def estimate(info: dict, context: int = 0, *, files_size=_files_size) -> int:
+def estimate(info: dict, context: int = 0, *, files_size=_files_size, cache_type="f16") -> int:
     """Bytes for a model record from ``discover_models`` or ``discover_gguf``."""
-    if info.get("kind") == "gguf": return gguf_bytes(info, context or info.get("context_length") or 0, files_size=files_size)
+    if info.get("kind") == "gguf": return gguf_bytes(info, context or info.get("context_length") or 0, files_size=files_size, cache_type=cache_type)
     return trance_bytes(info)
 
 
@@ -84,8 +86,8 @@ class EstimateCache:
     def clear(self):
         self._size.cache_clear()
 
-    def estimate(self, info, context=0):
-        return estimate(info, context, files_size=self._size)
+    def estimate(self, info, context=0, cache_type="f16"):
+        return estimate(info, context, files_size=self._size, cache_type=cache_type)
 
-    def short(self, info, context=0):
-        return _describe(info, self.estimate(info, context))
+    def short(self, info, context=0, cache_type="f16"):
+        return _describe(info, self.estimate(info, context, cache_type))

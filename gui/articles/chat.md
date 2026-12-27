@@ -29,6 +29,8 @@ A message of yours that nothing has answered (a branch ends on one, and so does 
 
 A reply also shows its speed (for example `42.7 tok/s`) and, when it ended early, why: `stopped`, `response limit reached` or `context window full`. Hover the speed to see total tokens, elapsed time and how long the engine took to return its first token. This includes reasoning or tool calls. When available, prompt processing time shows how many tokens the server actually evaluated. A reply with tools reports these startup timings for its first request. For GGUF models the speed is the server's generation speed and leaves out the time spent reading your prompt.
 
+While the model reads the prompt, the status bar shows how many tokens it has processed and how many it could reuse from cache when the runtime reports those counts. Short prompts may finish before you see the bar. Older runtimes show **Preparing context** until generation begins.
+
 ## Think
 
 The **Think** toggle turns on a model's thinking mode. It works only for GGUF models whose chat template supports it, and is greyed out with an explanation otherwise. The reasoning appears above the reply in a rounded, outlined box, open while the model thinks. Click its header at any time to collapse it; a collapsed box that is still thinking shows the last three lines written, wrapped to fit. When the answer starts, a box you have not touched folds to "Thought for N s"; one you opened or closed yourself stays as you left it, and you can click any finished box to open or close it. Reasoning is never sent back to the model on later turns.
@@ -65,6 +67,7 @@ Open **Generation** in the right sidebar to change how the model replies. The se
 - **Sampling.** Temperature, Top P and Top K have a slider and a box, so you can drag or type. **Seed** repeats a reply when you give the same one. **Reset** goes back to the model's starting values.
 - **Output.** **Max tokens** caps the reply length (**No limit** lets the model finish; GGUF models default to it, Trance models to 160). **Thinking** turns on a model's reasoning, with Low, Medium and High where the model has levels. It is the same setting as the **Think** button under the message box.
 - **Model.** **Context** is the window the model can keep in mind, conversation and reply together, as a slider and a box. It applies to GGUF models, which start at 8,192 tokens (16,384 for models that think, because their reasoning uses a lot of the window) and can go up to what the file supports. Larger windows use more memory, and the line under the slider estimates how much the model will take with the size you have picked. A new size takes effect when the model is reloaded: set it, then press **Apply and reload**. Trance models show their fixed window.
+- **GPU layers, KV cache and KV offload** control where the model runs and how much memory its context takes. Set them here and press **Apply and reload**, or enable **Open Loading Settings Upon Selection** in the model picker to review them before loading. See [GGUF models and runtimes](article://gguf).
 
 Trance models share one set of sampling values and a fixed seed, so a reply can be repeated. **Each GGUF model has its own values.** It starts from what its file recommends, since many GGUF files carry the sampling values their authors suggest. If the file lists none, Trance uses the settings the authors publish where it knows them (gpt-oss, for example, wants temperature 1.0, top P 1.0 and top K 0) and llama.cpp's usual defaults otherwise. A line under the sampling values says which applies. Your changes and context choice are remembered for that model only, and its seed starts as **Random**. A model's own page is the best source when it recommends something different.
 
@@ -89,6 +92,8 @@ Use **Turn off all** to stop sharing. Each chat has its own switches, and all re
 Below Shared Context, **Tools** has switches that let the model *do* things. Each starts off, belongs to one chat and resets when the app closes. A switch you turn on applies from your next message or regenerated reply; one you turn off stops working at once, even in a reply already being written.
 
 Tools need a **GGUF model**, and one trained to call them: the panel says so when a model's chat template does not mention tools. Trance and speech-only models cannot use them. The switched-on tools are described to the model with every message, which takes up context (all sixteen cost roughly 1,800 tokens), so turn on what you need.
+
+File operations and utilities run in the background, one call at a time. **Stop** discards unfinished reads and cancels pending calls. If the app has already started an approved file change, it finishes that change before stopping.
 
 **Tool call limit per turn** is the most calls the reply to one message can make, from 1 to 64 (20 at first). After the last one the model has to answer in words. This setting is shared by all chats and is remembered.
 

@@ -35,6 +35,12 @@ class EstimateTests(unittest.TestCase):
             self.assertEqual(cache.estimate(info, 1024), before)
             self.assertEqual(shards.call_count, 2)
 
+    def test_quantization_reduces_only_the_cache_part_of_the_estimate(self):
+        info = self.model()
+        sizes = [memory_use.estimate(info, 1024, cache_type=key) for key in ("f16", "q8_0", "q4_0")]
+        self.assertGreater(sizes[0], sizes[1])
+        self.assertGreater(sizes[1], sizes[2])
+
     def test_a_longer_window_costs_more_by_the_size_of_the_cache(self):
         info = dict(self.model(), layers=32, width=4096, heads=32, kv_heads=8)
         cache = memory_use.estimate(info, 16384) - memory_use.estimate(info, 8192)

@@ -787,7 +787,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertNotIn("thinking",w._generation_settings(plain["path"]))
         self.assertNotIn("thinking",w._generation_settings("/m/trance.bin"))
         stamp=Path(thinker["path"]).stat().st_mtime
-        with patch("gui.app.read_chat_template",side_effect=AssertionError("should be cached")):
+        with patch("gui.model_management.read_chat_template",side_effect=AssertionError("should be cached")):
             w._thinking_support(thinker["path"])                                      # cached by file, not read again
         self.assertEqual(w._think_cache[thinker["path"]][0],stamp)
 

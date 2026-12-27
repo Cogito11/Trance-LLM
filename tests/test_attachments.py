@@ -13,7 +13,7 @@ from PySide6.QtGui import QImage
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_multimodal_window import WindowCase  # noqa: E402
-from test_tool_window import call  # noqa: E402
+from test_tool_window import call, pump  # noqa: E402
 
 from gui import agent_tools, attachments, documents, media, storage  # noqa: E402
 from gui.workspace import Workspace, WorkspaceError, safe_name  # noqa: E402
@@ -175,6 +175,7 @@ class AttachmentWindowTests(WindowCase):
             w.composer.setPlainText("rename it"); w._send_chat()
             w._finished(dict(reason="stop", generated_tokens=1, elapsed_seconds=1.0, prompt_tokens=10, context_length=4096,
                              tool_calls=[call("rename_file", {"path": "attachments/notes.txt", "new_path": "attachments/kept.txt"})]))
+            self.assertTrue(pump(self.app, lambda: not w.flow.working))
         self.assertEqual(w.current_chat["messages"][0]["files"][0]["path"], "attachments/kept.txt")
         self.assertTrue((self.folder() / "attachments" / "kept.txt").is_file())
 
@@ -213,6 +214,7 @@ class AttachmentWindowTests(WindowCase):
             before = sum(p["type"] == "image_url" for p in prompt[-1]["content"] if isinstance(prompt[-1]["content"], list))
             w._finished(dict(reason="stop", generated_tokens=1, elapsed_seconds=1.0, prompt_tokens=10, context_length=4096,
                              tool_calls=[call("read_file", {"path": "attachments/cat.png"})]))
+            self.assertTrue(pump(self.app, lambda: not w.flow.working))
             _model, prompt, _settings = generate.call_args.args
             record = w.current_chat["messages"][-1]["tools"][0]
             self.assertEqual((record["status"], record["label"]), ("ok", "Viewed attachments/cat.png"))

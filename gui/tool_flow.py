@@ -5,12 +5,37 @@ each workspace change until the person decides (unless they chose to always appr
 """
 from __future__ import annotations
 
+from functools import partial
+
 from PySide6.QtCore import QObject
 
 from . import agent_tools, tool_session
 from .attachments import MAX_PICTURES, load_picture, picture_url
 from .storage import is_unnamed
-from .workspace import Workspace, WorkspaceError
+
+
+def _run_tool(name, arguments, enabled, workspace, sees, pictures):
+    """Worker code. Only detached data crosses the thread boundary."""
+    try:
+        outcome = agent_tools.prepare(name, arguments, enabled, workspace, sees=sees)
+        picture = None
+        if outcome.status == "picture":
+            path = outcome.path
+            if path not in pictures:
+                if len(pictures) >= MAX_PICTURES:
+                    raise ValueError(f"At most {MAX_PICTURES} pictures can be viewed in one reply.")
+                picture = (path, picture_url(load_picture(str(workspace().picture(path)[0]))))
+            outcome = agent_tools.Outcome(outcome.label, tool_session.SHOWN.format(path=path))
+        return outcome, picture
+    except Exception as error:
+        return agent_tools.Outcome(f"Could not run {name}", f"Error: {error}", "error"), None
+
+
+def _write(change, workspace):
+    try:
+        return agent_tools.apply(change, workspace())
+    except Exception as error:
+        return agent_tools.Outcome(f"Could not {agent_tools.describe(change)}", f"Error: {error}", "error")
 
 
 class ToolFlow(QObject):
@@ -21,6 +46,7 @@ class ToolFlow(QObject):
         self._reset()
 
     def _reset(self):
+        self._writing = self._stop_requested = self._close_after_write = False
         self._model = ""
         self._records, self._next, self._waiting = [], 0, None
         self._text_start = self._thinking_start = 0
@@ -31,6 +57,23 @@ class ToolFlow(QObject):
     def waiting(self) -> bool:
         """A workspace change is on screen for the person to decide; the engine is idle meanwhile."""
         return self._waiting is not None
+
+    @property
+    def working(self):
+        return self.window.jobs.pending("reply_tool")
+
+    @property
+    def active(self):
+        return self.working or self.waiting
+
+    def shutdown(self) -> bool:
+        """Defer closing while a committed write finishes. Never wait on the GUI thread."""
+        if self._writing:
+            self._close_after_write = True
+            self.abort()
+            return False
+        self.end()
+        return True
 
     def start(self, model: str, prompt: list, settings: dict, enabled: set[str]) -> tuple[list, dict]:
         """Begin a reply that may use ``enabled`` tools; returns what to send first."""
@@ -45,6 +88,7 @@ class ToolFlow(QObject):
 
     def end(self):
         """Forget the exchange. Anything still waiting is marked as not run."""
+        self.window.jobs.cancel("reply_tool")
         waiting = self._waiting is not None
         for record in self._records:
             if record["status"] == "pending": record.update(status="cancelled", result=tool_session.NOT_RUN, label=record["label"] or record["name"])
@@ -89,9 +133,6 @@ class ToolFlow(QObject):
         self.end()
         return totals
 
-    def _workspace(self) -> Workspace:
-        return self.window._workspace_of(self.window.reply_chat)
-
     def _allowed(self) -> set[str]:
         """What was on when the reply began, less anything switched off since."""
         return self.session.enabled & self.window.agent_tools.chosen(self.window.reply_chat["id"])
@@ -107,49 +148,70 @@ class ToolFlow(QObject):
                               result="Not run: this reply has used all its tool calls. Answer with what you have.")
                 self._next += 1
                 continue
-            outcome = agent_tools.prepare(record["name"], record["arguments"], self._allowed(), self._workspace, self._rename, self._sees)
-            if outcome.status == "picture": outcome = self._show(outcome)
-            if free and outcome.status == "ok": session.named()
-            else: session.calls += 1
-            record["label"] = outcome.label
-            if outcome.status == "approval" and self._approves_itself():
-                outcome = self._apply(outcome.change)
-                record["label"] = outcome.label
-            if outcome.status == "approval":
-                self._waiting = outcome.change
-                chat = self.window.reply_chat
-                self.window._render_active()
-                self.window.statusBar().showMessage("Waiting for your approval\u2026")
-                self.window.approval_prompt.ask(outcome.change, chat_title=chat.get("title") or "Conversation",
-                                                folder=self.window._workspace_name(chat)[0], temporary=bool(chat.get("temporary")))
-                return
-            record.update(status=outcome.status, result=outcome.result)
-            self._next += 1
+            name, args = record["name"], record["arguments"]
+            allowed = self._allowed()
+            opener = self.window._workspace_opener(dict(self.window.reply_chat))
+            work = partial(_run_tool, name, args, allowed, opener, self._sees, frozenset(session.pictures))
+            self.window.statusBar().showMessage(f"Running {name.replace('_', ' ')}…")
+            self.window.jobs.submit("reply_tool", work, self._prepared)
+            return
         self._carry_on()
+
+    def _prepared(self, result):
+        outcome, picture = result
+        record = self._records[self._next]
+        if outcome.status != "error" and record["name"] not in self._allowed():
+            outcome = agent_tools.Outcome("Tool turned off", "Not run: the tool was turned off.", "error")
+        elif picture:
+            self.session.pictures[picture[0]] = picture[1]
+        if outcome.status == "name":
+            # Chat state and sidebar changes stay on the UI thread.
+            title = outcome.chat_title
+            outcome = agent_tools.renamed(title, self.window._set_chat_title(self.window.reply_chat, title))
+        if record["name"] == "rename_chat" and self.session.free_naming and outcome.status == "ok":
+            self.session.named()
+        else:
+            self.session.calls += 1
+        if outcome.status != "approval":
+            self._complete(outcome)
+            return
+        if self._approves_itself():
+            self._apply(outcome.change)
+            return
+        record["label"] = outcome.label
+        self._waiting = outcome.change
+        chat = self.window.reply_chat
+        self.window._render_active()
+        self.window.statusBar().showMessage("Waiting for your approval…")
+        self.window.approval_prompt.ask(outcome.change, chat_title=chat.get("title") or "Conversation",
+                                        folder=self.window._workspace_name(chat)[0], temporary=bool(chat.get("temporary")))
+
+    def _complete(self, outcome):
+        self._records[self._next].update(status=outcome.status, result=outcome.result, label=outcome.label)
+        self._next += 1
+        if self._stop_requested:
+            self.abort()
+        else:
+            self._advance()
 
     def _approves_itself(self) -> bool:
         """"Always approve" was chosen when the reply began and still is: switching back to asking takes effect at once."""
         return self.session.auto_approve and self.window.agent_tools.auto_approves(self.window.reply_chat["id"])
 
     def _apply(self, change):
-        outcome = agent_tools.apply(change, self._workspace())
-        if change.kind == "rename" and outcome.status == "ok": self.window._follow_attachment(self.window.reply_chat, change.path, change.new_path)
+        self._writing = True
+        self.window.statusBar().showMessage("Saving workspace changes…")
+        opener = self.window._workspace_opener(dict(self.window.reply_chat))
+        self.window.jobs.submit("reply_tool", partial(_write, change, opener), partial(self._written, change))
+
+    def _written(self, change, outcome):
+        self._writing = False
+        if change.kind == "rename" and outcome.status == "ok":
+            self.window._follow_attachment(self.window.reply_chat, change.path, change.new_path)
         self.window.refresh_workspace_label()
-        return outcome
-
-    def _show(self, outcome):
-        """Load a picture the model asked to see, so the next request carries it."""
-        shown, pictures = outcome.path, self.session.pictures
-        if shown not in pictures:
-            if len(pictures) >= MAX_PICTURES:
-                return agent_tools.Outcome("Could not view another picture", f"Error: at most {MAX_PICTURES} pictures can be viewed in one reply.", "error")
-            try: pictures[shown] = picture_url(load_picture(str(self._workspace().picture(shown)[0])))
-            except (ValueError, OSError, WorkspaceError) as error:
-                return agent_tools.Outcome(f"Could not view {shown}", f"Error: {error}", "error")
-        return agent_tools.Outcome(outcome.label, tool_session.SHOWN.format(path=shown))
-
-    def _rename(self, title: str) -> str:
-        return self.window._set_chat_title(self.window.reply_chat, title)
+        close = self._close_after_write
+        self._complete(outcome)
+        if close: self.window.close()
 
     def decide(self, choice: str):
         """The person's answer to the write on screen."""
@@ -159,12 +221,9 @@ class ToolFlow(QObject):
         change, self._waiting = self._waiting, None
         record = self._records[self._next]
         if choice == "approve" and record["name"] in self._allowed():
-            outcome = self._apply(change)
-            record.update(status=outcome.status, result=outcome.result, label=outcome.label)
-        else:
-            record.update(status="declined", result=tool_session.DECLINED, label=f"Declined: {agent_tools.describe(change)}")
-        self._next += 1
-        self._advance()
+            self._apply(change)
+            return
+        self._complete(agent_tools.Outcome(f"Declined: {agent_tools.describe(change)}", tool_session.DECLINED, "declined"))
 
     def _carry_on(self):
         message, session = self.window._active_message(), self.session
@@ -181,7 +240,11 @@ class ToolFlow(QObject):
         self.window._render_active()
 
     def abort(self):
-        """Stop while the engine is idle, waiting for the person: end the reply here."""
+        """Discard unfinished reads immediately. Finish an approved write before stopping."""
+        if self._writing:
+            self._stop_requested = True
+            self.window.statusBar().showMessage("Stopping after the current file change…")
+            return
         if self.session is None: return
         session = self.session
         event = session.totals(self._last_event)

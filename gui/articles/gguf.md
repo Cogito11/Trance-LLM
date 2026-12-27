@@ -6,6 +6,17 @@ Besides Trance `.bin` checkpoints, Trance can chat with **GGUF** models, the for
 
 GGUF files are listed automatically from the home’s `Models/` folder, LM Studio's model folders and the Hugging Face cache. Use **Browse…** in the model picker to add one from anywhere; it is remembered. Split models are listed once, and multimodal projector files are ignored. See [My models and Find models](article://models).
 
+## Loading settings
+
+Enable **Open Loading Settings Upon Selection** at the bottom of the model picker to review a GGUF model before loading it. **Load model** remembers the settings for that model. **Cancel** leaves the current model alone. To change a running model, open **Generation → Model** and choose **Apply and reload**. A default model loads automatically at launch with its saved settings.
+
+- **Context** sets how many tokens the model can work with at once.
+- **GPU layers** starts on **Auto**. Set 0 to keep the model layers on the CPU. Higher numbers move more layers onto the GPU if supported. When the layer count is known the maximum includes the output layer.
+- **KV cache** stores attention keys and values. **FP16** is the default. **Q8** saves memory and **Q4** saves more, with a possible loss of quality. Both request Flash Attention. If the model or runtime cannot use it, select FP16.
+- **KV offload** on **Auto** lets the runtime place the cache with the layers. **CPU** keeps the cache in system memory, which can free GPU memory but slow down generation.
+
+The estimate covers total memory across CPU and GPU. It changes with context and cache precision. If the model fails to load, use **Defaults** in the loading popup and try again.
+
 ## The runtimes page
 
 **More → Runtimes** lists the **Trance engine** (built in, read-only, "Runs models trained with Trance") and every llama.cpp build this system can download ("Runs GGUF models").

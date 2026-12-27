@@ -127,6 +127,7 @@ class Outcome:
     result: str = ""                # what the model is told
     status: str = "ok"              # "ok", "error", "approval" when `change` is waiting for the person, or "picture"
     change: Change | None = None
+    chat_title: str = ""            # a validated chat name for the UI to apply
     path: str = ""                  # for "picture": the workspace file the model is to be shown
 
 
@@ -171,9 +172,9 @@ def _source(arguments: dict, enabled, workspace) -> str:
     return text
 
 
-def prepare(name: str, raw_arguments: str, enabled, workspace, rename=None, sees: bool = False) -> Outcome:
+def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = False) -> Outcome:
     """Run one call. ``workspace`` is a function returning this chat's Workspace, called only if a file is needed.
-    ``rename`` renames the chat and returns anything the model should also be told.
+    For a rename, the caller applies the validated title on the UI thread.
 
     Never raises: whatever goes wrong becomes an answer the model can read and react to.
     """
@@ -185,11 +186,7 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, rename=None, sees
     try:
         arguments = parse_arguments(raw_arguments)
         if name == "rename_chat":
-            if rename is None: raise ToolError("This chat cannot be renamed.")
-            title = clean_title(arguments.get("title"))
-            problem = rename(title)
-            return Outcome(f"Renamed chat to \u201c{_short(title)}\u201d",
-                           f"The chat is now called \"{title}\". {problem + ' ' if problem else ''}Now answer the user's message.")
+            return Outcome("Naming chat", status="name", chat_title=clean_title(arguments.get("title")))
         if name == "search_files":
             query = arguments.get("query")
             found, more = workspace().search(query, arguments.get("case_sensitive", False))
@@ -253,6 +250,11 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, rename=None, sees
         return Outcome(f"{title} failed", f"Error: {error}", "error")
     except Exception as error:                  # a model's odd arguments must never take the app down
         return Outcome(f"{title} failed", f"Error: the tool could not run ({type(error).__name__}).", "error")
+
+
+def renamed(title, problem):
+    return Outcome(f"Renamed chat to “{_short(title)}”",
+                   f'The chat is now called "{title}". ' + (problem + " " if problem else "") + "Now answer the user's message.")
 
 
 def describe(change: Change) -> str:

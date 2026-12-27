@@ -69,12 +69,22 @@ static void engine_generate(Model *m, const Config *c, Cache *z, const Tokenizer
     tj::Value start=engine_event("generation_started",id);
     start.object["prompt_tokens"]=prompt_tokens; start.object["dropped_messages"]=dropped;
     start.object["context_length"]=c->ctx; tj::emit(start);
+    std::function<void(int)> progress;
+    if (request.getnum("prompt_progress",0) && history.size() > (size_t)z->R) {
+        progress = [&](int processed) {
+            auto update=engine_event("prompt_progress",id);
+            update.object["total"]=(int)history.size();
+            update.object["processed"]=processed;
+            tj::emit(update);
+        };
+    }
     int produced=0; const char *reason="length";
     auto begin=std::chrono::steady_clock::now();
     for(int pos=0;pos<max;pos++) {
         if(g_cancel_generation) { reason="cancelled"; break; }
         int use=(int)history.size();
-        decode(m,c,z,history.data(),pos ? use-1 : 0,use);
+        decode(m,c,z,history.data(),pos ? use-1 : 0,use,progress);
+        if (progress) progress = nullptr;
         CUDA_CHECK(cudaMemcpy(logits.data(),z->logits,
                              (size_t)c->vocab*sizeof(float),cudaMemcpyDeviceToHost));
         int token=sample_token(logits.data(),c->vocab,(float)temp,topk,(float)topp,&rng,candidates);

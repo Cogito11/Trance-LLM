@@ -19,6 +19,7 @@ import base64
 import json
 
 from .. import capabilities, media
+from ..load_options import LoadOptions
 from ..gguf import read_gguf_info
 from ..runtime import external_environment
 from ..speech_text import plain_speech_text, split_for_speech, split_sentences
@@ -81,6 +82,7 @@ class _HealthWaiter(QThread):
 
 
 class LlamaServerBackend(QObject):
+    prompt_progress = Signal(int, int, int)
     delta = Signal(str)
     thinking = Signal(str)
     started = Signal(dict)
@@ -96,6 +98,7 @@ class LlamaServerBackend(QObject):
         super().__init__(parent)
         self._resolver = resolver            # () -> RuntimeInfo | None
         self.context_cap, self.load_timeout = context_cap, load_timeout
+        self.load_options: dict[str, LoadOptions] = {}
         self.contexts: dict[str, int] = {}   # the window each model should be started with (resolved path -> tokens); others get the cap
         self.projectors: dict[str, str] = {} # the multimodal projector file to start each model with (resolved path -> file), for models that see or speak
         self.process: QProcess | None = None
@@ -226,6 +229,7 @@ class LlamaServerBackend(QObject):
         args = ["-m", model, "--host", "127.0.0.1", "--port", str(self._port), "--api-key", self._token,
                 "-c", str(self._context), "-np", "1", "--no-webui",
                 "--jinja"]       # the model's own chat template, which tool calls and the thinking switch need (newer builds default to it)
+        args += self.load_options.get(model, LoadOptions()).arguments()
         projector = self.projectors.get(model, "")
         if projector and Path(projector).is_file(): args += ["--mmproj", projector]       # lets the model read pictures or speak
         else: projector = ""
@@ -281,8 +285,10 @@ class LlamaServerBackend(QObject):
         self._phase = "preparing"
         self.state_changed.emit("Preparing context\u2026")
         payload = build_payload(Path(pending["model"]).name, pending["messages"], pending["settings"])
+        payload["return_progress"] = True
         stream = ChatStream(f"http://127.0.0.1:{self._port}/v1/chat/completions", payload,
                             {"Authorization": f"Bearer {self._token}"}, parent=self)
+        stream.prompt_progress.connect(self.prompt_progress)
         stream.started_stream.connect(self._stream_started)
         stream.delta.connect(self.delta)
         if mode == "reply": stream.delta.connect(self._remember_delta)

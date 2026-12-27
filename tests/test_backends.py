@@ -67,15 +67,26 @@ class StreamProtocolTests(AppCase):
             response.status = 200
             response.readline.side_effect = [b"data: " + json.dumps(e).encode() for e in events] + [b""]
             stream = ChatStream("http://localhost/chat", {})
-            rec = Recorder(stream, "done", "failed")
+            rec = Recorder(stream, "started_stream", "done", "failed")
+            rec.progress = []
+            stream.prompt_progress.connect(lambda *args: rec.progress.append(args))
             stream.run()
             return rec
+
+    def test_prompt_progress_precedes_generation_and_ignores_invalid_or_late_updates(self):
+        def update(n):
+            return {"prompt_progress": {"processed": n, "total": 500, "cache": 100}}
+        rec = self.read_stream(update(100), update(100), update("bad"), update(550), update(300),
+                               {"choices": [{"delta": {"content": "Hi"}}]}, update(500),
+                               {"choices": [{"finish_reason": "stop"}]})
+        self.assertEqual(rec.progress, [(100, 500, 100), (300, 500, 100)])
+        self.assertEqual(rec.names(), ["started_stream", "done"])
 
     def test_interrupted_tool_calls_and_invalid_events_fail(self):
         call = {"function": {"name": "create_file", "arguments": "{}"}}
         partial = {"choices": [{"delta": {"tool_calls": [call]}}]}
         for events in [(partial,), (partial, []), (partial, {"usage": {"completion_tokens": "invalid"}})]:
-            self.assertEqual(self.read_stream(*events).names(), ["failed"])
+            self.assertEqual(self.read_stream(*events).names(), ["started_stream", "failed"])
 
     def test_full_batch_with_split_arguments_and_prompt_metrics(self):
         calls = [{"index": i, "function": {"name": "test", "arguments": "{"}} for i in range(65)]

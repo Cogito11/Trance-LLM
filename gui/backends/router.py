@@ -9,7 +9,7 @@ from .. import capabilities
 from ..engine import EngineClient
 from .llama_server import LlamaServerBackend
 
-_SIGNALS = ("delta", "thinking", "started", "finished", "failed", "state_changed", "ready", "loaded", "audio")
+_SIGNALS = ("prompt_progress", "delta", "thinking", "started", "finished", "failed", "state_changed", "ready", "loaded", "audio")
 GGUF_ONLY_SETTINGS = ("thinking", "thinking_level", "speech", "tools", "tool_choice")
 
 
@@ -19,6 +19,7 @@ def backend_kind(model: str) -> str:
 
 
 class BackendRouter(QObject):
+    prompt_progress = Signal(int, int, int)
     delta = Signal(str)
     thinking = Signal(str)
     started = Signal(dict)

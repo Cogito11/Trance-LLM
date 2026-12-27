@@ -70,6 +70,16 @@ class DesktopEngineTests(unittest.TestCase):
         if raw_response.startswith(b'\n'):raw_response=raw_response[1:]
         self.assertEqual(raw_response,text(one))
 
+    def test_progress_is_opt_in_and_does_not_change_the_answer(self):
+        messages = [{"role": "user", "content": "1234567890 " * 45}]
+        plain = self.generate(messages)
+        tracked = self.generate(messages, prompt_progress=1)
+        updates = [e for e in tracked if e["event"] == "prompt_progress"]
+        self.assertTrue(updates)
+        self.assertEqual([e["processed"] for e in updates], list(range(128, updates[0]["total"], 128)))
+        self.assertEqual([e for e in tracked[:-1] if e["event"] != "prompt_progress"], plain[:-1])
+        self.assertEqual(tracked[-1]["event"], "done")
+
     def test_context_prunes_complete_exchanges_and_rejects_long_latest_turn(self):
         messages=[{"role":"user","content":"old context "*3000},{"role":"assistant","content":"Old answer"},
                   {"role":"user","content":"Hi!"}]

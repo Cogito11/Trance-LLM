@@ -14,19 +14,27 @@ from .workspace import (
 )
 
 
+def _resolve_workspace(base, name, external, protected):
+    if external:
+        problem = folder_problem(external, protected)
+        if problem: raise WorkspaceError(problem)
+        return Workspace.at(external)
+    return Workspace(base, name)
+
+
 class WorkspaceManagementMixin:
     def _protected_folders(self) -> list[Path]:
         """What may never be handed to a model as a workspace: the app's settings, home and program folders."""
         return [self.state_dir, storage.ROOT, Path(__file__).resolve().parents[1]]
 
+    def _workspace_opener(self, chat):
+        """Snapshot paths on the UI thread. Check the folder again on each actual access."""
+        external = str(chat.get("workspace_path") or "")
+        return partial(_resolve_workspace, self.workspace_dir, "" if external else folder_for(chat),
+                       external, self._protected_folders() if external else ())
+
     def _workspace_of(self, chat) -> Workspace:
-        """The chat's workspace. Raises WorkspaceError when a folder chosen elsewhere cannot (or may no longer) be used."""
-        external = chat.get("workspace_path")
-        if external:
-            problem = folder_problem(str(external), self._protected_folders())
-            if problem: raise WorkspaceError(problem)
-            return Workspace.at(str(external))
-        return Workspace(self.workspace_dir, folder_for(chat))
+        return self._workspace_opener(chat)()
 
     def _workspace_name(self, chat) -> tuple[str, str]:
         """(what to call the chat's workspace, where it is)."""

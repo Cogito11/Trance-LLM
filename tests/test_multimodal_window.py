@@ -485,7 +485,8 @@ class PanelSectionTests(WindowCase):
         self.assertEqual(list(w.setting_sections), ["sampling", "output", "speech", "model"])
         owners = {title: key for key, box in w.setting_sections.items() for title, row in w.setting_rows.items() if box.isAncestorOf(row)}
         self.assertEqual(owners, {"Temperature": "sampling", "Top P": "sampling", "Top K": "sampling", "Seed": "sampling", "Max tokens": "output", "Thinking": "output",
-                                  "Voice": "speech", "Reference voice": "speech", "Reference text": "speech", "Language": "speech", "Speed": "speech", "Context": "model"})
+                                  "Voice": "speech", "Reference voice": "speech", "Reference text": "speech", "Language": "speech", "Speed": "speech", "Context": "model",
+                                  "GPU layers": "model", "KV cache": "model", "KV offload": "model"})
         self.assertTrue(all(box.objectName() == "settingsSection" for box in w.setting_sections.values()))
         self.assertTrue(w.setting_sections["model"].isAncestorOf(w.apply_context))                                 # the button belongs to the section it applies to
 

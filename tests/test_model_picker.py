@@ -399,7 +399,9 @@ class PickerAndLoadingTests(WindowCase):
         w._set_busy(False); w.training_active = True; w._open_model_picker(); self.assertFalse(w.model_picker.isVisible())
 
     def test_eject_in_the_picker_unloads_the_model(self):
-        w = self.window(); w.engine.loaded_model = self.trance[0]["path"]; w._active_model_changed()
+        w = self.window()
+        self.assertTrue(pump(self.app, lambda: not w._initial_discovery))
+        w.engine.loaded_model = self.trance[0]["path"]; w._active_model_changed()
         w._open_model_picker(); self.assertTrue(w.model_picker.eject_button.isEnabled())
         with patch.object(w.engine, "release", wraps=w.engine.release) as release:
             QTest.mouseClick(w.model_picker.eject_button, Qt.MouseButton.LeftButton)
