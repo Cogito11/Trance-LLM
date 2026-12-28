@@ -4,21 +4,21 @@ import base64
 import shutil
 import re
 from pathlib import Path
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QFileDialog, QMenu
 from . import capabilities, documents, media
 from .attachments import MAX_PICTURES, load_picture
 from .backends.router import backend_kind
 from .library import format_size
-from .storage import prompt_messages, file_entries
+from .icons import sidebar_icon
+from .storage import prompt_messages, file_entries, memo_names
 from .workspace import PICTURE_SUFFIXES, WorkspaceError
 from .composer import IMAGE_EXTENSIONS
 
 
 class ChatMediaMixin:
     # ---- pictures and speech ---------------------------------------------------------------------------------------
-    # What the loaded model can take in and put out decides which controls work: the attach button needs a model that reads
-    # pictures, the Voice switch and row need one that speaks. The answer comes from the running llama.cpp server (see
-    # gui/capabilities.py), so these controls follow the model that is actually loaded, not a guess from its file name.
+    # Attachment and speech controls follow the running server's capabilities.
 
     @property
     def abilities(self) -> dict:
@@ -33,6 +33,9 @@ class ChatMediaMixin:
     def _voice_key(self) -> str:
         return str(Path(self.active_model).resolve()) if self.active_model else ""
 
+    def _can_send_memo(self):
+        return bool(self.active_model and capabilities.supports_speech(self.abilities, "dictation"))
+
     def _update_media_controls(self):
         """Bring the attach button, the Voice switch and the Voice setting in line with the loaded model."""
         caps, model = self.abilities, self.active_model
@@ -43,6 +46,8 @@ class ChatMediaMixin:
         elif reads_files: tip = "Attach text files (or paste or drop them into the message box). This model can\u2019t read pictures."
         elif sees: tip = "Attach pictures (or paste or drop them into the message box)"
         else: tip = "This model turns messages into speech and can\u2019t read attachments."
+        if self._can_send_memo(): tip = "Attach a picture, text file or voice memo" if sees else "Attach a text file or voice memo"
+        elif self.speech.recording_memo: self.speech.cancel()
         self.attach_button.setEnabled(sees or reads_files); self.attach_button.setToolTip(tip)
         if not sees and self.pending_images: self._clear_pictures()
         if model and not reads_files and self.pending_files: self.pending_files = []; self._refresh_strip()
@@ -148,7 +153,11 @@ class ChatMediaMixin:
         elif self.voice_button.isChecked(): mode = "reply"         # write the reply, then speak it
         else: return None
         saved = self._speech_settings()
-        plan = {"mode": mode, "voice": self.voice_combo.currentData() or ""}
+        return self._voice_plan(mode, self.voice_combo.currentData(), saved)
+
+    @staticmethod
+    def _voice_plan(mode, voice, saved):
+        plan = {"mode": mode, "voice": voice or ""}
         if saved.get("lang"): plan["lang"] = saved["lang"]
         if saved.get("speed"): plan["speed"] = saved["speed"]
         if saved.get("ref_file"):
@@ -158,13 +167,60 @@ class ChatMediaMixin:
             if saved.get("ref_text"): plan["speaker_ref_text"] = saved["ref_text"]
         return plan
 
-    # -- pictures and text files waiting in the message box
-    def _choose_files(self):
+    # -- attachments waiting in the message box
+    def _attachment_menu(self):
+        menu = self._chat_menu()
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.setToolTipsVisible(True)
+        menu.setMinimumWidth(158)
+        image = menu.addAction(sidebar_icon("image"), "Image", self._choose_images)
+        image.setEnabled(bool(self.abilities["vision"]))
+        if not image.isEnabled(): image.setToolTip("Load a model that can read images")
+        file = menu.addAction(sidebar_icon("file"), "File", self._choose_files)
+        file.setEnabled(bool(self.abilities["text_out"]))
+        if self._can_send_memo():
+            memo = menu.addAction(sidebar_icon("microphone"), "Voice memo", self.speech.record_memo)
+            if self.pending_memo or self.speech.recording_memo or self.speech.dictating or self.training_active:
+                memo.setEnabled(False)
+                memo.setToolTip("Remove the attached memo first" if self.pending_memo else "Recording is unavailable right now")
+            else:
+                memo.setToolTip("Record audio for the chat model. Review it before sending.")
+        menu.popup(self.attach_button.mapToGlobal(QPoint(0, -menu.sizeHint().height() - 6)))
+
+    def _choose_images(self):
         pictures = " ".join("*" + e for e in IMAGE_EXTENSIONS)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Attach images", str(Path.home()), f"Images ({pictures})")
+        if paths: self._attach_pictures(paths)
+
+    def _choose_files(self):
         filters = ["All files (*)", "Text and data (*.txt *.md *.markdown *.csv *.tsv *.json *.jsonl *.xml *.yaml *.yml *.log)"]
-        if self.abilities["vision"]: filters.append(f"Pictures ({pictures})")
         paths, _ = QFileDialog.getOpenFileNames(self, "Attach files", str(Path.home()), ";;".join(filters))
         if paths: self._attach(paths)
+
+    def _attach_memo(self, wav):
+        info = media.wav_info(wav)
+        if not info or not info["seconds"]:
+            self.statusBar().showMessage("The voice memo was empty. Try recording again.")
+            return
+        self.pending_memo = {"data": wav, "seconds": round(info["seconds"], 2)}
+        self._refresh_memo()
+        self.composer.setFocus()
+
+    def _remove_memo(self):
+        self.speech.stop_preview()
+        self.pending_memo = None
+        self._refresh_memo()
+
+    def _refresh_memo(self):
+        self.memo_bar.setVisible(bool(self.pending_memo))
+        if self.pending_memo:
+            self.memo_label.setText("Voice memo  ·  " + media.clock(self.pending_memo["seconds"]))
+
+    def _save_memo(self):
+        memo = self.pending_memo
+        name = media.store(self.chat_dir, memo["data"], "wav")
+        self._remove_memo()
+        return {"file": name, "seconds": memo["seconds"]}
 
     def _attach(self, sources):
         """Add what was chosen, pasted or dropped: pictures for a model that sees, anything else as a text file."""
@@ -266,7 +322,7 @@ class ChatMediaMixin:
         messages = chat["messages"]; asked = messages[-2]
         pictures = [i for i in asked.get("images") or [] if isinstance(i, dict) and "file" in i]
         return prompt_messages(messages[:-2], asked.get("content", ""), [i["file"] for i in pictures], file_entries(asked),
-                               [i["path"] for i in pictures if isinstance(i.get("path"), str)])
+                               [i["path"] for i in pictures if isinstance(i.get("path"), str)], memo_names(asked))
 
     def _expand_pictures(self, prompt: list, vision: bool):
         """Turn the stored picture names in a prompt into what the model reads: ``image_url`` parts with the picture inline.
@@ -275,13 +331,58 @@ class ChatMediaMixin:
         for turn in prompt:
             names = turn.get("images")
             if not names: out.append(turn); continue
+            turn = dict(turn)
+            del turn["images"]
             if not vision:
                 left_out += len(names)
-                out.append({"role": turn["role"], "content": turn["content"] or "[picture]"}); continue
+                turn["content"] = turn["content"] or "[picture]"
+                out.append(turn); continue
             parts = [{"type": "image_url", "image_url": {"url": url}} for url in (media.data_url(self.chat_dir, n) for n in names) if url]
             if turn["content"]: parts.append({"type": "text", "text": turn["content"]})
-            out.append({"role": turn["role"], "content": parts or turn["content"]})
+            turn["content"] = parts or turn["content"]
+            out.append(turn)
         return out, left_out
+
+    MAX_PROMPT_AUDIO = 32 << 20  # raw WAV bytes, before base64 and JSON serialization
+
+    def _read_memo(self, name, limit=MAX_PROMPT_AUDIO):
+        path = media.path_of(self.chat_dir, name)
+        try:
+            if path and path.suffix == ".wav" and not path.is_symlink() and path.stat().st_size <= limit:
+                data = path.read_bytes()
+                if media.wav_info(data): return data
+        except OSError:
+            pass
+        return None
+
+    def _expand_memos(self, prompt):
+        """Send WAV input to chat directly. Bound the encoded history and prioritize recent audio."""
+        remaining = self.MAX_PROMPT_AUDIO
+        omitted = 0
+        hears = self._can_send_memo()
+        for turn in reversed(prompt):
+            names = turn.pop("memos", ())
+            if not names: continue
+            if not hears:
+                omitted += len(names)
+                turn["content"] = turn["content"] or "[Voice memo omitted]"
+                continue
+            parts = []
+            for name in reversed(names):
+                data = self._read_memo(name, remaining)
+                if not data:
+                    omitted += 1
+                    parts.append({"type": "text", "text": "[Voice memo omitted]"})
+                    continue
+                remaining -= len(data)
+                parts.append({"type": "input_audio", "input_audio": {"format": "wav", "data": base64.b64encode(data).decode("ascii")}})
+            content = turn["content"]
+            if isinstance(content, list):
+                turn["content"] = [*reversed(parts), *content]
+            else:
+                turn["content"] = list(reversed(parts))
+                if content: turn["content"].append({"type": "text", "text": content})
+        return omitted
 
     def _media_in_use(self):
         keep = {i["file"] for i in [*self.pending_images, *self.pending_files]}
@@ -311,7 +412,7 @@ class ChatMediaMixin:
         message.pop("audio_pending", None)
 
     def _save_audio(self, index):
-        """Download: copy a reply's audio file to where the person chooses."""
+        """Download: copy a message's audio file to where the person chooses."""
         chat = self.current_chat
         if not chat or not 0 <= index < len(chat["messages"]): return
         audio = chat["messages"][index].get("audio") or {}

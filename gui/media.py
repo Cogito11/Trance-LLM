@@ -1,10 +1,11 @@
-"""Pictures and text files attached to messages, and speech a model produced: where they are kept and how they are read.
+"""Pictures, text files, voice memos and spoken replies: where they are kept and how they are read.
 
 No Qt in here (``prepare_image`` is in ``gui/attachments.py``). Each chat JSON references files stored in
 ``Chats/media/`` under randomly generated names, for example
 
 * a message of yours: ``"images": [{"file": "3fa9.jpg", "name": "cat.jpg", "width": 800, "height": 600}]`` and
   ``"files": [{"file": "9c1d.txt", "name": "data.csv", "chars": 1234}]`` (see ``gui/documents.py``)
+* a voice memo: ``"audio": {"file": "104a.wav", "seconds": 2.5}``
 * a reply: ``"audio": {"file": "b7e1.wav", "seconds": 3.2, "voice": "female"}``
 
 Files are never changed after they are written, so a duplicated or branched chat simply points at the same files, and

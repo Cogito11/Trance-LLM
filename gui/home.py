@@ -172,7 +172,8 @@ def relocate_preferences(settings: dict, root: Path):
             return str(root / Path(value).relative_to(previous))
         return value
 
-    for key in ("default_model", "download_dir", "llama_server_path"):
+    for key in ("default_model", "download_dir", "llama_server_path", "dictation_model", "read_aloud_model",
+                "whisper_model", "piper_model"):
         if key in settings:
             settings[key] = rebase(settings[key])
     for key in ("model_folders", "gguf_paths"):

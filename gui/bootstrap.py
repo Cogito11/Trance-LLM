@@ -57,12 +57,17 @@ def main():
     parser.add_argument("--training-worker",type=Path)
     parser.add_argument("--diagnostics",action="store_true")
     parser.add_argument("--audio-probe",action="store_true",help=argparse.SUPPRESS)
+    parser.add_argument("--whisper-worker", nargs=2, help=argparse.SUPPRESS)
+    parser.add_argument("--whisper-language", default="", help=argparse.SUPPRESS)
     parser.add_argument("--verify-detached-worker",type=Path,help=argparse.SUPPRESS)
     options,rest=parser.parse_known_args()
+    if options.whisper_worker:
+        from .whisper_worker import main as whisper_main
+        return whisper_main(*options.whisper_worker, language=options.whisper_language)
     if options.audio_probe:
         # A throwaway copy that only asks Qt Multimedia for the sound outputs, so a crash there cannot take the app down (gui/audio.py).
         from .audio import probe_main
-        return probe_main()
+        return probe_main(microphone="--microphone" in rest)
     frozen = bool(getattr(sys, "frozen", False))
     from .home import default_home, prepare_home, remembered_home
     external_project = os.environ.get("TRANCE_PROJECT_DIR")

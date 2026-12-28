@@ -9,6 +9,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QFileDialog
 
 from . import capabilities
+from .speech_packages import engine_for, model_key
 from .load_options import LoadOptions
 from .model_catalog import scan_templates, thinking_info
 from .backends.llama_server import NO_RUNTIME
@@ -94,9 +95,10 @@ class ModelManagementMixin:
         for combo in (self.compare_a,self.compare_b):
             previous = combo.currentData(); combo.blockSignals(True); combo.clear(); combo.addItem("Choose a model…","")
             for info in self.models:
+                if info.get("architecture") == "whisper": continue
                 combo.addItem(model_label(info),info["path"])
             index = combo.findData(previous)
-            if index < 1 and combo is not self.compare_b and self.models: index = 1
+            if index < 1 and combo is not self.compare_b and combo.count() > 1: index = 1
             combo.setCurrentIndex(max(0,index)); combo.blockSignals(False)
             combo.view().setMinimumWidth(combo.view().sizeHintForColumn(0) + 84)   # the closed box is narrow; the list shows full names
 
@@ -118,11 +120,39 @@ class ModelManagementMixin:
     def _refresh_library(self):
         """Rebuild the My models page from the models found (and mark the one that is loaded)."""
         records = []
-        for info in self.models:
+        self._speech_files = {info["path"]: info for info in self.speech_packages.voices()}
+        known = {m["path"] for m in self.models}
+        # A new download can be ready before the asynchronous GGUF scan completes.
+        for listed, label in self.speech_packages.whisper_files():
+            path = str(listed.resolve())
+            if path not in known:
+                self._speech_files[path] = dict(path=path, listed_path=str(listed), title=label, kind="gguf", architecture="whisper",
+                                                context_length=0, size_bytes=0)
+        for info in [*self.models, *self._speech_files.values()]:
             base = self._model_records.get(info["path"])
-            if base is None: continue
             try:
+                if base is None:
+                    if info["path"] not in self._speech_files: continue
+                    base = library_record(info, project_models=self.speech_packages.root / "Models",
+                                          download_folder=self.download_folder, saved=[])
                 entry = {**base, "facts": list(base["facts"])}
+                if info.get("kind") == "piper":
+                    entry.update(engine="piper", speech=("read_aloud",))
+                elif info.get("architecture") == "whisper":
+                    entry.update(engine="whisper", speech=("dictation",), summary=["Whisper", "transcribe.cpp"])
+                elif info.get("kind") == "gguf":
+                    caps = self.speech.abilities(info)
+                    roles = tuple(k for k in ("dictation", "read_aloud") if capabilities.supports_speech(caps, k))
+                    if roles: entry.update(engine="llama", speech=roles)
+                if entry.get("speech"):
+                    engine = entry["engine"]
+                    selected = tuple(k for k in entry["speech"] if engine_for(self.preferences, k) == engine
+                                     and self.preferences.get(model_key(k, engine)) == entry["path"])
+                    entry["selected"] = selected
+                    entry["summary"] = [*entry["summary"], *("Selected for " + k.replace("_", " ") for k in selected)]
+                    if engine != "llama":
+                        records.append(entry)
+                        continue
                 context = self._chosen_context(info["path"], info["context_length"], estimate=True) if info.get("kind") == "gguf" else info["context_length"]
                 memory = self.memory_estimates.short(info, context, self._load_options(info).cache_type)
                 entry["summary"] = [memory, *entry["summary"]]
@@ -130,6 +160,24 @@ class ModelManagementMixin:
                 records.append(entry)
             except OSError: continue
         self.my_models_page.set_models(records, self.active_model)
+
+    def _library_info(self, path):
+        return next((m for m in self.models if m["path"] == path), None) or getattr(self, "_speech_files", {}).get(path)
+
+    def _select_speech_model(self, path, feature):
+        info = self._library_info(path)
+        if not info or not Path(path).is_file() or info.get("incomplete"): return
+        engine = "whisper" if info.get("architecture") == "whisper" else "piper" if info.get("kind") == "piper" else "llama"
+        if engine != "llama" and not self.speech_packages.binary(engine):
+            self._show_speech_card(6)
+            self.statusBar().showMessage(f"Install {engine.title()} before selecting this model.")
+            return
+        self.preferences[feature + "_engine"] = engine
+        self.speech.configure(model_key(feature, engine), path)
+        self._refresh_speech_card()
+        self._refresh_library()
+        note = "" if self.preferences.get(feature) else " Enable it in Settings → Speech."
+        self.statusBar().showMessage(f"Selected {info['title']} for {feature.replace('_', ' ')}.{note}")
 
     def _models_downloaded(self, paths):
         """A download finished: make sure it is found even if it went somewhere the app does not normally scan."""
@@ -150,6 +198,7 @@ class ModelManagementMixin:
         entries = []
         missing = self.runtimes.resolve() is None                     # no llama.cpp runtime: GGUF rows say so
         for info in self.models:
+            if info.get("architecture") == "whisper": continue
             if info.get("kind") == "gguf":
                 quant = f" {info['quantization']}" if info.get("quantization") else ""
                 context = self._chosen_context(info["path"], info["context_length"], estimate=True)
@@ -192,11 +241,16 @@ class ModelManagementMixin:
         for the launch default, which must not greet the person with a dialog)."""
         if not path or self.engine.busy or self.flow.active or self.training_active: return False
         if str(Path(path).resolve()) == self.engine.loaded_model and not reload: return True      # already loaded
-        if backend_kind(path) == "gguf" and self.runtimes.resolve() is None:
-            self.statusBar().showMessage(NO_RUNTIME)
-            if offer_runtime: self._offer_runtime(path)
-            return False
-        if backend_kind(path) == "gguf": self._prepare_gguf(path)
+        if backend_kind(path) == "gguf":
+            _, info = self._gguf_info(path)
+            if info and info.get("architecture") == "whisper":
+                self.statusBar().showMessage(capabilities.WHISPER_NOTICE)
+                return False
+            if self.runtimes.resolve() is None:
+                self.statusBar().showMessage(NO_RUNTIME)
+                if offer_runtime: self._offer_runtime(path)
+                return False
+            self._prepare_gguf(path)
         self._loading_model, self.operation, self._engine_error = path, "load", False
         self._set_busy(True)
         try: self.engine.load(path, force=True) if reload else self.engine.load(path)
@@ -240,7 +294,16 @@ class ModelManagementMixin:
 
     def _refresh_default_card(self):
         if "settings_page" not in vars(self): return
-        self.settings_page.set_models([(m["path"],model_label(m)) for m in self.models], self.preferences.get("default_model",""))
+        self.settings_page.set_models([(m["path"],model_label(m)) for m in self.models if m.get("architecture") != "whisper"],
+                                      self.preferences.get("default_model",""))
+
+        self._refresh_speech_card()
+
+    def _refresh_speech_card(self):
+        if "settings_page" not in vars(self): return
+        self.settings_page.speech_card.refresh(self.preferences, [
+            (m["path"], model_label(m), self.speech.abilities(m)) for m in self.models if m.get("kind") == "gguf"
+        ], self.speech_packages, self.models)
 
     def _choose_default_model(self):
         """Settings asked to choose the launch default: show the model picker in its "choose a default" form."""
@@ -264,6 +327,9 @@ class ModelManagementMixin:
                 self._save_preferences()
             else: info = model_info(Path(path))
             self.models.append(info); self.refresh_models()
+            if info.get("architecture") == "whisper":
+                self.statusBar().showMessage(capabilities.WHISPER_NOTICE)
+                return
             if make_default: self._set_default_model(info["path"])      # choosing a file while picking the launch default makes it the default
             if load: self._select_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
         except (OSError,ValueError) as error: self.statusBar().showMessage(str(error))
@@ -295,18 +361,19 @@ class ModelManagementMixin:
         if path == self.active_model: return "Eject this model before deleting it"
         if self._loading_model and str(Path(self._loading_model).resolve()) == path: return "Wait for this model to finish loading, or cancel it, before deleting it"
         if self.operation == "compare": return "Wait for the comparison to finish before deleting a model"
-        if self.training_active and info.get("kind") != "gguf": return "Stop training before deleting a Trance model"
+        if self.training_active and info.get("kind") not in ("gguf", "piper"): return "Stop training before deleting a Trance model"
         if "find_models_page" in vars(self) and self.find_models_page.is_downloading_into(plan["files"]): return "Wait for the download from this model's repository to finish"
         return ""
 
     def _ask_delete_model(self, path):
-        info = next((m for m in self.models if m["path"] == path), None)
+        info = self._library_info(path)
         if info is None: return
         try: plan = deletion_plan(info)
         except OSError as error:
             self.statusBar().showMessage(f"Could not read the model's files: {error}"); return
         if not plan["files"]:                        # already gone: just bring the list up to date
-            self.models.remove(info); self.refresh_models(); return
+            if info in self.models: self.models.remove(info)
+            self.refresh_models(); return
         blocked = self._delete_blocked(info, plan)
         if blocked: self.statusBar().showMessage(blocked); return
         source = library_record(info, project_models=storage.ROOT / "Models", download_folder=self.download_folder,
@@ -314,9 +381,13 @@ class ModelManagementMixin:
         if source in ("LM Studio", "Hugging Face cache"):
             owner = "LM Studio" if source == "LM Studio" else "the Hugging Face cache"
             plan["notes"].insert(0, f"These files belong to {owner}, so other programs that use them will lose this model too.")
-        if info.get("kind") != "gguf" and self._is_resume_checkpoint(path):
+        if info.get("kind") not in ("gguf", "piper") and self._is_resume_checkpoint(path):
             plan["notes"].insert(0, "This is the saved checkpoint from your last stopped training run. If you delete it, that run can no longer be resumed.")
-        self.delete_prompt.ask(path, self._model_name(path), plan)
+        for feature in ("dictation", "read_aloud"):
+            engine = engine_for(self.preferences, feature)
+            if self.preferences.get(model_key(feature, engine)) == path:
+                plan["notes"].append(f"This will clear the selected {feature.replace('_', ' ')} model.")
+        self.delete_prompt.ask(path, info.get("title") or self._model_name(path), plan)
 
     def _is_resume_checkpoint(self, path):
         status = read_json(self.training_dir/"status.json", {}) if self.training_dir else {}
@@ -325,15 +396,26 @@ class ModelManagementMixin:
         except OSError: return False
 
     def _delete_model(self, path, plan):
-        info = next((m for m in self.models if m["path"] == path), None)
+        info = self._library_info(path)
         if info is None: return
         blocked = self._delete_blocked(info, plan)   # things may have changed while the question was open
         if blocked: self.statusBar().showMessage(blocked); return
-        name = self._model_name(path)
-        error = delete_files(plan["files"], tidy=[storage.ROOT / "Models", self.download_folder], keep=default_model_folders())
+        if path == self.speech.model: self.speech.release()
+        name = info.get("title") or self._model_name(path)
+        models_dir = self.speech_packages.root / "Models"
+        error = delete_files(plan["files"], tidy=[models_dir, self.download_folder], keep=default_model_folders())
         if not error:
-            self.models.remove(info)
-            self._forget_added(path, info.get("listed_path")); self._save_preferences()
+            if info in self.models: self.models.remove(info)
+            if info.get("kind") != "piper": self._forget_added(path, info.get("listed_path"))
+            for key in ("whisper_model", "piper_model", "dictation_model", "read_aloud_model"):
+                if self.preferences.get(key) == path: self.preferences[key] = ""
+            package = self.speech_packages.package_for_path(info.get("listed_path") or path)
+            if package:
+                self.downloads_page.remove(package.key)
+                self.speech_packages.message = ""
+                self.speech_packages.changed.emit()
+            self._save_preferences()
+            self._refresh_speech_card()
         self.refresh_models()
         if "find_models_page" in vars(self): self.find_models_page.files_changed()
         self.downloads_page.files_changed()
@@ -372,9 +454,11 @@ class ModelManagementMixin:
         self._update_eject(); self._update_status(); self._active_model_changed()
 
     def _set_llama_path(self, value):
+        self.speech.runtime_changed()
         self.preferences["llama_server_path"] = value; self._save_preferences()
 
     def _set_llama_runtime(self, value):
+        self.speech.runtime_changed()
         self.preferences["llama_runtime"] = value; self._save_preferences()
 
     def _set_runtime_latest(self, value):
@@ -398,7 +482,7 @@ class ModelManagementMixin:
         elif info:
             self.model_button.setToolTip(f"{info['parameters']/1e6:.2f}M parameters · {info['context_length']:,} token context · Step {info['step']:,}")
         elif path: self.model_button.setToolTip(path)
-        else: self.model_button.setToolTip("Choose a model to load. Only one model is loaded at a time.")
+        else: self.model_button.setToolTip("Choose a model to load. Only one chat model is loaded at a time.")
         if hasattr(self,"setting_rows"): self._show_model_settings()
         if hasattr(self,"max_tokens"):
             context = (self._engine_context.get(path) if kind == "gguf" else 0) or (info["context_length"] if info else 0)

@@ -16,6 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QTextBrowser, QToolTip
 from . import media
+from .storage import has_user_input
 from .markdown import (
     CODE_BODY_PAD, CODE_HEAD_PAD, COPY_SCHEME, TABLE_PAD, mark_copied, named_targets,
     to_html as to_markdown_html
@@ -28,7 +29,7 @@ from .composer import rounded_thumbnail
 
 FOOTER_MARK = "\u2063"                      # an invisible character: it marks the line a reply's footer is drawn on
 FOOTER_BUTTON = 28                           # the footer's icon buttons are this many pixels square
-FOOTER_ACTIONS = (("copy", "Copy"), ("regenerate", "Regenerate"), ("edit", "Edit"), ("branch", "Branch"), ("delete", "Delete"))
+FOOTER_ACTIONS = (("copy", "Copy"), ("speaker", "Read aloud"), ("regenerate", "Regenerate"), ("edit", "Edit"), ("branch", "Branch"), ("delete", "Delete"))
 RESPOND_LABEL = "Generate response"          # the button under a message of yours that nothing has answered yet
 RESPOND_PAD = 10                             # its room at each side of the icon and the words
 FOOTER_GAP = 0                               # extra room between the buttons and the speed that follows them: none, the speed keeps the buttons' own rhythm
@@ -64,6 +65,8 @@ def reply_status(message: dict) -> str:
     words = []
     if reason == "cancelled": words.append("stopped")
     elif reason == "length": words.append("response limit reached" if message.get("token_limit") else "context window full")
+    skipped = message.get("memos_left_out")
+    if skipped: words.append(f"{skipped} voice memo{'s' if skipped != 1 else ''} left out")
     if message.get("edited"): words.append("edited")
     return " \u00b7 ".join(words)
 
@@ -115,6 +118,7 @@ class Transcript(QTextBrowser):
     def __init__(self, parent=None, *, actions: bool = False):
         super().__init__(parent)
         self._actions, self._locked = actions, False
+        self._read_aloud, self._reading = False, None
         self._generation_blocked = ""              # why Regenerate and Generate response cannot be used right now (the engine is busy), or ""
         self._footers = []                         # (message index, document position of its footer line), in order
         self._bubbles = []                         # document positions of the paragraphs drawn in a bubble
@@ -213,11 +217,6 @@ class Transcript(QTextBrowser):
     def _strip(text: str) -> str:
         for mark in MARKS: text = text.replace(mark, "")
         return text
-
-    @staticmethod
-    def _has_input(message: dict) -> bool:
-        """Whether a message of yours has anything to answer: some text, a picture or a file."""
-        return bool(str(message.get("content", "")).strip()) or bool(message.get("images")) or bool(message.get("files"))
 
     def follow_end(self):
         """Resume following the newest text (a new chat was opened, or a message was just sent)."""
@@ -635,7 +634,7 @@ class Transcript(QTextBrowser):
                 footer_html = f'<p style="margin-top:6px;margin-bottom:0px;font-size:20px">{FOOTER_MARK}</p>' if footer else ""
                 if footer: order.append(index)
                 audio_html = ""
-                if not user and self._audio is not None and isinstance(m.get("audio"), dict):
+                if self._audio is not None and isinstance(m.get("audio"), dict):
                     audio_html = f'<p style="margin-top:{8 if content.strip() else 0}px;margin-bottom:0px;font-size:{self._player_font_size()}px">{AUDIO_MARK}</p>'
                     players.append(index)
                 elif not user and self._audio is not None and m.get("audio_pending") and m.get("status") == "generating":
@@ -713,6 +712,10 @@ class Transcript(QTextBrowser):
         whichever chat is open. Edit, Branch and Delete follow `set_actions_locked` instead."""
         if reason == self._generation_blocked: return
         self._generation_blocked = reason
+        self.viewport().update()
+
+    def set_read_aloud(self, enabled, reading=None):
+        self._read_aloud, self._reading = enabled, reading
         self.viewport().update()
 
     def set_actions_locked(self, locked: bool):
@@ -959,6 +962,8 @@ class Transcript(QTextBrowser):
         button, the position bar, the time (not clickable) and the download button."""
         path, _seconds = self._audio_info(index)
         row = QRectF(line.left() - 2, line.center().y() - PLAYER_HEIGHT / 2 + 4, min(PLAYER_WIDTH, max(220.0, line.width() - 4)), PLAYER_HEIGHT - 8)
+        if self._message(index).get("role") == "user":
+            row.moveRight(line.right() - 2)
         mid = row.center().y()
         play = QRectF(row.left() + 6, mid - PLAYER_BUTTON / 2, PLAYER_BUTTON, PLAYER_BUTTON)
         download = QRectF(row.right() - 6 - FOOTER_BUTTON, mid - FOOTER_BUTTON / 2, FOOTER_BUTTON, FOOTER_BUTTON)
@@ -1092,19 +1097,22 @@ class Transcript(QTextBrowser):
         regenerate = not yours and newest and self._follows_user(index)
         buttons = []
         for name, title in FOOTER_ACTIONS:
+            if name == "speaker" and not self._read_aloud: continue
             if name == "regenerate" and not regenerate: continue
-            enabled = has_text or name in ("branch", "delete", "regenerate") or (name == "edit" and yours and self._has_input(message))
+            enabled = has_text or name in ("branch", "delete", "regenerate") or (name == "edit" and yours and has_user_input(message))
             tip = title
             if name == "copy" and self._reply_copied == index: tip = "Copied"
+            elif name == "speaker" and message is self._reading: tip = "Stop reading"
+            elif name == "speaker" and not has_text: tip = "No text to read"
             elif name == "regenerate": tip = "Regenerate: replace this reply with a new one"
             elif name == "delete" and self._armed == index: tip = "Click again to delete this message" if yours else "Click again to delete this reply"
             elif name == "delete": tip = "Delete this message (the reply stays)" if yours else "Delete this reply (the message it answers stays)"
             elif name == "branch": tip = "Branch: copy the chat up to and including this message into a new chat"
             if name == "regenerate" and self._generation_blocked: enabled, tip = False, f"{title} ({self._generation_blocked})"
-            elif self._locked and name != "copy": enabled, tip = False, f"{title} (available when the current reply has finished)"
+            elif self._locked and name not in ("copy", "speaker"): enabled, tip = False, f"{title} (available when the current reply has finished)"
             buttons.append((name, tip, enabled))
         width = len(buttons) * (FOOTER_BUTTON + 2)
-        respond = yours and newest and self._has_input(message)                       # nothing has answered this message of yours
+        respond = yours and newest and has_user_input(message)                       # nothing has answered this message of yours
         respond_width = (self._respond_width(metrics) + 6) if respond else 0
         status = reply_status(message)
         if yours:
@@ -1136,7 +1144,7 @@ class Transcript(QTextBrowser):
 
     def _follows_user(self, index: int) -> bool:
         """Whether the message before `index` is one of yours: a reply can only be written again to a message it answered."""
-        return index >= 1 and self._message(index - 1).get("role") == "user" and self._has_input(self._message(index - 1))
+        return index >= 1 and self._message(index - 1).get("role") == "user" and has_user_input(self._message(index - 1))
 
     def _respond_width(self, metrics: QFontMetrics) -> int:
         return RESPOND_PAD + 14 + 6 + metrics.horizontalAdvance(RESPOND_LABEL) + RESPOND_PAD       # padding, icon, gap, words, padding
@@ -1204,7 +1212,9 @@ class Transcript(QTextBrowser):
                     painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._speed_text(self._message(index))[0])
                     continue
                 kind = "check" if name == "copy" and self._reply_copied == index else "trash" if name == "delete" else name
+                if name == "speaker" and self._message(index) is self._reading: kind = "stop"
                 if not enabled: color = C["text_disabled"]
+                elif kind == "stop": color = C["accent"]
                 elif name == "delete" and self._armed == index: color = C["danger"]
                 elif name == "copy" and self._reply_copied == index: color = C["success"]
                 else: color = C["text"] if hovered else C["text_muted"]

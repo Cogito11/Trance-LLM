@@ -14,7 +14,7 @@ from PySide6.QtCore import Qt, QTimer, QLockFile, QEventLoop
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame, QComboBox, QStackedWidget,
-    QFileDialog, QProgressBar, QSplitter, QMessageBox, QMenu, QLineEdit, QListWidget, QSizePolicy
+    QFileDialog, QProgressBar, QSplitter, QMessageBox, QMenu, QLineEdit, QListWidget, QSizePolicy, QPushButton
 )
 from . import agent_tools, documents, shared_context, tool_session
 from .background import BackgroundJobs
@@ -27,6 +27,8 @@ from .home_ui import HomeOverlay
 from .home import partial_downloads, relocate_preferences
 from . import memory_use
 from .audio import AudioPlayback
+from .speech_controller import SpeechController
+from .speech_packages import SpeechPackages
 from .backends.router import BackendRouter, backend_kind
 from .gguf import discover_gguf
 from .library import format_size
@@ -174,12 +176,18 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self._draft_images = {}                   # the same, put away for each chat that is not open
         self.pending_files = []                   # text files attached to the message being written: {"file", "name", "chars", "bytes"}
         self._draft_files = {}
+        self.pending_memo = None                 # unsent WAV bytes stay in memory
+        self._draft_memos = {}
         self.runtimes = RuntimeManager(self.state_dir, lambda: self.preferences.get("llama_server_path", ""), self._set_llama_path, self,
                                        runtime_dir=None if state_dir else storage.ROOT / "Runtimes",
                                        get_active=lambda: self.preferences.get("llama_runtime", ""), set_active=self._set_llama_runtime,
                                        discover=discover_release, get_latest=lambda: self.preferences.get("runtime_latest"), set_latest=self._set_runtime_latest,
                                        get_channel=lambda: self.preferences.get("runtime_channel", "release"), set_channel=self._set_runtime_channel)
         self.engine = BackendRouter(self, binary=binary, resolver=self.runtimes.resolve)
+        self.speech_packages = SpeechPackages(Path(state_dir) if state_dir else storage.ROOT, self)
+        self.speech_packages.changed.connect(self._refresh_speech_card)
+        self.speech_packages.record.connect(lambda record: self.downloads_page.upsert(record))
+        self.speech_packages.progress.connect(lambda key, done, total: self.downloads_page.progress(key, done, total))
         self.flow = ToolFlow(self)                   # runs the tools a reply asks for
         self.engine.delta.connect(self._delta)
         self.engine.started.connect(self._generation_started)
@@ -385,6 +393,34 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.composer.submitted.connect(self._send_chat)
         self.attachment_strip = AttachmentStrip(); self.attachment_strip.removed.connect(self._remove_attachment)
         self.composer.files_added.connect(self._attach)
+        self.speech_status = ShrinkableLabel("")
+        self.speech_status.setObjectName("composerHint")
+        self.speech_cancel = LineIconButton("close", 24)
+        self.speech_cancel.setToolTip("Cancel speech")
+        self.speech_cancel.setAccessibleName("Cancel speech")
+        speech_row = QHBoxLayout()
+        speech_row.addWidget(self.speech_status, 1)
+        self.memo_finish = QPushButton("Finish recording")
+        self.memo_finish.setProperty("compact", True)
+        self.memo_finish.hide()
+        speech_row.addWidget(self.memo_finish)
+        speech_row.addWidget(self.speech_cancel)
+        panel.addLayout(speech_row)
+        self.memo_bar = QWidget()
+        self.memo_bar.setObjectName("memoBar")
+        self.memo_bar.hide()
+        memo_row = QHBoxLayout(self.memo_bar)
+        memo_row.setContentsMargins(0, 0, 0, 0)
+        self.memo_play = LineIconButton("play", 26, circle=True)
+        self.memo_label = ShrinkableLabel("")
+        self.memo_remove = LineIconButton("close", 24)
+        self.memo_remove.setAccessibleName("Remove voice memo")
+        self.memo_remove.setToolTip("Remove voice memo")
+        self.memo_remove.clicked.connect(self._remove_memo)
+        memo_row.addWidget(self.memo_play)
+        memo_row.addWidget(self.memo_label, 1)
+        memo_row.addWidget(self.memo_remove)
+        panel.addWidget(self.memo_bar)
         panel.addWidget(self.attachment_strip); panel.addWidget(self.composer)
         self.response_controls = QWidget(); self.response_controls.setObjectName("responseControls")
         actions = QHBoxLayout(self.response_controls); actions.setContentsMargins(0,0,0,0); actions.setSpacing(6)
@@ -400,7 +436,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.think_button.toggled.connect(lambda _on: self._sync_thinking_combo())      # Medium -> High does not toggle the button
         # Always on screen: the share of the model's context window the chat uses, with the exact count on hover.
         self.context_label = ShrinkableLabel("Context 0% Used"); self.context_label.setObjectName("composerHint"); self._engine_context = {}   # gives up width before the buttons do in a narrow window
-        self.attach_button = LineIconButton("plus", 28, circle=True); self.attach_button.setAccessibleName("Attach files"); self.attach_button.clicked.connect(self._choose_files)
+        self.attach_button = LineIconButton("plus", 28, circle=True)
+        self.attach_button.setAccessibleName("Add attachment")
+        self.attach_button.clicked.connect(self._attachment_menu)
         self.voice_button = LineIconButton("speaker", 28); self.voice_button.setCheckable(True); self.voice_button.setAccessibleName("Read replies out loud")
         self.voice_button.toggled.connect(self._voice_toggled)
         # The three choices about the next reply sit together on the left. They cost the message box no minimum width: the buttons are
@@ -408,7 +446,10 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.context_label.MIN_WIDTH = 0
         choices = QHBoxLayout(); choices.setSpacing(4); choices.setContentsMargins(0,0,0,0)
         choices.addWidget(self.attach_button); choices.addWidget(self.think_button); choices.addWidget(self.voice_button)
-        footer.addLayout(choices); footer.addWidget(self.context_label); footer.addStretch(1); footer.addWidget(self.model_button); footer.addWidget(self.response_controls); panel.addLayout(footer)
+        self.mic_button = LineIconButton("microphone", 28)
+        for widget in (self.mic_button, self.speech_status, self.speech_cancel): widget.hide()
+        if not self.home_overlay: self.speech = SpeechController(self)
+        footer.addLayout(choices); footer.addWidget(self.context_label); footer.addStretch(1); footer.addWidget(self.mic_button); footer.addWidget(self.model_button); footer.addWidget(self.response_controls); panel.addLayout(footer)
         self.suggestion_row = QWidget(); self.suggestion_row.setObjectName("sidebarPanel"); self.suggestion_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row = QHBoxLayout(self.suggestion_row); row.setContentsMargins(0,0,0,0); row.setSpacing(8)
         box.addWidget(self.suggestion_row); box.addWidget(self.composer_panel)
@@ -497,6 +538,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _show_page(self,index):
         self.jobs.cancel("workspace-picker")
+        if index != 0: self.speech.cancel()
         self.pages.setCurrentIndex(index)
         self.panel_bar.setVisible(index == 0)
         self._select_panel(self._chat_panel if index == 0 else 0)
@@ -505,7 +547,10 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         for i, seg in enumerate(self.sections): seg.setChecked(i==section)
         self.section_stack.setCurrentIndex(section)
         if section == 1: self._refresh_runs()
-        if index == 5: self._refresh_workspace_summary()
+        if index == 5:
+            self._refresh_workspace_summary()
+            self._refresh_speech_card()
+        if index == 7: self._refresh_library()
         for i, nav in self.nav.items(): nav.setChecked(i==index)
         temporary = bool(self.current_chat and self.current_chat.get("temporary"))
         new = bool(self.current_chat and not self.current_chat.get("messages"))
@@ -623,6 +668,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         """Colors baked into rendered HTML, icons and painted widgets need a nudge after a theme change."""
         for view in (self.transcript, *vars(self).get("compare_views", [])): view.restyle()
         self.search_icon.setIcon(sidebar_icon("search"))
+        if "my_models_page" in vars(self): self.my_models_page.search_icon.setIcon(sidebar_icon("search"))
         self.send_button.restyle()
         if "chart" in vars(self):
             self.chart_legend.setText(self._legend_html())
@@ -801,6 +847,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         locked = self._navigation_locked()
         for widget in (self.new_chat_button,self.temporary_chat_button): widget.setEnabled(not locked)     # other chats can be opened while a reply is written; the search box and each ⋯ menu stay live too
         self.chat_list.set_selection_locked(locked)       # not disabled: each chat's ⋯ menu must keep working while a reply is written
+        self.speech.refresh()
         self.composer.setReadOnly(self.training_active)       # typing ahead is fine while a reply is written or a model loads; sending waits (see _send_chat)
         self._refresh_reply_marks()
         self.model_button.setEnabled(enabled or bool(self._loading_model))       # a loading model can still be cancelled from the picker it opens
@@ -814,17 +861,26 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _send_chat(self):
         if self.training_active: return
+        if self.speech.recording_memo:
+            self.statusBar().showMessage("Finish or discard the voice memo before sending.", 3000)
+            return
+        if self.speech.dictating:
+            self.statusBar().showMessage("Finish or cancel dictation before sending.", 3000)
+            return
         if self.engine.busy or self._busy:           # what was typed stays in the box until the reply is stopped or done
-            if self.composer.toPlainText().strip():
+            if self.composer.toPlainText().strip() or self.pending_memo:
                 if self.operation == "chat" and self.reply_chat is not None and not self._viewing_reply(): note = f"Stop the response in \u201c{self._reply_title()}\u201d to send a message here"
                 else: note = {"chat": "Stop the current response to send a new message", "load": "Wait for the model to finish loading"}.get(self.operation, "Wait for the current task to finish")
                 self.statusBar().showMessage(note)
             return
         text = self.composer.toPlainText().strip(); model = self.active_model
         pictures, files = list(self.pending_images), list(self.pending_files)
-        if not text and not pictures and not files: return
+        if not text and not pictures and not files and not self.pending_memo: return
         if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
         caps = self.abilities
+        if self.pending_memo and not self._can_send_memo():
+            self.statusBar().showMessage("Load a model that hears speech or remove the voice memo before sending.")
+            return
         if pictures and not caps["vision"]:
             self.statusBar().showMessage(f"{self._model_name(model)} can\u2019t read pictures. Remove them or load a vision model"); return
         if not text and not caps["text_out"]:
@@ -837,11 +893,18 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         except ValueError as error: self.statusBar().showMessage(str(error)); self._fill_speech_controls(); return        # the button then shows the clip as missing
         if plan: settings["speech"] = plan
         user = {"role":"user","content":text}
+        if self.pending_memo:
+            try: user["audio"] = self._save_memo()
+            except OSError as error:
+                self.statusBar().showMessage(f"Could not save the voice memo. {error}")
+                return
         if pictures: user["images"] = [{k: i[k] for k in ("file", "name", "width", "height")} for i in pictures]
         if files: user["files"] = [dict(f) for f in files]
         reply = self._new_reply(model, settings, plan)
         self.current_chat["messages"].extend([user, reply])
-        if self.current_chat["title"]=="New conversation": self.current_chat["title"]=" ".join(text.split())[:45] or ("Picture chat" if pictures else "File chat")
+        if self.current_chat["title"]=="New conversation":
+            fallback = "Voice memo" if user.get("audio") else "Picture chat" if pictures else "File chat"
+            self.current_chat["title"]=" ".join(text.split())[:45] or fallback
         if not self.current_chat.get("temporary") and not any(c["id"]==self.current_chat["id"] for c in self.chats):
             self.chats.insert(0,self.current_chat)
         self.composer.clear(); self._drafts.pop(self.current_chat["id"], None)
@@ -909,6 +972,8 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             if left_out: chat["messages"][-1]["pictures_left_out"] = left_out
         else:
             prompt = self._prompt_for_reply(chat)
+        skipped = self._expand_memos(prompt)
+        if skipped: chat["messages"][-1]["memos_left_out"] = skipped
         keys = self.tools.enabled_keys
         if keys and settings.get("speech", {}).get("mode") != "speak":
             # The new question and empty reply are already in history. Count the preceding turns only.
@@ -951,16 +1016,24 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             self.statusBar().showMessage({"chat": "Stop the current response first", "load": "Wait for the model to finish loading"}.get(self.operation, "Wait for the current task to finish")); return
         if not messages or index != len(messages) - 1: return                          # only the end of the chat can be answered again
         asked = index - 1 if messages[index].get("role") == "assistant" else index
-        if asked < 0 or messages[asked].get("role") != "user" or not (str(messages[asked].get("content", "")).strip() or messages[asked].get("images") or messages[asked].get("files")): return
+        if asked < 0 or messages[asked].get("role") != "user" or not storage.has_user_input(messages[asked]): return
         model = self.active_model
         if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
         text, caps = messages[asked].get("content", ""), self.abilities
+        if storage.memo_names(messages[asked]):
+            if not self._can_send_memo():
+                self.statusBar().showMessage("Load a model that hears speech to answer this voice memo.")
+                return
+            if not self._read_memo(messages[asked]["audio"]["file"]):
+                self.statusBar().showMessage("The voice memo is no longer available.")
+                return
         if not text.strip() and not caps["text_out"]: self.statusBar().showMessage("This model needs text to speak"); return
         chat["model"] = model
         settings = self._generation_settings(model)
         try: plan = self._speech_plan(caps)
         except ValueError as error: self.statusBar().showMessage(str(error)); self._fill_speech_controls(); return        # the button then shows the clip as missing
         if plan: settings["speech"] = plan
+        if asked != index: self.speech.message_changed(messages[index])
         del messages[asked + 1:]                                                       # the reply being replaced, if there is one
         reply = self._new_reply(model, settings, plan)
         messages.append(reply)
@@ -1067,6 +1140,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         elif message.get("audio"): message["note"]+=f" · {message['audio']['seconds']:.1f}s of audio"
         if message.get("pictures_left_out"):
             n=message["pictures_left_out"]; message["note"]+=f" · {n} picture{'s' if n!=1 else ''} left out (this model can\u2019t read pictures)"
+        if message.get("memos_left_out"):
+            n = message["memos_left_out"]
+            message["note"] += f" · {n} voice memo{'s' if n != 1 else ''} left out"
         speech_error=event.get("speech_error") or message.get("speech_error")
         if speech_error: message["speech_error"]=speech_error; message["note"]+=f" · could not speak this reply: {speech_error}"
         self._render_active()
@@ -1126,6 +1202,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
                 except (ValueError, OSError, RuntimeError) as error:
                     self.train_message.setText(str(error))
             self._set_busy(True)
+            self.speech.release()
             self.engine.release(after=launch)
         except (ValueError,OSError,RuntimeError) as error: self.train_message.setText(str(error))
 
@@ -1169,11 +1246,13 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         if not self.find_models_page.resume_download(record): self.statusBar().showMessage("That download cannot be resumed from here. Open Find models to start it again.")
 
     def _cancel_download(self, record_id):
-        if record_id.startswith("runtime:"): self.runtimes.cancel_install()
+        if record_id.startswith("speech:"): self.speech_packages.cancel()
+        elif record_id.startswith("runtime:"): self.runtimes.cancel_install()
         else: self.find_models_page.cancel_download(record_id)
 
     def _downloads_running(self) -> bool:
-        return ("find_models_page" in vars(self) and self.find_models_page.downloading()) or self.runtimes.installing
+        return (("find_models_page" in vars(self) and self.find_models_page.downloading())
+                or self.runtimes.installing or self.speech_packages.worker is not None)
 
     def _training_running(self) -> bool:
         return any(run_alive(read_json(path, {})) for path in (storage.TRAINING / "runs").glob("*/status.json"))
@@ -1221,7 +1300,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         if message: self.downloads_page.update_message(self._last_runtime_id(), message)
 
     def _last_runtime_id(self) -> str:
-        return next((r["id"] for r in self.downloads_page.records() if r["kind"] == "runtime"), "")
+        return next((r["id"] for r in self.downloads_page.records() if r["id"].startswith("runtime:")), "")
 
     def closeEvent(self,event):
         if self.home_overlay:
@@ -1235,6 +1314,8 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             event.ignore()
             return
         self._closing=True
+        self.speech.close()
+        self.speech_packages.close()
         self.timer.stop()
         self.jobs.close()
         self.search_index.close()

@@ -83,6 +83,30 @@ def speech_hint(*names: str) -> bool:
     return any(_SPEECH_NAME.search(name or "") for name in names)
 
 
+STT = "automatic-speech-recognition"
+TTS = "text-to-speech"
+WHISPER_NOTICE = ("Whisper needs a different runtime. Install Whisper (transcribe.cpp) in More → Runtimes, "
+                  "then select Whisper and a compatible GGUF in Settings → Speech → Dictation.")
+_RECOGNITION = re.compile(r"(?:^|[-_. ])(?:stt|asr|whisper|voxtral|speech[-_ ]to[-_ ]text|qwen3asr)(?:$|[-_. \d])", re.I)
+_SYNTHESIS = re.compile(r"(?:^|[-_. ])(?:tts|qwen3tts|text[-_ ]to[-_ ]speech|kokoro|soprano|chatterbox|zonos\d*|voxcpm\d*|pocket[-_ ]?tts|orpheus|outetts)(?:$|[-_. \d])", re.I)
+_TWO_WAY = re.compile(r"(?:^|[-_. ])lfm3[-_. ]?(?:audio|omni)(?:$|[-_. ])", re.I)
+
+
+def speech_tasks(*names: str) -> set[str]:
+    """Conservative fallback for model cards and older projectors without an audio generation flag."""
+    tasks = set()
+    for name in names:
+        if _TWO_WAY.search(name or ""): return {STT, TTS}
+        if _RECOGNITION.search(name or ""): tasks.add(STT)
+        if _SYNTHESIS.search(name or ""): tasks.add(TTS)
+    return tasks
+
+
+def supports_speech(caps: dict, feature: str) -> bool:
+    if feature == "dictation": return bool(caps.get("audio_in") and caps.get("text_out"))
+    return feature == "read_aloud" and bool(caps.get("audio_out"))
+
+
 def _voice_names(raw) -> list[str]:
     names = []
     for voice in raw if isinstance(raw, list) else []:
@@ -124,26 +148,25 @@ def describe(record: dict) -> list[str]:
     return words
 
 
-@lru_cache(maxsize=64)
-def _projector_abilities(path: str, stamp: float) -> tuple[bool, bool]:
-    try: found = read_projector_abilities(Path(path))
-    except (ValueError, OSError): return False, False
-    return bool(found["vision"]), bool(found["audio"])
+@lru_cache(maxsize=128)
+def _projector_abilities(path: str, stamp: int, size: int) -> dict:
+    try: return read_projector_abilities(Path(path))
+    except (ValueError, OSError): return {}
 
 
 def file_hints(info: dict) -> dict:
-    """What a GGUF model's files suggest it can do, before it is loaded (``info`` is a discovered model record).
-
-    A projector that says it has a vision or audio encoder gives ``vision`` and ``audio_in``; a model with a projector whose
-    name says it speaks gives ``audio_out``. A guess, shown in the picker and My models; once the model is loaded the
-    server's own answer (``from_server``) replaces it.
-    """
+    """Read the projector without loading the model. A speaker reference encoder cannot transcribe."""
     record = {**TEXT_ONLY, "voices": []}
-    projector = info.get("projector") or ""
-    if projector:
-        try: stamp = Path(projector).stat().st_mtime
-        except OSError: stamp = 0.0
-        record["vision"], record["audio_in"] = _projector_abilities(projector, stamp)
-        record["projector"] = projector
-        if speech_hint(info.get("title", ""), info.get("name", "")): record["audio_out"] = True
+    projector = info.get("projector")
+    if not projector or info.get("architecture") == "whisper": return record
+    try: stat = Path(projector).stat()
+    except OSError: return record
+    found = _projector_abilities(projector, stat.st_mtime_ns, stat.st_size)
+    if not found: return record
+    tasks = speech_tasks(info.get("title"), info.get("name"), info.get("architecture"))
+    synthesis_only = found.get("speaker_reference") or tasks == {TTS}
+    record.update(projector=projector, vision=found["vision"],
+                  audio_in=found["audio"] and not synthesis_only,
+                  audio_out=found.get("audio_out", TTS in tasks),
+                  text_out=not synthesis_only)
     return record

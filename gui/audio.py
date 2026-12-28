@@ -20,7 +20,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QObject, QProcess, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 
 PROBE_FLAG = "--audio-probe"
@@ -29,8 +29,8 @@ MISSING_PACKAGE = "In-app playback needs the PySide6-Addons package, which is no
 NO_OUTPUT = "Qt could not find a sound output on this computer"
 
 
-def probe_main() -> int:
-    """What the ``--audio-probe`` copy of the program runs: exit status 0 when Qt Multimedia lists at least one sound output.
+def probe_main(*, microphone=False) -> int:
+    """Exit with status 0 if Qt Multimedia detects the requested kind of device.
 
     It needs no display (the offscreen platform is used). If Qt Multimedia crashes here, only this short-lived process is lost.
     """
@@ -38,7 +38,7 @@ def probe_main() -> int:
     from PySide6.QtGui import QGuiApplication
     from PySide6.QtMultimedia import QMediaDevices
     app = QGuiApplication(["audio-probe"])
-    count = len(QMediaDevices.audioOutputs())
+    count = len(QMediaDevices.audioInputs() if microphone else QMediaDevices.audioOutputs())
     del app
     return 0 if count else 3
 
@@ -54,8 +54,28 @@ def _forced() -> str:
     return os.environ.get("TRANCE_AUDIO", "").strip().lower()
 
 
+class DeviceProbe(QProcess):
+    """Keep Qt audio enumeration isolated on Linux, including on input-only systems."""
+    checked = Signal(bool)
+
+    def __init__(self, parent, *, microphone=False):
+        super().__init__(parent)
+        program, arguments = probe_command()
+        self.setProgram(program)
+        self.setArguments(arguments + (["--microphone"] if microphone else []))
+        self.setWorkingDirectory(str(Path(__file__).resolve().parents[1]))
+        self.finished.connect(lambda code, status: self.checked.emit(code == 0 and status == QProcess.ExitStatus.NormalExit))
+        self.errorOccurred.connect(self._error)
+        QTimer.singleShot(PROBE_TIMEOUT_MS, self, self.kill)
+
+    def _error(self, error):
+        if error == QProcess.ProcessError.FailedToStart: self.checked.emit(False)
+
+
 class AudioPlayback(QObject):
     """One player for the whole window: starting a clip stops the one that was playing."""
+    reading_ended = Signal(str)       # empty on normal completion or interruption
+    clip_requested = Signal()
     changed = Signal()                  # the state or the position changed: the clip rows repaint
     fell_back = Signal(str)             # in-app playback is not possible, and why: the clip went to the system's player instead
 
@@ -63,8 +83,7 @@ class AudioPlayback(QObject):
         super().__init__(parent)
         self._player = self._output = None
         self._probe: QProcess | None = None
-        self._probe_timer = QTimer(self); self._probe_timer.setSingleShot(True); self._probe_timer.setInterval(PROBE_TIMEOUT_MS)
-        self._probe_timer.timeout.connect(self._probe_timed_out)
+        self._reading = None
         self._waiting: list = []        # what to do once the probe has answered (the last Play press)
         self._told = False
         self.current = ""               # the file loaded in the player, or ""
@@ -96,20 +115,12 @@ class AudioPlayback(QObject):
         if self._sound is not None: action(); return
         self._waiting = [action]                                    # a second press while it checks replaces the first
         if self._probe is not None: return
-        program, arguments = probe_command()
-        probe = QProcess(self); self._probe = probe
-        probe.finished.connect(lambda code, status: self._probe_done(code == 0 and status == QProcess.ExitStatus.NormalExit))
-        probe.errorOccurred.connect(lambda _e: self._probe_done(False) if probe.state() == QProcess.ProcessState.NotRunning else None)
-        self._probe_timer.start()                                   # a probe that hangs is a probe that failed
-        probe.setWorkingDirectory(str(Path(__file__).resolve().parents[1]))
-        probe.start(program, arguments)
-
-    def _probe_timed_out(self):
-        if self._probe is not None: self._probe.kill()              # its finished signal then reports the failure
+        self._probe = DeviceProbe(self)
+        self._probe.checked.connect(self._probe_done)
+        self._probe.start()
 
     def _probe_done(self, ok: bool):
         if self._probe is None: return
-        self._probe_timer.stop()
         self._probe.deleteLater(); self._probe = None
         self._sound = bool(ok)
         waiting, self._waiting = self._waiting, []
@@ -127,8 +138,9 @@ class AudioPlayback(QObject):
         except Exception:               # no backend after all: fall back
             self._player = self._output = None; self._sound = False; return False
         self._player.playbackStateChanged.connect(lambda _s: self.changed.emit())
-        self._player.positionChanged.connect(lambda _p: self.changed.emit())
+        self._player.positionChanged.connect(self._position_changed)
         self._player.mediaStatusChanged.connect(self._media_status)
+        self._player.errorOccurred.connect(self._player_error)
         return True
 
     def _fall_back(self, path: str):
@@ -152,8 +164,39 @@ class AudioPlayback(QObject):
         return int(self._player.duration()) if self.is_current(path) else 0
 
     # ---- what the person does
+    def read_aloud(self, wav: bytes):
+        """Play a transient reading without writing it to the chat or to a temporary file."""
+        self.stop()
+        self._reading = QBuffer(self)
+        self._reading.setData(wav)
+        self._reading.open(QIODevice.OpenModeFlag.ReadOnly)
+        self._check_then(self._play_reading)
+
+    def _play_reading(self):
+        if self._reading is None: return
+        if not self._ensure():
+            self._end_reading(MISSING_PACKAGE if not self.package else NO_OUTPUT)
+            return
+        self._player.setSourceDevice(self._reading, QUrl("reading.wav"))
+        self._player.play()
+
+    def _player_error(self, error, message):
+        if self._reading is not None: self._end_reading(message or "Could not play the spoken message.")
+
+    def _end_reading(self, error=""):
+        buffer, self._reading = self._reading, None
+        if buffer is None: return
+        self._waiting.clear()
+        if self._player is not None:
+            self._player.stop()
+            self._player.setSource(QUrl())
+        buffer.deleteLater()
+        self.reading_ended.emit(error)
+
     def toggle(self, path: str):
         """Play a clip, pause it if it is playing, or resume it if it was paused."""
+        self.clip_requested.emit()
+        self._end_reading()
         self._check_then(lambda: self._toggle(path))
 
     def _toggle(self, path: str):
@@ -165,21 +208,33 @@ class AudioPlayback(QObject):
 
     def seek(self, path: str, milliseconds: int):
         """Jump to a position in a clip (loading it, paused, if it is not the current one)."""
+        self.clip_requested.emit()
         if self._sound is None or not self._ensure(): return
         if not self.is_current(path): self._load(path); self._pending_ms = max(0, int(milliseconds)); return
         self._player.setPosition(max(0, int(milliseconds)))
 
     def stop(self):
+        self._waiting.clear()
+        self._pending_ms = None
+        self._end_reading()
         if self._player is not None:
             self._player.stop(); self.current = ""
             self._player.setSource(QUrl()); self.changed.emit()
 
     def _load(self, path: str):
+        self._end_reading()
         self._player.stop()
         self.current, self._pending_ms = path, None
         self._player.setSource(QUrl.fromLocalFile(str(Path(path).resolve())))
 
+    def _position_changed(self, position):
+        # Without an output device Qt's silent clock stops at duration without sending EndOfMedia.
+        if self._reading is not None and self._output is None and 0 < self._player.duration() <= position:
+            self._end_reading()
+        self.changed.emit()
+
     def _media_status(self, status):
+        if getattr(status, "name", "") == "EndOfMedia": self._end_reading()
         if getattr(status, "name", "") == "LoadedMedia" and self._pending_ms is not None:
             self._player.setPosition(self._pending_ms); self._pending_ms = None
         self.changed.emit()

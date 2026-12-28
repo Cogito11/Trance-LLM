@@ -7,7 +7,7 @@ Download on the Find models page.
 What is used from the Hub API (documented at huggingface.co/docs/hub/api):
 
 * ``GET /api/models?search=...&filter=gguf&sort=...`` lists repositories (JSON array; ``id``, ``downloads``, ``likes``...).
-  ``author``, ``num_parameters`` and ``gated`` narrow it, ``expand[]`` asks for more fields (``gguf`` carries the
+  ``pipeline_tag``, ``author``, ``num_parameters`` and ``gated`` narrow it, ``expand[]`` asks for more fields (``gguf`` carries the
   parameter count, architecture and context length), and the ``Link`` header points to the next page.
   ``search`` only matches text that appears as written in the repository name, so a query of several words is sent as
   its most telling word and the rest are checked here (see :func:`parse_query`).
@@ -33,10 +33,11 @@ from pathlib import Path
 from typing import Callable
 
 from . import APP_VERSION
-from .capabilities import pick_projector
+from .capabilities import STT, TTS, WHISPER_NOTICE, pick_projector, speech_tasks
 from .gguf import SPLIT_PART, helper_kind
 
 HUB = "https://huggingface.co"
+SPEECH_TASKS = {STT: "Speech to text (STT)", TTS: "Text to speech (TTS)"}
 TIMEOUT = 30
 SORTS = {"Most downloaded": "downloads", "Trending": "trendingScore", "Most liked": "likes", "Recently updated": "lastModified"}
 PAGE_SIZE = 30
@@ -81,6 +82,22 @@ class Repo:
 
     @property
     def author(self) -> str: return self.id.split("/")[0]
+
+    @property
+    def whisper(self) -> bool:
+        return (self.author.lower() == "handy-computer" or "transcribe.cpp" in self.tags) and (
+            self.architecture.lower() == "whisper" or self.name.lower().startswith("whisper-"))
+
+    @property
+    def runtime_notice(self) -> str:
+        """Use the GGUF architecture first. Some publishers supply only a name and tags."""
+        if self.architecture:
+            return WHISPER_NOTICE if self.architecture.lower() == "whisper" else ""
+        if re.search(r"(?:^|[-_. ])whisper(?:$|[-_. \d])", self.name, re.I) and (
+                self.pipeline in ("", STT) or "transcribe.cpp" in self.tags or "whisper.cpp" in self.tags):
+            return WHISPER_NOTICE
+        return ""
+
     @property
     def name(self) -> str:
         """The repository name without the "-GGUF" every one of them ends with."""
@@ -261,14 +278,25 @@ def _described(url: str, params: list[tuple[str, str]]):
         return _json(join(params))
 
 
+def matches_task(repo: Repo, task: str) -> bool:
+    """Prefer the publisher's task labels. Some multimodal releases only have a chat label."""
+    if not task: return True
+    if repo.whisper: return task == STT
+    if repo.runtime_notice: return False
+    if task == repo.pipeline or task in repo.tags: return True
+    if repo.pipeline in SPEECH_TASKS: return False
+    return task in speech_tasks(repo.name, repo.architecture)
+
+
 def search_page(query: str = "", sort: str = "downloads", *, author: str = "", min_params: int = 0, max_params: int = 0,
-                hide_gated: bool = False, limit: int = PAGE_SIZE, after: str = "", base: str = HUB) -> Page:
+                hide_gated: bool = False, task: str = "", limit: int = PAGE_SIZE, after: str = "", base: str = HUB) -> Page:
     """One page of GGUF repositories matching ``query`` and the filters. ``after`` is a previous page's ``next_url``."""
     wanted = parse_query(query)
     words = () if wanted.repo_id else wanted.words
     params = [("filter", "gguf"), ("sort", sort if sort in SORTS.values() else "downloads"), ("direction", "-1"),
               ("limit", str(max(limit, _FILTER_PAGE_SIZE) if words else limit))]
     if wanted.term: params.append(("search", wanted.term))
+    if task: params.append(("pipeline_tag", task))
     if author: params.append(("author", author))
     if hide_gated: params.append(("gated", "false"))
     sizes = [f"{label}:{_count_for_query(value)}" for label, value in (("min", min_params), ("max", max_params)) if value]
@@ -276,6 +304,7 @@ def search_page(query: str = "", sort: str = "downloads", *, author: str = "", m
 
     def keep(repo: Repo) -> bool:
         # The filters are checked again here, so a result never contradicts what is selected on screen.
+        if not matches_task(repo, task): return False
         if words and not matches(repo.id, words): return False
         if author and repo.author.lower() != author.lower(): return False
         if hide_gated and repo.gated: return False
@@ -289,7 +318,14 @@ def search_page(query: str = "", sort: str = "downloads", *, author: str = "", m
         repos += [repo for repo in map(_repo, data) if repo and keep(repo)]
         following = re.search(r'<([^>]+)>;\s*rel="next"', link or "")
         url = following.group(1) if following and following.group(1).startswith(base + "/") else ""
-        if not url or not words or len(repos) >= 10: break
+        if not url or not (words or task) or len(repos) >= min(10, limit): break
+
+    # A named model may be published as multimodal or lack a task tag. Try its name once
+    # without the server-side task restriction, still checking each result locally.
+    if task and wanted.term and not after and not repos and not url:
+        data, _ = _described(f"{base}/api/models", [(k, v) for k, v in params if k != "pipeline_tag"])
+        if isinstance(data, list):
+            repos = [repo for repo in map(_repo, data) if repo and keep(repo)]
 
     # Few hits: the word sent may have been the wrong one to lead with, so also ask for the next telling word.
     # (``keep`` reads ``words``, so replacing it here makes the second reply be checked for the first word instead.)

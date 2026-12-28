@@ -151,6 +151,16 @@ class SearchPageTests(unittest.TestCase):
         self.assertEqual(self.names(got), ["acme/Llama-8B-Instruct-GGUF", "other/Llama-8B-Base-GGUF"])
         self.assertEqual(self.hub.queries[-1]["num_parameters"], ["min:5B,max:10B"])
 
+    def test_speech_filter_combines_with_publisher_pagination_and_login_filters(self):
+        for name in ("First", "Second", "Third"):
+            self.hub.repos[f"acme/{name}"] = {"pipeline": hub.STT, "gated": name == "Third", "files": {}}
+        options = dict(base=self.hub.base, task=hub.STT, author="acme", hide_gated=True, limit=1)
+        first = hub.search_page(**options)
+        second = hub.search_page(after=first.next_url, **options)
+        self.assertEqual(set(self.names(first) + self.names(second)), {"acme/First", "acme/Second"})
+        self.assertFalse(second.next_url)
+        self.assertEqual(self.hub.queries[-1]["pipeline_tag"], [hub.STT])
+
     def test_following_pages(self):
         first = hub.search_page(base=self.hub.base, limit=3)
         self.assertEqual(len(first.repos), 3); self.assertTrue(first.next_url)

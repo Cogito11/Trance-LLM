@@ -4,9 +4,13 @@ Both pages are in the **More** section of the sidebar.
 
 ## My models
 
-Lists every model the app has found, in two groups, Trance and GGUF. Each row shows the format (and quantization for GGUF), the total size on disk (split models are added up), where the file lives, and where it came from: the home’s `Models/` folder, LM Studio, the Hugging Face cache, a file you added, or a download.
+Search by name, file path, format or model details. Combine search terms with the **All**, **Trance**, **GGUF**, **Speech to text (STT)** or **Text to speech (TTS)** filter. The count and disk usage reflect the results. A model with both speech abilities appears in either speech filter and counts once in **All**.
 
-Each row, and each model in the picker under the message box, also shows about how much memory the model will take once loaded, and says so if that looks like more than this computer has. It is worked out from the file's size, the context window you have chosen and, for a model that sees or speaks, its projector. Treat it as a guide: the real figure varies with the model's design and the llama.cpp build, and nothing is refused because of it.
+**Use for dictation** selects a Whisper model. **Use for read aloud** selects a Piper voice. For a compatible llama.cpp model, choose either action from **⋯**. Open **Speech settings** to enable a feature or adjust its settings. Selecting a model keeps your existing on/off choices.
+
+To remove a voice or model, choose **⋯ → Delete…** and review the files before confirming. A Piper voice includes its `.onnx` and matching `.onnx.json` file. Deleting the selected voice or dictation model clears its selection and keeps the runtime installed.
+
+Each row shows the format, total size, file location and source. Chat models also show about how much memory the model will take once loaded, and says so if that looks like more than this computer has. It is worked out from the file's size, the context window you have chosen and, for a model that sees or speaks, its projector. Treat it as a guide: the real figure varies with the model's design and the llama.cpp build, and nothing is refused because of it.
 
 - **Details** shows what the file says about itself: architecture, parameter count, context length, layers, width, heads, license and tensor count for GGUF; parameters, layers, width, heads, vocabulary, training step and whether it is a finished model or a training checkpoint for Trance.
 - **Load** loads the model, **Details** shows everything known about it, and **Add a model file…** adds one from anywhere without loading it. The **⋯** button on each model holds **Show folder**, **Remove from list** (only for files you added with **Add a model file…**) and **Delete…**.
@@ -20,6 +24,8 @@ Files that are not models by themselves are never listed: multimodal projectors 
 Searches Hugging Face for GGUF models. Before the first search, pick a model family, press **Show popular models**, or type in the box.
 
 **Searching.** Type words in any order (`qwen 7b instruct`); every result contains all of them. Add a file format (`qwen 7b q5`) to have that file picked out for you. Paste a Hugging Face link, or type `owner/name`, to go straight to one model. If few results turn up, use **Load more results** or **Search further**.
+
+**Speech models.** Choose **Speech to text (STT)** or **Text to speech (TTS)** in the task filter. Leave the search box empty to browse the selected task. These filters use Hugging Face task labels, which include models built for other runtimes. For Whisper, look for **handy-computer** GGUF releases built for transcribe.cpp. You can also download Whisper models and Piper voices directly in **More → Runtimes → Speech runtimes**. These go into `Models/Whisper` and `Models/Piper` in your home folder. To add your own Piper voice, put the `.onnx` file and its matching `.onnx.json` file together in `Models/Piper`. Reopen Settings to refresh the list. For llama.cpp, check that a release supports your runtime and download its matching projector if required. **Settings → Speech** lists local models for each feature.
 
 **Filters.** Narrow by publisher, by size (parameter count, or *Fits this computer*), and hide models that need a login. Sort by most downloaded, trending, most liked or recently updated. Changing a filter after a search repeats the search.
 

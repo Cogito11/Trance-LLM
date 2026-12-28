@@ -50,9 +50,13 @@ class ChatActionsMixin:
             else: self._draft_images.pop(previous, None)
             if self.pending_files: self._draft_files[previous] = self.pending_files
             else: self._draft_files.pop(previous, None)
+            if self.pending_memo: self._draft_memos[previous] = self.pending_memo
+            else: self._draft_memos.pop(previous, None)
         self._draft_chat_id = self.current_chat["id"] if self.current_chat else None
         self.pending_images = self._draft_images.pop(self._draft_chat_id, []) if self._draft_chat_id else []
         self.pending_files = self._draft_files.pop(self._draft_chat_id, []) if self._draft_chat_id else []
+        self.pending_memo = self._draft_memos.pop(self._draft_chat_id, None)
+        self._refresh_memo()
         self._refresh_strip()
         self.composer.setPlainText(self._drafts.pop(self._draft_chat_id, "") if self._draft_chat_id else "")
         self.composer.moveCursor(QTextCursor.MoveOperation.End)
@@ -84,6 +88,7 @@ class ChatActionsMixin:
         self.chat_list.viewport().update()
 
     def _display_chat(self):
+        self.speech.cancel()
         self.tools.select_chat(self.current_chat["id"])
         self.agent_tools.select_chat(self.current_chat["id"])
         self._tool_count_changed()
@@ -95,6 +100,7 @@ class ChatActionsMixin:
             self._drafts.pop(previous, None)
             self._draft_images.pop(previous, None)
             self._draft_files.pop(previous, None)
+            self._draft_memos.pop(previous, None)
             self._collect_media()
         self._refresh_reply_marks()
         self.transcript.follow_end()                  # opening a chat shows its latest messages
@@ -182,6 +188,7 @@ class ChatActionsMixin:
             return
         self._refresh_chats()
         self._drafts.pop(chat_id, None); self._draft_images.pop(chat_id, None); self._draft_files.pop(chat_id, None)
+        self._draft_memos.pop(chat_id, None)
         if self._draft_chat_id == chat_id: self._draft_chat_id = None
         if self.current_chat and self.current_chat["id"] == chat_id:
             if self.chats:
@@ -218,6 +225,7 @@ class ChatActionsMixin:
 
     def _message_action(self, action, index):
         chat = self.current_chat
+        if action == "speaker": self.speech.read_aloud(index); return
         if action == "save_audio": self._save_audio(index); return           # copying a file out changes nothing, so it works while a reply is written
         if not chat or self._actions_locked(): return                   # in the chat a reply is being written into, these wait until it has finished
         messages = chat["messages"]
@@ -232,6 +240,7 @@ class ChatActionsMixin:
         if chat is None or not 0 <= index < len(chat["messages"]): return
         message = chat["messages"][index]
         if message.get("role") not in ("user", "assistant") or message.get("status") == "generating": return
+        self.speech.message_changed(message)
         previous = (message.get("content",""), message.get("edited"))
         message["content"], message["edited"] = text, True
         for record in message.get("tools") or []: record["at"] = 0          # the places they happened are gone with the old words
@@ -297,6 +306,7 @@ class ChatActionsMixin:
         if len(messages) == 1 and not chat.get("temporary"):
             self._delete_chat(chat["id"]); return    # nothing else would be left, so the whole chat goes
         removed = messages.pop(index)
+        self.speech.message_changed(removed)
         if any(c is chat for c in self.chats) and not self._save_chats(chat):
             messages.insert(index, removed); return
         self._update_context()

@@ -42,14 +42,16 @@ def deletion_plan(info: dict) -> dict:
     """
     listed = Path(info.get("listed_path") or info["path"])
     if info.get("kind") == "gguf": entries = [p for p in shard_paths(listed) if p.exists() or p.is_symlink()]
-    else: entries = [p for p in (listed, Path(str(listed) + ".tok")) if p.exists() or p.is_symlink()]
+    else:
+        companion = ".json" if info.get("kind") == "piper" else ".tok"
+        entries = [p for p in (listed, Path(str(listed) + companion)) if p.exists() or p.is_symlink()]
     real, links, notes = [], [], []
     for entry in entries:
         if not entry.is_symlink():
             real.append(entry); continue
         target = entry.resolve()
         repo = target.parent.parent                                            # <cache>/models--owner--name
-        if target.parent.name == "blobs" and entry.parent.resolve().is_relative_to(repo / "snapshots"):
+        if info.get("kind") != "piper" and target.parent.name == "blobs" and entry.parent.resolve().is_relative_to(repo / "snapshots"):
             real.append(target)
             links += [p for p in sorted((repo / "snapshots").rglob("*")) if p.is_symlink() and p.resolve() == target]
             links.append(entry)
@@ -118,6 +120,14 @@ def record(info: dict, *, project_models: Path, download_folder: Path, saved: li
     path = Path(info["path"])
     listed = Path(info.get("listed_path") or info["path"])
     source = source_of(info, project_models=project_models, download_folder=download_folder, saved=saved)
+    if info.get("kind") == "piper":
+        config = Path(str(listed) + ".json")
+        size = listed.stat().st_size + (config.stat().st_size if config.is_file() else 0)
+        return {"kind": "piper", "path": info["path"], "title": info["title"], "format": "Piper",
+                "location": str(listed), "folder": str(listed.parent), "source": source, "size": size,
+                "summary": ["Missing voice configuration" if info["incomplete"] else "ONNX voice"],
+                "incomplete": info["incomplete"], "facts": [("Runtime", "Piper"), ("Voice", listed.name),
+                ("Configuration", config.name if config.is_file() else "Missing")]}
     if info.get("kind") == "gguf":
         parts = shard_paths(listed)                 # a cache link keeps the part's name; the blob behind it does not
         size = sum(p.stat().st_size for p in parts if p.is_file()) or info["size_bytes"]

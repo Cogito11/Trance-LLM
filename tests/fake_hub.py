@@ -117,6 +117,7 @@ class FakeHub:
         items = []
         for repo, meta in self.repos.items():
             if text not in repo.lower() or (author and repo.split("/")[0].lower() != author): continue
+            if first("pipeline_tag") and meta.get("pipeline") != first("pipeline_tag"): continue
             if first("gated") == "false" and meta.get("gated"): continue
             params = meta.get("params", 0)
             if sizes and not (params and sizes.get("min", 0) <= params <= sizes.get("max", float("inf"))): continue

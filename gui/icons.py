@@ -56,6 +56,22 @@ def line_icon(kind: str) -> QPainterPath:
     elif kind == "new_folder":
         p.moveTo(2, 12.5); p.lineTo(2, 3.5); p.lineTo(6.2, 3.5); p.lineTo(7.8, 5.2); p.lineTo(14, 5.2); p.lineTo(14, 12.5); p.closeSubpath()
         p.moveTo(8, 6.9); p.lineTo(8, 10.9); p.moveTo(6, 8.9); p.lineTo(10, 8.9)
+    elif kind == "image":
+        p.addRoundedRect(QRectF(1.5, 2, 13, 12), 2, 2)
+        p.addEllipse(QPointF(5.5, 5.8), 1.2, 1.2)
+        p.moveTo(2, 12); p.lineTo(6, 9); p.lineTo(8, 10.5); p.lineTo(11, 7.5); p.lineTo(14, 10.5)
+    elif kind == "file":
+        p.moveTo(3, 1.5); p.lineTo(9, 1.5); p.lineTo(13, 5.5); p.lineTo(13, 14.5); p.lineTo(3, 14.5); p.closeSubpath()
+        p.moveTo(9, 1.5); p.lineTo(9, 5.5); p.lineTo(13, 5.5)
+        p.moveTo(5.5, 9); p.lineTo(10.5, 9); p.moveTo(5.5, 11.5); p.lineTo(9, 11.5)
+    elif kind == "play":
+        p.moveTo(4, 2); p.lineTo(13, 8); p.lineTo(4, 14); p.closeSubpath()
+    elif kind == "microphone":
+        p.addRoundedRect(QRectF(5.6, 1.2, 4.8, 8.3), 2.4, 2.4)
+        p.moveTo(3, 7); p.cubicTo(3, 13.5, 13, 13.5, 13, 7)
+        p.moveTo(8, 12); p.lineTo(8, 14.8); p.moveTo(5.6, 14.8); p.lineTo(10.4, 14.8)
+    elif kind == "stop":
+        p.addRoundedRect(QRectF(3, 3, 10, 10), 1, 1)
     elif kind == "speaker":                                                              # a cone and two sound waves
         p.moveTo(2, 6); p.lineTo(4.6, 6); p.lineTo(8, 3.2); p.lineTo(8, 12.8); p.lineTo(4.6, 10); p.lineTo(2, 10); p.closeSubpath()
         p.moveTo(10.2, 5.8); p.quadTo(11.8, 8, 10.2, 10.2); p.moveTo(12.1, 4); p.quadTo(15, 8, 12.1, 12)
@@ -90,6 +106,10 @@ class LineIconButton(QPushButton):
         super().__init__(parent)
         self.setObjectName("iconButton"); self._kind, self._circle = kind, circle
         self.setFixedSize(size, size); self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_kind(self, kind):
+        self._kind = kind
+        self.update()
 
     def _paint_circle(self):
         painter = QPainter(self)

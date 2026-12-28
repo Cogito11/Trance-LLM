@@ -192,12 +192,18 @@ def _cached_template(path, mtime_ns, size):
 
 
 def read_projector_abilities(path: Path) -> dict:
-    """What a multimodal projector file says it can encode: ``{"vision": bool, "audio": bool}``. A file that says nothing
-    (the projector of a speech-only model, whose codec is not an encoder) gives both False. Raises ValueError for unreadable files."""
+    """Read the vision and audio encoders plus optional generation and voice reference flags.
+    Raises ValueError for unreadable files."""
     found = {"vision": False, "audio": False}
-    keys = {"clip.has_vision_encoder": "vision", "clip.has_audio_encoder": "audio"}
+    # Keep an absent generation flag distinct from an explicit False in newer projectors.
+    keys = {"clip.has_vision_encoder": "vision", "clip.has_audio_encoder": "audio",
+            "clip.has_gen_audio_encoder": "audio_out"}
     def visit(key, kind, m, pos):
         if key in keys and kind == 7: found[keys[key]] = bool(struct.unpack_from("<?", m, pos)[0])
+        if key == "clip.audio.projector_type" and kind == _STRING:
+            length = struct.unpack_from("<Q", m, pos)[0]
+            if length <= 128 and m[pos + 8:pos + 8 + length].endswith(b"_spkenc"):
+                found["speaker_reference"] = True
         return False
     _walk_metadata(Path(path), visit)
     return found

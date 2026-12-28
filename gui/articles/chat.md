@@ -20,6 +20,7 @@ Each saved chat has its own JSON file under `Chats/` in your home folder. The fo
 Every message ends with small buttons:
 
 - **Copy** puts the text on the clipboard, markdown included.
+- **Read aloud** plays the message when enabled in **Settings → Speech**.
 - **Regenerate** (newest reply only) throws that reply away and writes a new one from the same message, with the model that is loaded and the generation settings as they are now. The message box is left alone. It waits while another reply is being written.
 - **Edit** opens a popup (Ctrl+Enter or **Save** applies). Later prompts use the edited text. Editing your message does not write a new reply.
 - **Branch** copies the chat up to and including that exact message, yours or a reply, into a new chat titled `<title> (branch)` and opens it. Branching at your message leaves the reply it got behind. The original is untouched.
@@ -39,7 +40,7 @@ Some models have several levels (a template that takes `reasoning_effort`, as gp
 
 ## Attaching files
 
-The round **+** button beside **Think** attaches files to your next message. You can also paste them (**Ctrl+V**) or drop them into the message box. They wait above the box, each with a button to remove it, and a message can be sent with files and no text.
+Click the round **+** beside **Think** and choose **Image** or **File** to attach files to your next message. You can also paste them (**Ctrl+V**) or drop them into the message box. They wait above the box, each with a button to remove it, and a message can be sent with files and no text.
 
 - **Text files** work with any model that writes: plain text, Markdown, code, CSV, JSON, logs and any other file that is really text, up to 4 MB and ten per message. PDFs, Word documents and other binary files are refused.
 - **Pictures** need a vision model (see below).
@@ -47,6 +48,27 @@ The round **+** button beside **Think** attaches files to your next message. You
 - **Small text files also go straight into the model's context**, so no tool is needed. "Small" depends on the context window: one file up to about 30% of it, all files together about 40%, newest first (at the usual 8192 tokens, roughly 7,000 characters per file). Larger files are only named to the model, which opens them with **Read files**; if that is off, the status bar says the model did not see the file. To name files only and never paste them in, turn off **Settings → Add text documents directly to model context if small enough**.
 
 Files stay part of the conversation for later questions. The figure beside a waiting file is a rough estimate of the tokens it would take.
+
+## Voice memos
+
+When the loaded chat model accepts speech, choose **+ → Voice memo** to speak to it directly. Wait for the recording timer and speak for up to one minute. Click **Finish recording** to attach the memo or **×** to discard it. Switching chats during recording also discards the unfinished recording.
+
+Play the memo to check it before sending. You can include typed text, an image or a file in the same message. To record again, remove the memo with **×**. Each draft can hold one memo. Dictation can stay off.
+
+Draft audio stays in memory until you send. Sent recordings go into `Chats/media/` and can be replayed or downloaded from the chat. The model receives the recording with your message. For follow-up questions, the app includes up to 32 MiB of recorded audio, giving the newest memos priority. Models without audio input skip the recordings. The files remain available for playback.
+
+## Dictation and Read aloud
+
+Open **More → Settings → Speech**. Both features start off. Enable either one and choose a runtime and a model or voice. Each feature remembers its choices separately. You can use speech with any chat model, or while no chat model is loaded.
+
+For dedicated speech on Linux or Windows x86-64, open **More → Runtimes → Speech runtimes**. Download **Whisper** and a model such as **Whisper Base** for dictation, or **Piper** and a voice such as **Lessac** for reading. Then click **Open speech settings** and choose the runtime and model in the corresponding row. Both run on CPU, keep audio in memory and release resources when finished. You can also keep llama.cpp selected for either feature.
+
+If Whisper Base misses words, try **Whisper Small**. It needs more memory and may take longer. **Whisper language** defaults to **Auto-detect**. Choose the language you speak if Whisper guesses incorrectly, especially on short questions. You can switch or delete speech models and voices in **More → My models**.
+
+- **Dictation** adds the recognized words to your draft. Click the microphone next to the model picker, wait for **Recording**, then speak. Click the square to finish, or let recording stop after one minute. The transcript is added to the end of your draft. Review it before pressing **Send**. Click **×** to discard the recording.
+- **Read aloud** uses your Piper voice or a llama.cpp speech model such as Qwen3-TTS. Click the speaker below your message or a reply. Click it again to stop. For long messages, **Processing, please wait…** shows which part the model is preparing. **Reading aloud** shows which part is playing. Playback starts when the first part is ready. Slower devices may pause between parts. To customize a llama.cpp voice, load the speech model in the chat picker and adjust its voice and speech options in **Generation**. Read aloud uses the saved options for that model.
+- **For llama.cpp**, model support depends on the runtime version. The lists show local GGUF models that indicate support for each feature. The app checks the model’s capabilities again when it loads. A model that can transcribe and speak appears in both lists. Keep any required `mmproj-*.gguf` next to its model. If recognition or synthesis is unavailable, check **More → Runtimes** for an update.
+- Dictation and Read aloud run **locally**. The app keeps their audio in memory and discards it after use. Switching chats or leaving Chat cancels speech. With llama.cpp, one separate speech model loads on demand and unloads after two minutes of inactivity. It uses the GPU by default when available. If GPU memory runs out while loading or transcribing, the app retries once on CPU and keeps your recording for that retry. The next fresh load will try the GPU again. Turn off **Use GPU for speech** to reserve GPU memory for chat.
 
 ## Pictures and speech
 
@@ -145,6 +167,6 @@ To stay responsive, a long chat shows its latest messages. Scroll to the top (or
 - **Ctrl+B** hides or shows the sidebar on any screen; **Ctrl+Shift+B** hides or shows the generation panel on Chat and Compare. The choices are remembered.
 - The window can be made narrow enough to snap to half of a 1920 px screen. If the generation panel would not fit, it closes by itself and can be reopened once there is room.
 - The **model button** sits under the message box, just left of **Send**, since the model is a choice about the next reply. It reads "Select a model" until one is loaded, then shows the model's name. It opens a searchable picker with **Browse…**, **Refresh list** and **Eject**.
-- Picking a model loads it and replaces the previous one; only one is in memory. **Eject** in the picker frees it. While a model loads, the picker's button reads **Cancel loading**. **Default model** in Settings loads one at launch.
+- Picking a chat model replaces the previous chat model. **Eject** in the picker frees it. While a model loads, the picker's button reads **Cancel loading**. **Default model** in Settings loads one at launch.
 
 To compare two models on the same prompt, use **Compare**. It loads model A, then model B, with identical settings; with a fixed seed, two identical selections give matching output.

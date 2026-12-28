@@ -244,6 +244,40 @@ class FindModelsPageTests(unittest.TestCase):
         self.page.hide_gated.setChecked(True); self.settle()
         self.assertEqual(len(self.searches()), 2); self.assertTrue(self.page.reset_button.isVisible())
 
+    def test_standalone_whisper_warns_in_search_and_is_excluded_from_dictation(self):
+        self.hub.repos["acme/whisper-small-gguf"] = {
+            "pipeline": hub.STT, "files": {"whisper-small-Q4_K_M.gguf": model_bytes("Whisper")}}
+        self.search("whisper")
+        self.select()
+        self.assertIn("different runtime", self.page.notice.text())
+        self.assertTrue(self.page.best.isHidden())
+        self.page.task_filter.setCurrentIndex(self.page.task_filter.findData(hub.STT))
+        self.settle()
+        self.assertEqual(self.ids(), [])
+        self.assertFalse(hub.matches_task(hub.Repo("acme/Dictation", architecture="whisper", pipeline=hub.STT), hub.STT))
+        self.assertTrue(hub.matches_task(hub.Repo("acme/Chat-Whisper", architecture="llama", pipeline=hub.STT), hub.STT))
+
+    def test_speech_filters_apply_to_search_exact_links_and_reset(self):
+        self.hub.repos.update({"acme/Ears-GGUF": {"pipeline": hub.STT, "files": {}},
+                               "acme/Voice-GGUF": {"pipeline": hub.TTS, "files": {}},
+                               "acme/LFM3-Omni-GGUF": {"pipeline": "any-to-any", "files": {}}})
+        combo = self.page.task_filter
+        combo.setCurrentIndex(combo.findData(hub.STT))
+        self.assertFalse(self.hub.log)
+        self.page.run_search(popular=True); self.settle()
+        self.assertEqual(self.ids(), ["acme/Ears-GGUF"])
+        self.assertEqual(self.hub.queries[-1]["pipeline_tag"], [hub.STT])
+        combo.setCurrentIndex(combo.findData(hub.TTS)); self.settle()
+        self.assertEqual(self.ids(), ["acme/Voice-GGUF"])
+        self.assertEqual(self.hub.queries[-1]["filter"], ["gguf"])
+        self.page.query.setText("lfm3"); self.page.run_search(); self.settle()
+        self.assertEqual(self.ids(), ["acme/LFM3-Omni-GGUF"])
+        self.page.query.setText("acme/Ears-GGUF"); self.page.run_search(); self.settle()
+        self.assertEqual(self.ids(), [])
+        self.page.reset_button.click(); self.settle()
+        self.assertEqual(combo.currentData(), "")
+        self.assertEqual(self.ids(), ["acme/Ears-GGUF"])
+
     def test_searching_does_not_open_a_model_by_itself(self):
         self.page.family_buttons[0].click(); self.settle()
         self.page.run_search(popular=True); self.settle(); QTest.qWait(300)

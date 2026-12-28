@@ -75,6 +75,7 @@ class MessageTicks(QWidget):
         words = " ".join(Transcript._strip(str(message.get("content") or "")).split())
         if not words:
             attached = [str(i.get("name") or "attachment") for i in [*(message.get("images") or []), *(message.get("files") or [])] if isinstance(i, dict)]
+            if message.get("role") == "user" and message.get("audio"): attached.append("Voice memo")
             words = ", ".join(attached) or ("Generating\u2026" if message.get("status") == "generating" else "No text")
         if len(words) > PREVIEW: words = words[:PREVIEW].rstrip() + "\u2026"
         return f"{who}: {words}"

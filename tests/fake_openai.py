@@ -131,7 +131,14 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path == "/v1/audio/transcriptions":
+            if self.token and self.headers.get("Authorization") != f"Bearer {self.token}":
+                return self._json(401, {"error": {"message": "Invalid API Key"}})
+            if "audio" not in self.inputs or self.headers.get_content_type() != "multipart/form-data" or b'name="file"' not in raw or b"RIFF" not in raw:
+                return self._json(400, {"error": {"message": "Expected an audio file"}})
+            return self._json(200, {"text": "The sky is blue."})
+        body = json.loads(raw or b"{}")
         type(self).seen.append({"headers": dict(self.headers), "body": body, "path": self.path})
         requests = os.environ.get("FAKE_REQUEST_LOG")
         if requests and self.path == "/v1/chat/completions":          # one JSON line per request, for a server in another process

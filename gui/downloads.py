@@ -117,8 +117,7 @@ class DownloadsPage(QWidget):
         self.clear_button = QPushButton("Clear finished"); self.clear_button.setProperty("compact", True)
         self.clear_button.clicked.connect(self.clear_finished)
         layout = _scrolling_page(self, "Downloads", self.clear_button)
-        intro = QLabel("Models and runtimes you download are kept here. A download that is stopped, fails or is interrupted "
-                       "by closing the app keeps what it fetched, and Resume continues from there.")
+        intro = QLabel("Resume interrupted downloads from Find models here. Restart runtime and speech downloads from Runtimes.")
         intro.setObjectName("muted"); intro.setWordWrap(True); layout.addWidget(intro)
         self.list_layout = QVBoxLayout(); self.list_layout.setSpacing(8); layout.addLayout(self.list_layout)
         self.empty = QFrame(); self.empty.setObjectName("runtimeRow")

@@ -208,7 +208,7 @@ QPushButton#linkButton {{ background: transparent; border: none; color: {accent}
 QPushButton#linkButton:hover {{ color: {accent_hi}; }}
 QPushButton#linkButton:disabled {{ color: {text_disabled}; }}
 QFrame#composerPanel {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
-QWidget#responseControls {{ background: transparent; }}
+QWidget#responseControls, QWidget#memoBar {{ background: transparent; }}
 QPlainTextEdit#messageInput {{ background: transparent; border: none; padding: 4px; }}
 QPushButton {{ background: {raised}; border: 1px solid {border_strong}; padding: 10px 16px; border-radius: 7px; }}
 QPushButton:hover {{ background: {hover}; border-color: {border_hover}; }}

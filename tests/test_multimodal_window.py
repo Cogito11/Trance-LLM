@@ -523,7 +523,8 @@ class PanelSectionTests(WindowCase):
 
     def test_the_attach_button_is_a_circle_with_a_plus(self):
         b = self.w.attach_button
-        self.assertEqual((b._kind, b._circle, b.width(), b.height()), ("plus", True, 28, 28)); self.assertEqual(b.accessibleName(), "Attach files")
+        self.assertEqual((b._kind, b._circle, b.width(), b.height()), ("plus", True, 28, 28))
+        self.assertEqual(b.accessibleName(), "Add attachment")
         self.load("vl"); self.assertTrue(b.isEnabled()); image = b.grab().toImage()
         self.assertEqual(image.pixelColor(0, 0).alpha() if image.hasAlphaChannel() else 0, 0)                      # the corner is outside the circle: nothing is drawn there
 

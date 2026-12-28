@@ -376,7 +376,9 @@ class PickerAndLoadingTests(WindowCase):
             load.assert_called_once_with(self.trance[1]["path"])
 
     def test_choosing_the_loaded_model_again_does_nothing(self):
-        w = self.window(); w.engine.loaded_model = self.trance[0]["path"]; w._active_model_changed()
+        w = self.window()
+        self.assertTrue(pump(self.app, lambda: not w._initial_discovery))
+        w.engine.loaded_model = self.trance[0]["path"]; w._active_model_changed()
         with patch.object(w.engine, "load") as load:
             w._open_model_picker()
             QTest.mouseClick(w.model_picker.list.viewport(), Qt.MouseButton.LeftButton, pos=self.row(w, self.trance[0]["path"]))

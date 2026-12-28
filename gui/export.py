@@ -71,7 +71,9 @@ def chat_markdown(chat: dict) -> str:
         content = str(message.get("content") or "").strip("\n")
         if content.strip(): blocks.append(_close_fences(_demote_headings(content)))
         audio = message.get("audio")
-        if isinstance(audio, dict): blocks.append(f"*Spoken reply, {float(audio.get('seconds') or 0):.1f} s of audio" + (f", voice: {audio['voice']}" if audio.get("voice") else "") + "*")
+        if isinstance(audio, dict):
+            label = "Voice memo" if user else "Spoken reply"
+            blocks.append(f"*{label}, {float(audio.get('seconds') or 0):.1f} s of audio" + (f", voice: {audio['voice']}" if audio.get("voice") else "") + "*")
         outcome = "" if user else _outcome(message)
         if outcome: blocks.append(f"*{outcome}*")
     return "\n\n".join(blocks) + "\n"

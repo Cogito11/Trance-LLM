@@ -2,7 +2,7 @@
 
 The page is laid out the way the choice is made:
 
-1. narrow the list (search words, publisher, size, sort order),
+1. narrow the list (search words, task, publisher, size, sort order),
 2. compare the results, each saying who published it, how big the model is and whether it should run here,
 3. read about one and take the file picked for this computer, or any other from the full list.
 
@@ -27,7 +27,7 @@ from . import hardware, huggingface as hub
 from .gguf import SPLIT_PART, helper_kind
 from .library import format_count as format_params, format_size
 from .theme import COLORS as C
-from .widgets import NoWheelComboBox, ReflowRow, ShrinkableLabel
+from .widgets import NoWheelComboBox, ReflowGrid, ReflowRow, ShrinkableLabel
 
 Q4_BYTES_PER_PARAM = 0.6            # what a 4-bit (Q4_K_M) file weighs, for judging a model before its files are listed
 NARROW = 700                        # below this page width the list and the details take turns instead of sharing
@@ -37,7 +37,8 @@ SIZES = (("Any size", "any", 0, 0), ("Fits this computer", "fits", 0, 0), ("Unde
          ("5B to 10B", "medium", 5_000_000_000, 10_000_000_000), ("10B to 35B", "large", 10_000_000_000, 35_000_000_000),
          ("Over 35B", "huge", 35_000_000_000, 0))
 _NOT_CHAT = {"feature-extraction", "sentence-similarity", "text-ranking", "text-classification", "text-to-image",
-             "text-to-video", "image-to-video", "automatic-speech-recognition", "text-to-speech", "text-to-audio"}
+             "text-to-video", "image-to-video", "text-to-audio"}
+_SPEECH = {hub.STT: "Dictation", hub.TTS: "Read aloud"}
 
 
 # ---- what to say about a model or a file -----------------------------------------------------------------------------
@@ -241,6 +242,9 @@ class ResultDelegate(QStyledItemDelegate):
             painter.drawText(QRectF(inner.left(), top, room, height), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
 
         tag, tag_color = (("Downloaded", C["accent"]) if downloaded else ("Needs login", C["warning"]) if repo.gated
+                          else ("Whisper", C["accent"]) if repo.whisper
+                          else ("Other runtime", C["warning"]) if repo.runtime_notice
+                          else (_SPEECH[repo.pipeline], C["accent"]) if repo.pipeline in _SPEECH
                           else ("Not for chat", C["warning"]) if not_for_chat(repo) else ("", ""))
         line(inner.top(), 20, repo.name, font(13, True), C["text"], tag, tag_color)
         roomy = inner.width() >= 300                # a narrow list keeps the numbers and drops the words
@@ -348,7 +352,12 @@ class FindModelsPage(QWidget):
         self.query.setPlaceholderText("Search by name (qwen 7b instruct), or paste a Hugging Face link")
         self.query.setAccessibleName("Search models")
         self.search_button = _button("Search", "primary", compact=False)
-        search.addWidget(self.query, 1); search.addWidget(self.search_button); layout.addLayout(search)
+        self.task_filter = _shrinking(NoWheelComboBox(), 13)
+        self.task_filter.addItem("Any task", "")
+        for task, label in hub.SPEECH_TASKS.items(): self.task_filter.addItem(label, task)
+        self.task_filter.setToolTip("Find GGUF models by speech task. Local compatibility depends on llama.cpp and the model files.")
+        search.addWidget(self.query, 1); search.addWidget(self.search_button)
+        layout.addLayout(search)
 
         self.publisher = _shrinking(NoWheelComboBox(), 12); self.publisher.addItem("Any publisher", "")
         for name in PUBLISHERS: self.publisher.addItem(name, name)
@@ -357,11 +366,17 @@ class FindModelsPage(QWidget):
         self.size_filter.setToolTip("Size is the model's parameter count. Bigger models are more capable and need more memory.")
         self.sort = _shrinking(NoWheelComboBox(), 12)
         for name, key in hub.SORTS.items(): self.sort.addItem(name, key)
-        for combo, name in ((self.publisher, "Publisher"), (self.size_filter, "Model size"), (self.sort, "Sort order")):
+        for combo, name in ((self.publisher, "Publisher"), (self.task_filter, "Model task"), (self.size_filter, "Model size"), (self.sort, "Sort order")):
             combo.setAccessibleName(name)
         self.hide_gated = QCheckBox("Hide models that need a login"); self.hide_gated.setObjectName("filterCheck")
         self.reset_button = _button("Reset filters", "link"); self.reset_button.setVisible(False)
-        layout.addWidget(ReflowRow([self.publisher, self.size_filter, self.sort], [self.hide_gated, self.reset_button], spacing=8))
+        filters = QWidget()
+        self._filter_grid = ReflowGrid(lambda: 2 * self.task_filter.minimumWidth() + 8, filters)
+        self._filter_grid.setContentsMargins(0, 0, 0, 0)
+        self._filter_grid.setSpacing(8)
+        self._filter_combos = (self.task_filter, self.publisher, self.size_filter, self.sort)
+        self._place_filters()
+        layout.addWidget(ReflowRow([filters], [self.hide_gated, self.reset_button], spacing=8))
 
         line = QHBoxLayout(); line.setSpacing(12)
         self.status = ShrinkableLabel(""); self.status.setObjectName("muted"); self.status.setVisible(False); line.addWidget(self.status, 1)
@@ -395,7 +410,7 @@ class FindModelsPage(QWidget):
         folder.addWidget(self.folder_label); folder.addWidget(self.change_button); folder.addStretch(1); layout.addLayout(folder)
 
         self.query.returnPressed.connect(lambda: self.run_search()); self.search_button.clicked.connect(lambda: self.run_search())
-        for combo in (self.publisher, self.size_filter, self.sort): combo.currentIndexChanged.connect(self._filters_changed)
+        for combo in self._filter_combos: combo.currentIndexChanged.connect(self._filters_changed)
         self.hide_gated.toggled.connect(self._filters_changed)
         self.reset_button.clicked.connect(self._reset_filters)
         self.more_button.clicked.connect(self._load_more)
@@ -533,10 +548,21 @@ class FindModelsPage(QWidget):
             self.size_filter.removeItem(self.size_filter.findData("fits"))       # (if it was chosen, the list falls back and searches again)
         self._refresh_results(); self._render_variants()
 
+    def _place_filters(self):
+        columns = 2 if self._narrow else 4
+        for index, label in enumerate(hub.SPEECH_TASKS.values(), 1):
+            self.task_filter.setItemText(index, label.partition(" (")[0] if self._narrow else label)
+            self.task_filter.setItemData(index, label, Qt.ItemDataRole.ToolTipRole)
+        for i, combo in enumerate(self._filter_combos):
+            self._filter_grid.addWidget(combo, i // columns, i % columns)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         narrow = self.width() < NARROW
-        if narrow != self._narrow: self._narrow = narrow; self._arrange()
+        if narrow != self._narrow:
+            self._narrow = narrow
+            self._place_filters()
+            self._arrange()
         self.memory_label.setVisible(bool(self._memory_text) and not narrow)
 
     def _arrange(self):
@@ -609,21 +635,22 @@ class FindModelsPage(QWidget):
         key = self.size_filter.currentData()
         low, high = next((low, high) for _text, k, low, high in SIZES if k == key)
         if key == "fits": high = largest_that_fits()
-        return {"author": self.publisher.currentData(), "min_params": low, "max_params": high, "hide_gated": self.hide_gated.isChecked()}
+        return {"author": self.publisher.currentData(), "task": self.task_filter.currentData(), "min_params": low, "max_params": high, "hide_gated": self.hide_gated.isChecked()}
 
     def _filtering(self) -> bool:
-        return bool(self.publisher.currentData() or self.size_filter.currentData() != "any" or self.hide_gated.isChecked())
+        return bool(self.publisher.currentData() or self.task_filter.currentData() or self.size_filter.currentData() != "any" or self.hide_gated.isChecked())
 
     def _filters_changed(self, *_):
         self.reset_button.setVisible(self._filtering())
         if self._searched_for is not None: self._search(self._searched_for)          # before the first search, just remember them
 
-    def _set_filters(self, publisher: str = "", size: str = "any", gated: bool = False):
+    def _set_filters(self, publisher: str = "", size: str = "any", gated: bool = False, task: str = ""):
         """Change the filters without each change starting its own search."""
-        widgets = (self.publisher, self.size_filter, self.hide_gated)
+        widgets = (self.publisher, self.task_filter, self.size_filter, self.hide_gated)
         for w in widgets: w.blockSignals(True)
         if publisher and self.publisher.findData(publisher) < 0: self.publisher.addItem(publisher, publisher)
         self.publisher.setCurrentIndex(max(0, self.publisher.findData(publisher)))
+        self.task_filter.setCurrentIndex(max(0, self.task_filter.findData(task)))
         self.size_filter.setCurrentIndex(max(0, self.size_filter.findData(size))); self.hide_gated.setChecked(gated)
         for w in widgets: w.blockSignals(False)
         self.reset_button.setVisible(self._filtering())
@@ -638,11 +665,11 @@ class FindModelsPage(QWidget):
     def _more_from_author(self):
         author = self.repo.author if self.repo else ""
         if not author: return
-        self.query.clear(); self._set_filters(publisher=author); self._close_details(); self._search("")
+        self.query.clear(); self._set_filters(publisher=author, task=self.task_filter.currentData()); self._close_details(); self._search("")
 
     def _search_gguf_versions(self):
         if not self.repo: return
-        self.query.setText(self.repo.name); self._set_filters(); self._close_details(); self.run_search()
+        self.query.setText(self.repo.name); self._set_filters(task=self.task_filter.currentData()); self._close_details(); self.run_search()
 
     def _search(self, text: str):
         self._searched_for = text
@@ -656,7 +683,9 @@ class FindModelsPage(QWidget):
         def call():
             wanted = hub.parse_query(text)
             if wanted.repo_id:                              # a link or owner/name: go straight to that model
-                try: return hub.Page([hub.get_repo(wanted.repo_id, base=args["base"])]), True
+                try:
+                    repo = hub.get_repo(wanted.repo_id, base=args["base"])
+                    return hub.Page([repo] if hub.matches_task(repo, args["task"]) else []), True
                 except hub.HubError as error:
                     if error.code not in (401, 404): raise  # the Hub answers 401 for names that do not exist
             return hub.search_page(**args), False
@@ -691,7 +720,7 @@ class FindModelsPage(QWidget):
             else:
                 self._show_state("No models match", "Try fewer words, or loosen the filters.", clear=True)
             return
-        self._set_status("Exact match. Filters are not applied to a link or full name." if exact else "")      # otherwise the list speaks for itself
+        self._set_status("Exact match. A link or full name skips the publisher, size and login filters." if exact else "")      # otherwise the list speaks for itself
         self.body.setCurrentIndex(1); self._arrange()
         if append and count == before and before:
             self._say("No new matches in that batch." + (" Load more to keep looking." if page.next_url else ""))
@@ -747,6 +776,9 @@ class FindModelsPage(QWidget):
         self.popularity.setText("  \u00b7  ".join(facts))
         notice = ("This model needs a Hugging Face login, which this app cannot do yet. Accept its terms on huggingface.co "
                   "and download it there, or search for another copy." if repo.gated else
+                  "For dictation, install Whisper in More → Runtimes and select this model in Settings → Speech." if repo.whisper else
+                  repo.runtime_notice if repo.runtime_notice else
+                  f"For {_SPEECH[repo.pipeline]}, choose a llama.cpp-compatible GGUF in Settings → Speech after downloading it." if repo.pipeline in _SPEECH else
                   "This model is not built for chat (it makes embeddings, images or audio)." if not_for_chat(repo) else
                   "This model can read images elsewhere; Trance LLM chats with it in text only." if repo.pipeline == "image-text-to-text" else "")
         self.notice.setText(notice); self.notice.setVisible(bool(notice))
@@ -767,7 +799,7 @@ class FindModelsPage(QWidget):
         self.variants = variants
         self._render_variants()
         if not variants:
-            self.repo_note.setText("This repository has no GGUF text models to download."); self.repo_note.setVisible(True)
+            self.repo_note.setText("This repository has no GGUF models to download."); self.repo_note.setVisible(True)
             if self.repo and not self.repo.id.lower().endswith("gguf"):        # an original model: others publish GGUF copies
                 self.find_gguf_button.setText(f"Search for GGUF versions of {self.repo.name}"); self.find_gguf_button.setVisible(True)
 
@@ -790,6 +822,7 @@ class FindModelsPage(QWidget):
                 pick, eyebrow, why = found, "THE FILE YOU SEARCHED FOR", f"It matches \u201c{asked}\u201d in your search."
             else: missing = f"There is no {asked} file here. "
         blocked = bool(self.repo and self.repo.gated)
+        suggest = not blocked and not (self.repo and self.repo.runtime_notice)
         states = {}
         for variant in self.variants:
             try: states[variant.key] = hub.local_state(self.repo_id, variant, self.download_folder)
@@ -797,7 +830,7 @@ class FindModelsPage(QWidget):
         for variant in self.variants:
             state, have = states[variant.key]
             active = self.active_key == f"{self.repo_id}:{variant.key}"
-            tag = "" if blocked else "Recommended" if variant is recommended else "Your search" if variant is pick else ""
+            tag = "" if not suggest else "Recommended" if variant is recommended else "Your search" if variant is pick else ""
             twin = sum(v.label == variant.label for v in self.variants) > 1
             row = VariantRow(variant, state, have, busy=self.worker is not None, active=active, tag=tag, blocked=blocked,
                              show_file=twin)
@@ -805,7 +838,7 @@ class FindModelsPage(QWidget):
             if active: row.set_progress(*self._last_progress[:2])
 
         self._best_variant = pick
-        self.best.setVisible(bool(pick) and not blocked)
+        self.best.setVisible(bool(pick) and suggest)
         if pick:
             button = self.rows[pick.key].button
             twin = sum(v.label == pick.label for v in self.variants) > 1
