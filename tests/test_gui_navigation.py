@@ -84,7 +84,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(w.windowTitle(),APP_NAME)
         self.assertEqual([s.text() for s in w.sections],["Chat","Train","More"])
         self.assertEqual({page:nav.text() for page,nav in w.nav.items()},
-                         {2:"Train",3:"Configs",1:"Compare",5:"Settings",7:"My models",8:"Find models",9:"Downloads",6:"Runtimes",4:"Documentation"})
+                         {2:"Train",3:"Configs",1:"Compare",5:"Settings",7:"My models",8:"Find models",9:"Downloads",6:"Runtimes",10:"Tools",4:"Documentation"})
         self.assertTrue(w.sections[0].isChecked())
         click(w.sections[1])                      # a section opens its page immediately
         self.assertEqual((w.pages.currentIndex(),w.section_stack.currentIndex()),(2,1))
@@ -109,7 +109,7 @@ class ChatNavigationTests(unittest.TestCase):
         click(w.sections[0]);click(w.sections[1]);self.assertEqual(w.pages.currentIndex(),1)  # Train remembers Compare
         train_panel=w.section_stack.widget(1);more_panel=w.section_stack.widget(2)
         self.assertIn(w.nav[1],train_panel.findChildren(QPushButton))
-        self.assertEqual([b.text() for b in more_panel.findChildren(QPushButton)],["Settings","My models","Find models","Downloads","Runtimes","Documentation"])
+        self.assertEqual([b.text() for b in more_panel.findChildren(QPushButton)],["Settings","My models","Find models","Downloads","Runtimes","Tools","Documentation"])
         click(w.sections[2]);click(w.nav[6]);self.assertEqual(w.pages.currentIndex(),6)
         self.assertIs(w.pages.currentWidget(),w.runtimes_page)
 
@@ -119,6 +119,24 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertFalse(hasattr(settings,"runtime_card"));self.assertFalse(hasattr(settings,"engine_card"))
         self.assertTrue(runtimes.isAncestorOf(runtimes.engine_card) and runtimes.isAncestorOf(runtimes.runtime_card))
         self.assertFalse(hasattr(runtimes,"default_model_card"));self.assertFalse(hasattr(runtimes,"cards"))
+
+    def test_margins_on_either_side_scroll_the_transcript(self):
+        w = self.window
+        w.resize(2000, 800)
+        w.current_chat["messages"] = [{"role": "assistant", "content": "long paragraph\n\n" * 120, "status": "complete"}]
+        w._display_chat()
+        QTest.qWait(50)
+        bar = w.transcript.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0)
+        self.assertEqual(w.sidebar.width(), w.settings.width())
+        page = w.pages.currentWidget()
+        for x in (48, page.width() - 48):
+            pos = QPointF(x, page.height() / 2)
+            bar.setValue(bar.maximum())
+            event = QWheelEvent(pos, page.mapToGlobal(pos), QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton,
+                                Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+            QApplication.sendEvent(page, event)
+            self.assertLess(bar.value(), bar.maximum())
 
     def test_closed_drop_downs_ignore_the_mouse_wheel_so_a_setting_cannot_change_by_scrolling(self):
         w=self.window;w.show()

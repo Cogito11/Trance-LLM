@@ -537,7 +537,8 @@ class Transcript(QTextBrowser):
         mark, color = {"ok": ("\u2713", C["success"]), "error": ("\u2715", C["danger"]), "declined": ("\u2715", C["warning"]),
                        "cancelled": ("\u25a0", C["text_muted"])}.get(status, ("\u2026", C["text_muted"]))
         label = self._strip(str(record.get("label") or record.get("name") or "Tool"))
-        if status == "pending" and record.get("label"): label = f"Waiting for your approval: {label}"
+        if status == "pending" and record.get("label"):
+            label = "Waiting for your answer" if record.get("name") == "ask_user" else f"Waiting for your approval: {label}"
         opened = bool(record.get("open"))
         line = (f'<p style="font-size:12px;margin-top:4px;margin-bottom:{4 if opened else 8}px"><span style="color:{color}">{mark}</span>&nbsp; '
                 f'<a href="tool:{index}:{number}" style="color:{C["text_muted"]};text-decoration:none">{html.escape(label)} {"\u25be" if opened else "\u25b8"}</a></p>')

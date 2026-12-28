@@ -1,15 +1,11 @@
-"""The Workspace and Utilities sections of the Tools tab: one switch per tool, all off, chosen per chat.
-
-Like shared context, the switches and the choice of whether file changes need approval live only in memory, so closing
-the app turns every tool off again and asks again. The call limit is an ordinary setting that the window saves.
-"""
+"""Callable tools in the sidebar. File auto-approval is always per-chat and in memory."""
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from . import agent_tools, tool_session
-from .shared_context import Switch
+from .shared_context import GroupActions, ToolSelection
 from .widgets import CollapsibleSection, LinkedSlider, NoWheelComboBox, NoWheelSpinBox, SettingRow
 
 APPROVAL = ("Always ask for approval", "Always approve")
@@ -17,7 +13,7 @@ APPROVAL = ("Always ask for approval", "Always approve")
 GROUPS = {"tool_workspace": ("WORKSPACE", agent_tools.WORKSPACE), "tool_utilities": ("UTILITIES", agent_tools.UTILITIES)}
 
 
-class ToolSwitches(QWidget):
+class ToolSwitches(ToolSelection):
     count_changed = Signal()
     workspace_requested = Signal()
     limit_changed = Signal(int)
@@ -25,8 +21,6 @@ class ToolSwitches(QWidget):
     def __init__(self, limit: int = tool_session.DEFAULT_LIMIT):
         super().__init__()
         self.setObjectName("generationContent")
-        self._choices: dict[str, set[str]] = {}
-        self._chat_id = None
         self._auto: set = set()                   # chats whose file changes go through without asking
         self._blocked = ""
         layout = QVBoxLayout(self)
@@ -48,22 +42,14 @@ class ToolSwitches(QWidget):
         self.limit_spin.setFixedWidth(72)         # two digits; the usual field width would push this long label off the panel
         self.limit_spin.valueChanged.connect(self.limit_changed)
         layout.addWidget(self.limit_row)
-        self.switches: dict[str, Switch] = {}
-        self.sections: dict[str, CollapsibleSection] = {}
-        self.resets: dict[str, QPushButton] = {}
+        self.sections = {}
+        self.actions = {}
         for group, (heading, tools) in GROUPS.items():
-            reset = QPushButton("Turn off all")
-            reset.setObjectName("linkButton")
-            reset.setCursor(Qt.CursorShape.PointingHandCursor)
-            reset.clicked.connect(lambda _checked=False, g=group: self.clear(g))
-            section = CollapsibleSection(heading, reset)
+            actions = self.actions[group] = GroupActions(heading, lambda on, keys=tools: self._toggle(keys, on))
+            section = self.sections[group] = CollapsibleSection(heading, actions)
             layout.addWidget(section)
-            self.sections[group], self.resets[group] = section, reset
             for key, (name, hint) in tools.items():
-                switch = Switch(name, hint)
-                switch.toggled.connect(self._changed)
-                section.body.addWidget(switch)
-                self.switches[key] = switch
+                self._add_switch(section, key, name, hint)
         self.sections["tool_workspace"].body.addWidget(QLabel("File changes"))
         self.approval = NoWheelComboBox()
         self.approval.setSizeAdjustPolicy(NoWheelComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -96,7 +82,7 @@ class ToolSwitches(QWidget):
         with QSignalBlocker(self.approval):
             self.approval.setCurrentIndex(int(chat_id in self._auto))
         self._describe_approval()
-        self._set(self._choices.get(chat_id, set()))
+        self._sync()
 
     @property
     def limit(self) -> int:
@@ -116,28 +102,19 @@ class ToolSwitches(QWidget):
 
     def chosen(self, chat_id) -> set[str]:
         """The tools switched on for a chat, which need not be the open one."""
-        return set() if self._blocked else set(self._choices.get(chat_id, set()))
+        return set() if self._blocked else self._selection(chat_id)
 
     @property
     def enabled_keys(self) -> set[str]:
         return self.chosen(self._chat_id)
 
     def clear(self, group: str | None = None):
-        keys = set(GROUPS[group][1]) if group else set(self.switches)
-        self._set(self._choices.get(self._chat_id, set()) - keys)
-
-    def _set(self, keys):
-        for key, switch in self.switches.items():
-            with QSignalBlocker(switch):
-                switch.setChecked(key in keys)
-        self._changed()
+        self._toggle(GROUPS[group][1] if group else self.switches, False)
 
     def _changed(self):
-        keys = {key for key, switch in self.switches.items() if switch.isChecked()}
-        if keys: self._choices[self._chat_id] = keys
-        else: self._choices.pop(self._chat_id, None)
         for group, (_, tools) in GROUPS.items():
-            self.resets[group].setVisible(bool(keys & set(tools)))
+            self.sections[group].setVisible(bool(tools.keys() - self._hidden))
+        self.limit_row.setVisible(bool(self.switches.keys() - self._hidden))
         self.count_changed.emit()
 
     # ---- whether the loaded model can use them -----------------------------------------------------------------------
@@ -150,7 +127,7 @@ class ToolSwitches(QWidget):
         self._blocked = blocked
         self.approval.setEnabled(not blocked)
         self.limit_row.set_available(not blocked, blocked)
-        for widget in (*self.switches.values(), *self.resets.values()):
+        for widget in (*self.switches.values(), *self.actions.values()):
             widget.setEnabled(not blocked)
             widget.setToolTip(blocked if widget in self.switches.values() else "")
         self.count_changed.emit()

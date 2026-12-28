@@ -31,6 +31,7 @@ UTILITIES = {
     "format_json": ("JSON formatter", "Validate, format or minify JSON"),
     "search_text": ("Text search", "Find words and phrases, with line numbers"),
     "analyze_csv": ("CSV analysis", "Column totals, averages and groups"),
+    "ask_user": ("Ask a question", "Pause for a choice or a written answer"),
     "rename_chat": ("Rename chat", "Let the model name this chat and its folder"),
 }
 WRITES = ("create_folder", "create_file", "edit_file", "rename_file")
@@ -69,6 +70,13 @@ def _definition(name: str, can_read: bool, sees: bool = False) -> dict:
     if name == "rename_file":
         return _function(name, "Rename or move a workspace file. It cannot replace an existing file.",
                          {"path": _PATH, "new_path": _string("The new path relative to the workspace")}, ["path", "new_path"])
+    if name == "ask_user":
+        return _function(name, "Ask one clarifying question when a decision is needed. Put your recommended choice first. "
+                         "The user may also type an answer or decline. Respect a decline.",
+                         {"question": _string("One short question, up to 240 characters"),
+                          "options": {"type": "array", "items": _string("A distinct choice, up to 90 characters"),
+                                      "minItems": 2, "maxItems": 4, "description": "Best choice first"}},
+                         ["question", "options"])
     if name == "rename_chat":
         return _function(name, "Give this conversation a new name. Its workspace folder is renamed to match.",
                          {"title": _string("A short title, 2 to 6 words")}, ["title"])
@@ -121,12 +129,19 @@ def definitions(enabled, sees: bool = False) -> list[dict]:
     return [_definition(name, "read_file" in enabled, sees) for name in (*WORKSPACE, *UTILITIES) if name in enabled]
 
 
+@dataclass(frozen=True)
+class Question:
+    text: str
+    options: tuple[str, ...]
+
+
 @dataclass
 class Outcome:
     label: str                      # one line for the conversation: what was done
     result: str = ""                # what the model is told
     status: str = "ok"              # "ok", "error", "approval" when `change` is waiting for the person, or "picture"
     change: Change | None = None
+    question: Question | None = None
     chat_title: str = ""            # a validated chat name for the UI to apply
     path: str = ""                  # for "picture": the workspace file the model is to be shown
 
@@ -160,6 +175,23 @@ def _need(arguments: dict, name: str, kind=str):
     return value
 
 
+def _question(arguments):
+    def line(value, limit):
+        if not isinstance(value, str): raise ToolError("Use plain text for the question and choices.")
+        text = " ".join(value.split())
+        if not text or not text.isprintable() or len(text) > limit:
+            raise ToolError(f"Use between 1 and {limit} printable characters.")
+        return text
+
+    text = line(arguments.get("question"), 240)
+    options = _need(arguments, "options", list)
+    if not 2 <= len(options) <= 4: raise ToolError("Give 2 to 4 choices, recommended first.")
+    choices = tuple(line(option, 90) for option in options)
+    if len(set(option.casefold() for option in choices)) != len(choices):
+        raise ToolError("Offer distinct choices.")
+    return Outcome("Asked " + _short(text), status="question", question=Question(text, choices))
+
+
 def _source(arguments: dict, enabled, workspace) -> str:
     """The text a utility works on: given directly, or a workspace file if the model may read files."""
     path, text = arguments.get("path"), arguments.get("text")
@@ -185,6 +217,7 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
         return Outcome(f"{title} is turned off", f"Error: the user has not turned on '{name}'.", "error")
     try:
         arguments = parse_arguments(raw_arguments)
+        if name == "ask_user": return _question(arguments)
         if name == "rename_chat":
             return Outcome("Naming chat", status="name", chat_title=clean_title(arguments.get("title")))
         if name == "search_files":

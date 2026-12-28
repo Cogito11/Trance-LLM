@@ -43,6 +43,7 @@ from . import storage
 from .storage import atomic_json, read_json, completed_context, discover_models, validate_config
 from .training import EventTail, latest_run, launch_training, run_alive
 from .approval_prompt import ApprovalPrompt
+from .question_prompt import QuestionPrompt
 from .tool_flow import ToolFlow
 from .ticks import MessageTicks
 from .workspace import WorkspaceError, folder_for
@@ -69,7 +70,8 @@ from .generation_panel import GENERATION_WIDTH, GenerationPanelMixin
 from .chat_media import ChatMediaMixin
 
 
-SIDEBAR_WIDTH = 230
+SIDEBAR_WIDTH = GENERATION_WIDTH
+COMPACT_SIDEBAR = 230
 # Side panels the person can hide: side -> the saved preference that says it is hidden. The sidebar can be hidden on any
 # screen; the generation panel only exists on Chat and Compare, and its button is on Chat.
 PANES = {"left": "hide_sidebar", "right": "hide_generation"}
@@ -79,6 +81,25 @@ SUGGESTIONS = ("Write a fantasy story", "Explain how black holes work", "Make me
                "Teach me a card trick", "Brainstorm names for a caf\u00e9", "Give me a beginner workout", "Explain recursion simply",
                "Write a poem about the sea", "Summarize the plot of Hamlet", "Help me learn some Spanish", "Suggest a quick dinner",
                "Draft a polite apology", "Tell me a fun space fact", "Describe a futuristic city", "Explain how vaccines work")
+
+
+class MainSidebar(QFrame):
+    def sizeHint(self):
+        hint = super().sizeHint()
+        hint.setWidth(SIDEBAR_WIDTH)
+        return hint
+
+
+class ChatPage(QWidget):
+    """Route wheel input in the empty chat margins through the ordinary transcript scrolling path."""
+    def wheelEvent(self, event):
+        view = self.transcript
+        if view.isVisibleTo(self):
+            pos = view.mapFromGlobal(event.globalPosition())
+            if pos.x() < 0 or pos.x() >= view.width() or self.childAt(event.position().toPoint()) is None:
+                view.wheelEvent(event)
+                return
+        super().wheelEvent(event)
 
 
 class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, ModelManagementMixin,
@@ -243,7 +264,10 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
     def _build(self):
         central = QWidget(); layout = QHBoxLayout(central); layout.setContentsMargins(0,0,0,0); layout.setSpacing(0)
         self.setCentralWidget(central)
-        sidebar = self.sidebar = QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(SIDEBAR_WIDTH)
+        sidebar = self.sidebar = MainSidebar()
+        sidebar.setObjectName("sidebar")
+        sidebar.setMinimumWidth(COMPACT_SIDEBAR)
+        sidebar.setMaximumWidth(SIDEBAR_WIDTH)
         left = QVBoxLayout(sidebar); left.setContentsMargins(18,28,18,20); left.setSpacing(10)
         brand = QHBoxLayout(); brand.setSpacing(8)
         brand.addWidget(label("TRANCE", "brand")); brand.addWidget(label("LLM", "brandAccent")); brand.addStretch()
@@ -305,7 +329,10 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         train_box.addWidget(self.run_list,1); train_box.addWidget(self.run_empty,1,Qt.AlignmentFlag.AlignTop)
 
         more_box = panel()
-        nav_button(more_box,5,"Settings"); nav_button(more_box,7,"My models"); nav_button(more_box,8,"Find models"); nav_button(more_box,9,"Downloads"); nav_button(more_box,6,"Runtimes"); nav_button(more_box,4,"Documentation"); more_box.addStretch(1)
+        for number, title in ((5, "Settings"), (7, "My models"), (8, "Find models"), (9, "Downloads"),
+                              (6, "Runtimes"), (10, "Tools"), (4, "Documentation")):
+            nav_button(more_box, number, title)
+        more_box.addStretch(1)
 
         card = QFrame(); card.setObjectName("statusCard")
         card_layout = QHBoxLayout(card); card_layout.setContentsMargins(12,10,12,10); card_layout.setSpacing(10)
@@ -350,7 +377,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         return page, box
 
     def _build_chat(self):
-        page = QWidget(); box = QVBoxLayout(page); box.setContentsMargins(30,28,30,24); box.setSpacing(16)
+        page = ChatPage(); box = QVBoxLayout(page); box.setContentsMargins(30,28,30,24); box.setSpacing(16)
         self.pages.addWidget(page)
         # The heading on the left, the chat actions on the right. (The model button lives beside Send, under the message box.)
         header = self.chat_header = QHBoxLayout(); header.setSpacing(10); header.setContentsMargins(0,0,0,0)
@@ -379,7 +406,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             box.addLayout(row, stretch)
 
         self.chat_content = QStackedWidget()
-        self.transcript = Transcript(actions=True); self.chat_content.addWidget(self.transcript)
+        page.transcript = self.transcript = Transcript(actions=True); self.chat_content.addWidget(self.transcript)
         column_width = 1080
         self.chat_content.setMaximumWidth(column_width)
         self.ticks = MessageTicks(self.transcript)
@@ -455,7 +482,13 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         row = QHBoxLayout(self.suggestion_row); row.setContentsMargins(0,0,0,0); row.setSpacing(8)
         self.suggestion_row.setMaximumWidth(column_width)
         self.composer_panel.setMaximumWidth(column_width)
-        center_column(self.suggestion_row); center_column(self.composer_panel)
+        center_column(self.suggestion_row)
+        if not self.home_overlay:
+            self.question_prompt = QuestionPrompt()
+            self.question_prompt.setMaximumWidth(column_width)
+            self.question_prompt.answered.connect(self.flow.answer)
+            center_column(self.question_prompt)
+        center_column(self.composer_panel)
         if self.home_overlay: return
         self.suggestion_timer = QTimer(self); self.suggestion_timer.setInterval(8000); self.suggestion_timer.timeout.connect(self._rotate_suggestions); self.suggestion_timer.start()
 
@@ -535,7 +568,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             widget.setEnabled(enabled)
         self.compare_stop.setEnabled(self._busy and self.operation == "compare")
 
-    SECTION_OF_PAGE = {0: 0, 2: 1, 3: 1, 1: 1, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2}  # page index -> sidebar section
+    SECTION_OF_PAGE = {0: 0, 2: 1, 3: 1, 1: 1, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2}  # page index -> sidebar section
 
     def _open_section(self, section):
         self._show_page(self.section_last[section])
@@ -578,10 +611,14 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         The window can always be made as narrow as the sidebar plus one page (so it can be snapped to half a screen); the
         generation panel is what gives way. This only looks at the window's width, so it cannot flip back and forth as the
         layout settles, and it leaves the saved choice alone: the panel returns when the window is wide enough again."""
-        sidebar = 0 if self._pane_hidden("left") else SIDEBAR_WIDTH
+        sidebar = 0 if self._pane_hidden("left") else COMPACT_SIDEBAR
         return self.width() - sidebar - GENERATION_WIDTH < PageStack.MIN_WIDTH
 
     def _fit_generation_panel(self):
+        # Keep the original compact layout on half-width screens.
+        available = self.width() - GENERATION_WIDTH - PageStack.MIN_WIDTH
+        width = max(COMPACT_SIDEBAR, min(SIDEBAR_WIDTH, available))
+        if self.sidebar.maximumWidth() != width: self.sidebar.setMaximumWidth(width)
         shown = self.pages.currentIndex() in GENERATION_PAGES and not self._pane_hidden("right") and not self._generation_squeezed()
         if shown != self.settings.isVisibleTo(self): self.settings.setVisible(shown)
         squeezed = self.pages.currentIndex() in GENERATION_PAGES and self.preferences.get(PANES["right"]) is not True and self._generation_squeezed()
@@ -696,6 +733,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _update_status(self):
         if self.training_active: state, title = "busy", f"Training \u00b7 {self.progress.value()//10}%"
+        elif self._busy and self.flow.asking: state, title = "busy", "Awaiting answer"
         elif self._busy: state, title = "busy", "Loading model\u2026" if self.operation == "load" else "Generating\u2026"
         elif self._engine_error: state, title = "error", "Last request failed"
         elif self.engine.loaded_model: state, title = "ok", "Ready"

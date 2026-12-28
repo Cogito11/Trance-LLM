@@ -31,10 +31,12 @@ class GenerationPanelMixin:
         content = QWidget(); content.setObjectName("generationContent")
         self.tools = shared_context.SharedContext(self._context_preview)
         self.agent_tools = ToolSwitches(self.preferences.get("tool_call_limit", tool_session.DEFAULT_LIMIT))
+        self._apply_tool_preferences()
         self.agent_tools.limit_changed.connect(self._tool_limit_changed)
         self.agent_tools.limit_row.help_changed.connect(self._show_setting_help)
         self.tools.count_changed.connect(self._tool_count_changed)
         self.agent_tools.count_changed.connect(self._tool_count_changed)
+        if not self.home_overlay: self.agent_tools.count_changed.connect(self.flow.sync_question)
         self.agent_tools.workspace_requested.connect(self._choose_workspace)
         tools_page = QWidget(); tools_page.setObjectName("generationContent")
         tools_box = QVBoxLayout(tools_page); tools_box.setContentsMargins(0,0,0,0); tools_box.setSpacing(0)
@@ -149,6 +151,14 @@ class GenerationPanelMixin:
             tab.setChecked(i == index)
         self._show_setting_help("")
 
+    def _apply_tool_preferences(self):
+        def read_keys(name):
+            keys = self.preferences.get(name)
+            return {k for k in keys if isinstance(k, str)} if isinstance(keys, list) else set()
+        defaults, hidden = read_keys("default_tools"), read_keys("hidden_tools")
+        for panel in (self.tools, self.agent_tools):
+            panel.configure(defaults, hidden)
+
     def _tool_count_changed(self, *_):
         count = len(self.tools.enabled_keys) + len(self.agent_tools.enabled_keys)
         self.panel_tabs[1].setText(f"Tools · {count}" if count else "Tools")
@@ -156,7 +166,7 @@ class GenerationPanelMixin:
     def _show_setting_help(self, text):
         if self.panel_stack.currentIndex() == 1 and not text:
             text = ("Applies to this chat, from your next message or regenerated reply. "
-                    "Switches and the approval choice reset when you close the app.")
+                    "Set defaults and visibility in More → Tools. File approval resets on restart.")
         self.settings_help.setText(text or self.DEFAULT_HELP)
 
     def _sampling_widgets(self):

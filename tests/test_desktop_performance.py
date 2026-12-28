@@ -28,7 +28,7 @@ class DesktopWorkTests(WindowCase):
 
     def test_chat_does_not_construct_secondary_pages_or_rebuild_hidden_picker(self):
         w = self.window()
-        self.assertEqual(set(w.pages._factories), set(range(1, 10)))
+        self.assertEqual(set(w.pages._factories), set(range(1, w.pages.count())))
         with patch.object(w.model_picker, "set_models") as rebuild:
             w._set_busy(True)
             w._set_busy(False)
@@ -38,7 +38,7 @@ class DesktopWorkTests(WindowCase):
         w._show_page(0)
         w._show_page(4)
         self.assertIs(w.pages.currentWidget(), page)
-        self.assertEqual(len(w.pages._factories), 8)
+        self.assertEqual(set(w.pages._factories), set(range(1, w.pages.count())) - {4})
 
     def test_blocked_discovery_cannot_replace_a_newer_result(self):
         w = self.window()

@@ -300,6 +300,9 @@ QPushButton#chip {{ background: {surface}; border: 1px solid {border_strong}; bo
 QPushButton#chip:hover {{ border-color: {accent}; color: {text}; background: {accent_wash}; }}
 QPushButton#themeCard {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; text-align: left; padding: 0; }}
 QPushButton#themeCard:hover {{ border-color: {border_hover}; background: {surface}; }}
+QPushButton#questionChoice {{ background: {control}; border: 1px solid {border}; padding: 0; }}
+QPushButton#questionChoice:hover {{ border-color: {border_hover}; }}
+QPushButton#questionChoice:checked {{ background: {accent_wash}; border-color: {accent}; }}
 QPushButton#themeCard:checked {{ border: 2px solid {accent}; background: {accent_wash}; }}
 QLabel#themeName {{ font-size: 15px; font-weight: 700; }}
 QFrame#setupDivider {{ background: {border}; border: none; }}

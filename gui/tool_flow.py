@@ -47,6 +47,7 @@ class ToolFlow(QObject):
 
     def _reset(self):
         self._writing = self._stop_requested = self._close_after_write = False
+        self._question = None
         self._model = ""
         self._records, self._next, self._waiting = [], 0, None
         self._text_start = self._thinking_start = 0
@@ -55,8 +56,12 @@ class ToolFlow(QObject):
 
     @property
     def waiting(self) -> bool:
-        """A workspace change is on screen for the person to decide; the engine is idle meanwhile."""
-        return self._waiting is not None
+        """The engine is idle while waiting for a decision or an answer."""
+        return self._waiting is not None or self._question is not None
+
+    @property
+    def asking(self):
+        return self._question is not None
 
     @property
     def working(self):
@@ -89,6 +94,7 @@ class ToolFlow(QObject):
     def end(self):
         """Forget the exchange. Anything still waiting is marked as not run."""
         self.window.jobs.cancel("reply_tool")
+        if self._question is not None: self.window.question_prompt.finish()
         waiting = self._waiting is not None
         for record in self._records:
             if record["status"] == "pending": record.update(status="cancelled", result=tool_session.NOT_RUN, label=record["label"] or record["name"])
@@ -172,6 +178,15 @@ class ToolFlow(QObject):
             self.session.named()
         else:
             self.session.calls += 1
+        if outcome.status == "question":
+            record["label"] = outcome.label
+            self._question = outcome.question
+            self.window.question_prompt.ask(self._question)
+            self.sync_question()
+            self.window._update_status()
+            self.window.statusBar().showMessage(f"Waiting for your answer in “{self.window._reply_title()}”")
+            self.window._render_active()
+            return
         if outcome.status != "approval":
             self._complete(outcome)
             return
@@ -212,6 +227,31 @@ class ToolFlow(QObject):
         close = self._close_after_write
         self._complete(outcome)
         if close: self.window.close()
+
+    def sync_question(self):
+        if self._question is None: return
+        if "ask_user" not in self._allowed():
+            self._finish_question(agent_tools.Outcome("Question cancelled", "The user disabled questions.", "declined"))
+        else:
+            self.window.question_prompt.setVisible(self.window._viewing_reply())
+
+    def answer(self, text):
+        if self._question is None or not self.window._viewing_reply(): return
+        if "ask_user" not in self._allowed():
+            self.sync_question()
+            return
+        if text:
+            outcome = agent_tools.Outcome("Answered a question", text)
+        else:
+            outcome = agent_tools.Outcome("Declined a question", tool_session.DECLINED, "declined")
+        self._finish_question(outcome)
+
+    def _finish_question(self, outcome):
+        self._question = None
+        self.window.question_prompt.finish()
+        self.window._update_status()
+        self.window.statusBar().clearMessage()
+        self._complete(outcome)
 
     def decide(self, choice: str):
         """The person's answer to the write on screen."""

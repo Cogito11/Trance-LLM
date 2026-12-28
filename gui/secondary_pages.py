@@ -11,7 +11,7 @@ from .widgets import PaneToggle, style_combo_popup
 from .config_builder import ConfigBuilder
 from .find_models import FindModelsPage
 from .models_pages import MyModelsPage
-from .settings import RuntimesPage, SettingsPage
+from .settings import RuntimesPage, SettingsPage, ToolsPage
 from .documentation import Documentation
 
 
@@ -25,7 +25,7 @@ class SecondaryPagesMixin:
         **dict.fromkeys("compare_a compare_b compare_hint compare_prompt compare_views compare_stop compare_run export_compare compare_settings_toggle".split(), 1),
         **dict.fromkeys("config_combo summary_tiles config_hint config_output json_toggle json_note config_editor chart chart_legend progress train_metrics train_log train_message resume_button train_stop train_start".split(), 2),
         "config_builder": 3, "documentation": 4, "settings_page": 5, "runtimes_page": 6,
-        "my_models_page": 7, "find_models_page": 8, "downloads_page": 9,
+        "my_models_page": 7, "find_models_page": 8, "downloads_page": 9, "tools_page": 10,
     }
 
     def __getattr__(self, name):
@@ -45,7 +45,7 @@ class SecondaryPagesMixin:
         self.page_toggles = []
         factories = (self._build_compare, self._build_training, self._build_config_page,
                      self._build_docs_page, self._build_settings_page, self._build_runtimes_page,
-                     self._build_models_page, self._build_find_page, self._build_downloads_page)
+                     self._build_models_page, self._build_find_page, self._build_downloads_page, self._build_tools_page)
         for number, factory in enumerate(factories, 1):
             toggle = PaneToggle("left")
             toggle.setParent(self.pages)
@@ -127,6 +127,16 @@ class SecondaryPagesMixin:
         self.find_models_page.download_progress.connect(lambda *args: self.downloads_page.progress(*args))
         self.find_models_page.downloads_requested.connect(lambda: self._show_page(9))
         return self.find_models_page
+
+    def _build_tools_page(self):
+        self.tools_page = ToolsPage(self.preferences)
+        self.tools_page.changed.connect(self._save_tool_preferences)
+        return self.tools_page
+
+    def _save_tool_preferences(self, defaults, hidden):
+        self.preferences.update(default_tools=defaults, hidden_tools=hidden)
+        self._apply_tool_preferences()
+        self._save_preferences()
 
     def _build_downloads_page(self):
         self.downloads_page = DownloadsPage()

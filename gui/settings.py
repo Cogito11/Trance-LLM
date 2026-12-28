@@ -14,6 +14,8 @@ from .update_card import UpdateCard
 from .home_ui import StorageCard
 from . import storage
 from .speech_ui import SpeechCard
+from .shared_context import OPTIONS, GroupActions
+from .tool_panel import GROUPS
 from .version import install_format, system_description
 from .widgets import NoWheelComboBox, style_combo_popup, DropdownButton, ShrinkableLabel, discard
 
@@ -593,6 +595,73 @@ def _scrolling_page(page: QWidget, title: str, trailing: QWidget | None = None) 
         row = QHBoxLayout(); row.setSpacing(12); row.addWidget(heading, 1); row.addWidget(trailing, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(row)
     return layout
+
+
+class ToolsPage(QWidget):
+    """Choose which switches appear and their initial state across chats."""
+    changed = Signal(list, list)
+
+    def __init__(self, preferences):
+        super().__init__()
+        self.defaults, self.shown = {}, {}
+        layout = _scrolling_page(self, "Tools")
+        note = QLabel("Choose which tools appear in the chat sidebar and which start on. "
+                      "Individual chat choices last until you close the app. Hiding a tool turns it off in every chat.")
+        note.setWordWrap(True)
+        note.setObjectName("aboutValue")
+        layout.addWidget(note)
+        defaults, hidden = preferences.get("default_tools"), preferences.get("hidden_tools")
+        for name, tools in (("SHARED CONTEXT", OPTIONS), *GROUPS.values()):
+            card = QFrame()
+            card.setObjectName("settingsCard")
+            grid = QGridLayout(card)
+            grid.setContentsMargins(18, 14, 18, 14)
+            grid.setColumnStretch(0, 1)
+            grid.setHorizontalSpacing(14)
+            grid.setVerticalSpacing(12)
+            heading = QLabel(name)
+            heading.setObjectName("eyebrow")
+            grid.addWidget(heading, 0, 0)
+            actions = GroupActions(name + " defaults", lambda on, keys=tools: self._all(keys, on))
+            grid.addWidget(actions, 0, 1, 1, 2, Qt.AlignmentFlag.AlignRight)
+            for col, text in enumerate(("Show", "Default on"), 1):
+                label = QLabel(text)
+                label.setObjectName("muted")
+                grid.addWidget(label, 1, col, Qt.AlignmentFlag.AlignCenter)
+            for row, (key, (title, hint)) in enumerate(tools.items(), 2):
+                label = QLabel(title)
+                label.setToolTip(hint)
+                label.setWordWrap(True)
+                grid.addWidget(label, row, 0)
+                for col, (group, action) in enumerate(((self.shown, "Show"), (self.defaults, "Enable by default")), 1):
+                    check = group[key] = QCheckBox()
+                    check.setObjectName("filterCheck")
+                    check.setCursor(Qt.CursorShape.PointingHandCursor)
+                    check.setAccessibleName(f"{action} {title.lower()}")
+                    check.setToolTip(hint)
+                    grid.addWidget(check, row, col, Qt.AlignmentFlag.AlignCenter)
+                visible = not isinstance(hidden, list) or key not in hidden
+                self.shown[key].setChecked(visible)
+                self.defaults[key].setEnabled(visible)
+                self.defaults[key].setChecked(visible and isinstance(defaults, list) and key in defaults)
+                self.shown[key].clicked.connect(lambda on, k=key: self._visibility(k, on))
+                self.defaults[key].clicked.connect(self._save)
+            layout.addWidget(card)
+        layout.addStretch()
+
+    def _visibility(self, key, shown):
+        self.defaults[key].setEnabled(shown)
+        if not shown: self.defaults[key].setChecked(False)
+        self._save()
+
+    def _all(self, keys, on):
+        for key in keys:
+            if self.shown[key].isChecked(): self.defaults[key].setChecked(on)
+        self._save()
+
+    def _save(self):
+        self.changed.emit([k for k, box in self.defaults.items() if box.isChecked()],
+                          [k for k, box in self.shown.items() if not box.isChecked()])
 
 
 class SettingsPage(QWidget):

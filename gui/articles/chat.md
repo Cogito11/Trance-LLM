@@ -101,7 +101,7 @@ If a model repeats itself, try the values on its page, a larger context, or a di
 
 ## Tools and Shared Context
 
-Open **Tools → Shared Context** in the right sidebar. Each switch starts off. For example, enable **Date and time** to ask the model what day next Friday falls on. **Time zone** is a separate choice. Each enabled row previews the value that goes to the model.
+Open **Tools → Shared Context** in the right sidebar. All tools start off on a fresh installation. For example, enable **Date and time** to ask the model what day next Friday falls on. **Time zone** is a separate choice. Each enabled row previews the value that goes to the model.
 
 - **Context usage** gives the previous token count and the active window size. The app labels estimates. The count excludes your new message.
 - **Model information** shares the model name, format and available architecture and quantization details.
@@ -111,13 +111,15 @@ Open **Tools → Shared Context** in the right sidebar. Each switch starts off. 
 
 Trance LLM adds the selected details to the prompt when you send or regenerate a message. They take up a little context space. The original message stays unchanged in history and exports. The model may repeat shared information in its reply.
 
-Use **Turn off all** to stop sharing. Each chat has its own switches, and all reset when the app closes. New chats, temporary chats, copies and branches start with everything off. Compare and speech-only models skip Shared Context.
+Use **All** or **None** to switch a whole section on or off for this chat. In **More → Tools**, choose **Show** to keep a tool in the sidebar and **Default on** to start with it enabled. Hiding a tool disables it for every chat and clears its default. Group actions skip hidden tools.
+
+New chats, temporary chats, copies and branches start with your defaults. A change in the sidebar overrides that tool's default for this chat until you close the app. Compare and speech-only models skip Shared Context.
 
 ## Workspace and Utilities
 
-Below Shared Context, **Tools** has switches that let the model *do* things. Each starts off, belongs to one chat and resets when the app closes. A switch you turn on applies from your next message or regenerated reply; one you turn off stops working at once, even in a reply already being written.
+Below Shared Context, **Tools** has switches that let the model *do* things. The same defaults and per-chat switches apply here. A switch you turn on applies from your next message or regenerated reply; one you turn off stops working at once, even in a reply already being written.
 
-Tools need a **GGUF model**, and one trained to call them: the panel says so when a model's chat template does not mention tools. Trance and speech-only models cannot use them. The switched-on tools are described to the model with every message, which takes up context (all sixteen cost roughly 1,800 tokens), so turn on what you need.
+Tools need a **GGUF model**, and one trained to call them: the panel says so when a model's chat template does not mention tools. Trance and speech-only models cannot use them. The switched-on tools are described to the model with every message, which takes up context, so turn on what you need.
 
 File operations and utilities run in the background, one call at a time. **Stop** discards unfinished reads and cancels pending calls. If the app has already started an approved file change, it finishes that change before stopping.
 
@@ -151,6 +153,8 @@ Switching moves no files, and the chat goes back to asking before every change. 
 Branching or duplicating a chat gives the copy its own copy of the files, except that a workspace you picked or a folder you chose stays shared. Deleting a chat whose workspace has files asks whether to keep them or delete them too; a workspace another chat uses is kept, and a folder you chose elsewhere is never deleted. **Settings → Workspaces → View and manage** lists every folder in `Workspace/`, with the chats using it, and can open, export (as a zip) or delete them. A temporary chat's files stay on disk after the chat is gone.
 
 **Utilities** are exact and offline: **Calculator**, **Unit converter** (volumes are US measures), **Date arithmetic**, **Random numbers**, **Word and character counter**, **JSON formatter**, **Text search** and **CSV analysis**. The last four work on text the model passes to them, and also on workspace files while **Read files** is on.
+
+**Ask a question** lets the model pause and offer two to four choices above the message box. The first choice is the model's recommendation. Select one or type your own answer, then press **Answer**. Your regular draft stays separate. **Decline** tells the model to continue without an answer. **Stop** ends the reply. Submitted answers are stored with the tool call in saved chats. File approval settings never answer questions for you.
 
 **Rename chat** lets the model set the chat's name. While it is on and the chat still has the name the app gave it, your message is sent with a short instruction asking the model to name the chat; the instruction is not shown or saved. That first naming does not count against the call limit.
 

@@ -67,12 +67,142 @@ class Case(WindowCase):
         return prompt, settings
 
 
+class QuestionTests(Case):
+    def ask(self):
+        self.switch("ask_user")
+        self.send()
+        self.w.composer.setPlainText("An unrelated draft")
+        self.asks(call("ask_user", {"question": "Which topic?", "options": ["Art", "Design"]}))
+        self.assertTrue(self.w.flow.waiting)
+        self.assertEqual(self.generate.call_count, 1)
+        self.assertFalse(self.w.approval_prompt.isVisible())
+        return self.w.question_prompt
+
+    def test_explicit_choice_keeps_draft_and_counts_as_one_tool_call(self):
+        w = self.w
+        w.agent_tools.approval.setCurrentIndex(1)
+        card = self.ask()
+        self.assertTrue(card.isVisible())
+        self.assertFalse(card.submit.isEnabled())
+        self.assertIn("recommended", card.choices[0].accessibleName())
+        self.assertIn("Waiting for your answer", w.transcript.toPlainText())
+        card.choices[1].click()
+        self.assertTrue(w.flow.waiting)
+        card.submit.click()
+        self.assertEqual(self.sent()[0][-1]["content"], "Design")
+        self.assertEqual(self.generate.call_count, 2)
+        self.assertEqual(w.flow.session.calls, 1)
+        self.assertFalse(card.isVisible())
+        self.assertEqual(w.composer.toPlainText(), "An unrelated draft")
+        self.answers()
+        self.assertEqual(self.reply["tools"][0]["status"], "ok")
+
+    def test_custom_answer_belongs_to_asking_chat(self):
+        w = self.w
+        card = self.ask()
+        first = w.current_chat
+        card.choices[0].click()
+        card.custom.setText("  Architecture  ")
+        self.assertFalse(card.choices[0].isChecked())
+        w._new_chat()
+        self.assertFalse(card.isVisible())
+        card.submit.click()
+        self.assertTrue(w.flow.waiting)
+        w.current_chat = first
+        w._display_chat()
+        self.assertTrue(card.isVisible())
+        QTest.keyClick(card.custom, Qt.Key.Key_Return)
+        self.assertEqual(self.sent()[0][-1]["content"], "Architecture")
+        self.answers()
+
+    def test_decline_resumes_but_stop_cancels(self):
+        card = self.ask()
+        card.decline.click()
+        self.assertEqual(self.sent()[0][-1]["content"], tool_session.DECLINED)
+        self.answers()
+        self.send()
+        self.asks(call("ask_user", {"question": "Where?", "options": ["Here", "There"]}))
+        self.w._stop()
+        self.assertEqual(self.reply["tools"][0]["status"], "cancelled")
+        self.assertFalse(card.isVisible())
+        self.assertFalse(self.w.flow.active)
+
+    def test_hidden_question_never_sends_unsubmitted_answer(self):
+        card = self.ask()
+        card.custom.setText("secret")
+        self.w.tools_page.shown["ask_user"].click()
+        self.assertFalse(self.w.flow.waiting)
+        self.assertNotIn("secret", str(self.sent()[0]))
+        self.assertFalse(card.isVisible())
+        self.answers()
+
+    def test_long_choices_wrap_and_scroll_without_hiding_answer_controls(self):
+        w = self.w
+        w.resize(680, 690)
+        self.switch("ask_user")
+        self.send()
+        choices = [str(i) + " a longer possible choice" * 3 for i in range(4)]
+        self.asks(call("ask_user", {"question": "Which do you prefer?", "options": choices}))
+        card = w.question_prompt
+        QTest.qWait(40)
+        self.assertGreater(card.scroll.verticalScrollBar().maximum(), 0)
+        self.assertGreater(card.choices[0].height(), 30)
+        self.assertTrue(card.submit.isVisibleTo(w))
+        self.assertLess(card.submit.mapTo(w, card.submit.rect().bottomRight()).y(), w.height())
+        card.choices[-1].click()
+        card.submit.click()
+        self.assertEqual(self.sent()[0][-1]["content"], choices[-1])
+        self.answers()
+
+    def test_bad_choices_do_not_block_a_turn(self):
+        self.switch("ask_user")
+        self.send()
+        self.asks(*(call("ask_user", {"question": "Q", "options": values})
+                    for values in ([], ["a", "A"], ["b", {}], ["x"] * 5, ["a", "b" * 91])))
+        self.assertTrue(all(t["status"] == "error" for t in self.reply["tools"]))
+        self.assertFalse(self.w.flow.waiting)
+        self.answers()
+
+
 class SwitchTests(Case):
+    def test_visibility_and_defaults_persist_but_individual_overrides_do_not(self):
+        w = self.w
+        w.nav[10].click()
+        page = w.tools_page
+        for key in ("rename_chat", "ask_user", "datetime"): page.defaults[key].click()
+        self.assertEqual(w.agent_tools.enabled_keys, {"rename_chat", "ask_user"})
+        self.assertEqual(w.tools.enabled_keys, {"datetime"})
+        self.switch("rename_chat")
+        page.shown["ask_user"].click()
+        self.assertFalse(page.defaults["ask_user"].isEnabled())
+        self.assertTrue(w.agent_tools.switches["ask_user"].isHidden())
+        self.assertFalse(w.agent_tools.enabled_keys)
+        w._new_chat()
+        self.assertEqual(w.agent_tools.enabled_keys, {"rename_chat"})
+        w.close()
+        again = self.window()
+        self.assertEqual(again.agent_tools.enabled_keys, {"rename_chat"})
+        self.assertEqual(again.tools.enabled_keys, {"datetime"})
+        self.assertTrue(again.agent_tools.switches["ask_user"].isHidden())
+
+    def test_group_actions_skip_hidden_switches_and_preserve_approval(self):
+        w = self.w
+        for key in ("hardware", "read_file", "calculate"): w.tools_page.shown[key].click()
+        w.tools.actions.all.click()
+        self.assertEqual(w.tools.enabled_keys, set(w.tools.switches) - {"hardware"})
+        for actions in w.agent_tools.actions.values(): actions.all.click()
+        self.assertEqual(w.agent_tools.enabled_keys, set(w.agent_tools.switches) - {"read_file", "calculate"})
+        self.assertFalse(w.agent_tools.auto_approves(w.current_chat["id"]))
+        w.agent_tools.actions["tool_utilities"].none.click()
+        self.assertEqual(w.agent_tools.enabled_keys, set(agent_tools.WORKSPACE) - {"read_file"})
+        w.tools.actions.none.click()
+        self.assertFalse(w.tools.enabled_keys)
+
     def test_every_tool_starts_off_and_each_is_its_own_switch(self):
         w = self.w
         w.panel_tabs[1].click()
         self.assertEqual(set(w.agent_tools.switches), set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES))
-        self.assertEqual(len(w.agent_tools.switches), 16)
+        self.assertEqual(len(w.agent_tools.switches), 17)
         self.assertFalse(any(s.isChecked() for s in w.agent_tools.switches.values()))
         self.send()
         self.assertNotIn("tools", self.sent()[1])

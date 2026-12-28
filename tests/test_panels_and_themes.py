@@ -21,7 +21,7 @@ from gui.widgets import STYLE, ReflowRow
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from qt_cleanup import destroy_windows  # noqa: E402
 
-PAGES = ("chat", "compare", "training", "configs", "docs", "settings", "runtimes", "my models", "find models", "downloads")
+PAGES = ("chat", "compare", "training", "configs", "docs", "settings", "runtimes", "my models", "find models", "downloads", "tools")
 HALF_OF_1920 = 960
 
 
@@ -256,7 +256,7 @@ class PanelToggleTests(WindowCase):
     def test_the_chat_gets_the_room_a_hidden_panel_gives_up(self):
         w = self.window(); self.chat(w); before = w.pages.width()
         QTest.mouseClick(w.sidebar_toggle, Qt.MouseButton.LeftButton); self.settle()
-        self.assertEqual(w.pages.width(), before + 230)
+        self.assertEqual(w.pages.width(), before + SIDEBAR_WIDTH)
         QTest.mouseClick(w.settings_toggle, Qt.MouseButton.LeftButton); self.settle()
         self.assertEqual(w.pages.width(), before + SIDEBAR_WIDTH + GENERATION_WIDTH)
 

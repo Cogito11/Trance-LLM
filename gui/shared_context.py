@@ -8,7 +8,7 @@ import time
 
 from PySide6.QtCore import Qt, Signal, QTimer, QSignalBlocker
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QCheckBox, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from . import hardware
 from .theme import COLORS
@@ -140,15 +140,73 @@ class Switch(QCheckBox):
             p.drawRoundedRect(x - 2, y - 2, 36, 22, 11, 11)
 
 
-class SharedContext(QWidget):
+class GroupActions(QWidget):
+    """Compact bulk actions shared by the sidebar and the defaults page."""
+    def __init__(self, title, apply):
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(2)
+        self.all, self.none = QPushButton("All"), QPushButton("None")
+        for button, on in ((self.all, True), (self.none, False)):
+            name = f"Turn {'on' if on else 'off'} all {title.lower()}"
+            button.setAccessibleName(name)
+            button.setToolTip(name)
+            button.setObjectName("linkButton")
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.clicked.connect(lambda _, value=on: apply(value))
+            row.addWidget(button)
+
+
+class ToolSelection(QWidget):
+    """Saved defaults with per-chat overrides. Hidden tools never participate in a request."""
+    def __init__(self):
+        super().__init__()
+        self.switches = {}
+        self._overrides = {}
+        self._chat_id = None
+        self._defaults = set()
+        self._hidden = set()
+
+    def configure(self, defaults, hidden):
+        self._hidden = hidden & self.switches.keys()
+        self._defaults = (defaults & self.switches.keys()) - self._hidden
+        for overrides in self._overrides.values():
+            for key in self._hidden: overrides.pop(key, None)
+        for key, switch in self.switches.items():
+            switch.setVisible(key not in self._hidden)
+        self._sync()
+
+    def _add_switch(self, section, key, name, hint):
+        switch = self.switches[key] = Switch(name, hint)
+        switch.toggled.connect(lambda on: self._toggle((key,), on))
+        section.body.addWidget(switch)
+
+    def _toggle(self, keys, on):
+        overrides = self._overrides.setdefault(self._chat_id, {})
+        for key in keys:
+            if key not in self._hidden: overrides[key] = on
+        self._sync()
+
+    def _selection(self, chat_id):
+        changes = self._overrides.get(chat_id, {})
+        return {k for k in self.switches if k not in self._hidden and changes.get(k, k in self._defaults)}
+
+    def _sync(self):
+        selected = self._selection(self._chat_id)
+        for key, switch in self.switches.items():
+            with QSignalBlocker(switch):
+                switch.setChecked(key in selected)
+        self._changed()
+
+
+class SharedContext(ToolSelection):
     count_changed = Signal(int)
 
     def __init__(self, preview):
         super().__init__()
         self.setObjectName("generationContent")
         self._preview = preview
-        self._choices = {}
-        self._chat_id = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 0)
         layout.setSpacing(10)
@@ -156,18 +214,12 @@ class SharedContext(QWidget):
         self.scope.setObjectName("settingsScope")
         self.scope.setWordWrap(True)
         layout.addWidget(self.scope)
-        self.reset = QPushButton("Turn off all")
-        self.reset.setObjectName("linkButton")
-        self.reset.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reset.clicked.connect(self.clear)
-        self.section = CollapsibleSection("SHARED CONTEXT", self.reset)
+        self.actions = GroupActions("Shared context", lambda on: self._toggle(OPTIONS, on))
+        self.reset = self.actions.none
+        self.section = CollapsibleSection("SHARED CONTEXT", self.actions)
         layout.addWidget(self.section)
-        self.switches = {}
         for key, (name, hint) in OPTIONS.items():
-            switch = Switch(name, hint)
-            switch.toggled.connect(self._changed)
-            self.section.body.addWidget(switch)
-            self.switches[key] = switch
+            self._add_switch(self.section, key, name, hint)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self.section.toggled.connect(self.refresh)
@@ -175,28 +227,17 @@ class SharedContext(QWidget):
 
     def select_chat(self, chat_id):
         self._chat_id = chat_id
-        self._set(self._choices.get(chat_id, set()))
+        self._sync()
 
     def clear(self):
-        self._set(set())
-
-    def _set(self, keys):
-        for key, switch in self.switches.items():
-            with QSignalBlocker(switch):
-                switch.setChecked(key in keys)
-        self._changed()
+        self._toggle(OPTIONS, False)
 
     @property
     def enabled_keys(self):
-        return self._choices.get(self._chat_id, set()) if self.section.isEnabled() else set()
+        return self._selection(self._chat_id) if self.section.isEnabled() else set()
 
     def _changed(self):
-        keys = {key for key, switch in self.switches.items() if switch.isChecked()}
-        if keys:
-            self._choices[self._chat_id] = keys
-        else:
-            self._choices.pop(self._chat_id, None)
-        self.reset.setVisible(bool(keys))
+        self.section.setVisible(bool(OPTIONS.keys() - self._hidden))
         self.count_changed.emit(len(self.enabled_keys))
         self.refresh()
 
@@ -217,7 +258,7 @@ class SharedContext(QWidget):
         super().hideEvent(event)
 
     def refresh(self):
-        if not self.isVisible() or not self.section.is_expanded():
+        if not self.section.isVisible() or not self.section.is_expanded():
             self._timer.stop()
             return
         keys = self.enabled_keys
