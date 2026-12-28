@@ -91,6 +91,7 @@ class _SearchField(QLineEdit):
 class ModelPicker(ModalOverlay):
     picked = Signal(str)             # the path of the chosen model (load mode)
     default_picked = Signal(str)     # the path of the model chosen to load at launch, "" for none (default mode)
+    settings_requested = Signal()
     eject_requested = Signal()
     browse_requested = Signal()
     browse_default_requested = Signal()
@@ -128,14 +129,17 @@ class ModelPicker(ModalOverlay):
         foot = QHBoxLayout(); foot.setSpacing(6)
         self.browse_button = QPushButton("Browse\u2026"); self.browse_button.setToolTip("Add a model file from anywhere on this computer")
         self.refresh_button = QPushButton("\u21bb  Refresh list"); self.refresh_button.setToolTip("Look for newly added or newly trained models")
+        self.settings_button = QPushButton("Model settings")
+        self.settings_button.setToolTip("Review context, GPU layers and KV cache for the loaded model")
+        self.settings_button.clicked.connect(self.settings_requested)
         self.eject_button = QPushButton("Eject"); self.eject_button.setToolTip("Unload the loaded model and free its memory")
         self.eject_button.setEnabled(False)
-        for b in (self.browse_button, self.refresh_button, self.eject_button):
+        for b in (self.browse_button, self.refresh_button, self.settings_button, self.eject_button):
             b.setProperty("compact", True); b.setCursor(Qt.CursorShape.PointingHandCursor)
         self.browse_button.clicked.connect(self._browse)
         self.refresh_button.clicked.connect(self.refresh_requested)
         self.eject_button.clicked.connect(self.eject_requested)
-        foot.addWidget(self.browse_button); foot.addWidget(self.refresh_button); foot.addStretch(1); foot.addWidget(self.eject_button)
+        foot.addWidget(self.browse_button); foot.addWidget(self.refresh_button); foot.addStretch(1); foot.addWidget(self.settings_button); foot.addWidget(self.eject_button)
         box.addLayout(foot)
         self.loading_settings = QCheckBox("Open Loading Settings Upon Selection")
         self.loading_settings.setToolTip("Review context, GPU layers and KV cache before loading a GGUF model.")
@@ -154,6 +158,8 @@ class ModelPicker(ModalOverlay):
     def set_eject_state(self, can_eject: bool, loading: bool):
         self.eject_button.setText("Cancel loading" if loading else "Eject")
         self.eject_button.setToolTip("Stop loading this model" if loading else "Unload the loaded model and free its memory")
+        self.settings_button.setEnabled(can_eject and not loading)
+        self.settings_button.setVisible(self._mode != "default" and not loading and self._loaded.lower().endswith(".gguf"))
         self.eject_button.setEnabled(loading or can_eject)
 
     def _sync_state(self):

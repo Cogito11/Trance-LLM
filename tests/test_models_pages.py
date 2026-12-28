@@ -438,7 +438,8 @@ class FindModelsPageTests(unittest.TestCase):
 
     def test_the_page_drops_the_fits_filter_once_it_learns_the_memory_is_unknown(self):
         with patch.object(hardware, "_result", None), patch.object(hardware, "_thread", None), \
-                patch.object(hardware, "_gpu_memory", return_value=0), patch.object(hardware, "_ram", return_value=0):
+                patch.object(hardware, "_gpu_memory", return_value=0), patch.object(hardware, "_vulkan_memory", return_value=-1), \
+                patch.object(hardware, "_ram", return_value=0):
             page = FindModelsPage(self.root, base=self.hub.base); self.addCleanup(dispose, page)
             page.show(); end = __import__("time").monotonic() + 5
             while "Checking" in page.memory_label.text() and __import__("time").monotonic() < end: QTest.qWait(50)

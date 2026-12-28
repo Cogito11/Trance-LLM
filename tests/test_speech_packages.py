@@ -12,7 +12,7 @@ import zipfile
 from gui.backends.local_speech import LocalSpeech, piper_config
 from gui.library import delete_files, deletion_plan
 from gui.microphone import pcm_wav
-from gui.speech_packages import File, Installer, MODELS, Package, SpeechPackages, runtime_packages
+from gui.speech_packages import File, Installer, MODELS, Package, SpeechPackages, STARTER_MODELS, runtime_packages
 from gui.whisper_worker import samples
 from gui.huggingface import Repo, matches_task, STT, TTS
 
@@ -106,7 +106,7 @@ class LocalSpeechTests(WindowCase):
         super().setUp()
         self.assertTrue(pump(self.app, lambda: not self.w._initial_discovery))
         self.manager = self.w.speech_packages
-        self.card = self.w.settings_page.speech_card
+        self.card = self.w.runtimes_page.speech_card
 
     def install(self, engine):
         package = self.manager.runtimes[engine]
@@ -203,11 +203,42 @@ class LocalSpeechTests(WindowCase):
             local.transcribe(self.manager.binary("whisper"), model, b"wav", saved["whisper_language"])
             self.assertEqual(start.call_args.args[1][-2:], ["--whisper-language", "en"])
 
+    def test_starter_never_overwrites_a_choice_or_enables_speech(self):
+        self.install("piper")
+        self.w.preferences["read_aloud_engine"] = "llama"
+        self.manager.enqueue_runtime(self.manager.runtimes["piper"], include_model=True)
+        self.assertIsNone(self.manager.worker)
+        self.assertEqual(self.w.preferences["read_aloud_engine"], "llama")
+        self.assertFalse(self.w.preferences.get("read_aloud"))
+        self.w._refresh_speech_card()
+        _, combo, use = self.card.rows["piper"]
+        self.assertEqual(combo.currentData(), STARTER_MODELS["piper"])
+        use.click()
+        self.assertEqual(use.text(), "Selected")
+        self.assertFalse(use.isEnabled())
+        self.assertEqual(self.w.preferences["read_aloud_engine"], "piper")
+        self.assertFalse(self.w.preferences.get("read_aloud"))
+
+    def test_failed_runtime_drops_starter_and_runtime_only_retry_skips_voice(self):
+        data = archive()
+        package = Package("piper", "piper-test", "Piper", (resource("test.zip", data),), "piper")
+        self.manager.runtimes["piper"] = package
+        with patch("urllib.request.urlopen", side_effect=[OSError("offline"), io.BytesIO(data)]) as fetch:
+            self.manager.enqueue_runtime(package, include_model=True)
+            self.assertTrue(pump(self.app, lambda: not self.manager.worker))
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual({r["state"] for r in self.w.downloads_page.records()}, {"failed"})
+            self.manager.enqueue_runtime(package)
+            self.assertTrue(pump(self.app, lambda: not self.manager.worker))
+            self.assertEqual(fetch.call_count, 2)
+        self.assertTrue(self.manager.installed(package))
+        self.assertFalse(self.manager.installed(STARTER_MODELS["piper"]))
+
     def test_runtime_page_and_download_history(self):
         data = archive()
         package = Package("piper", "piper-test", "Piper", (resource("test.zip", data),), "piper")
-        self.manager.runtimes = {"piper": package}
-        self.card.manage.click()
+        self.manager.runtimes["piper"] = package
+        self.w.settings_page.manage_speech.click()
         self.assertEqual(self.w.pages.currentIndex(), 6)
         card = self.w.runtimes_page.speech_card
         button, combo, get = card.rows["piper"]
@@ -220,8 +251,10 @@ class LocalSpeechTests(WindowCase):
         self.assertEqual(self.w.downloads_page.records()[0]["state"], "done")
         self.manager.remove(package)
         self.assertIsNone(self.manager.binary("piper"))
-        card.settings.click()
-        self.assertEqual(self.w.pages.currentIndex(), 5)
+        self.assertTrue(card.isVisible())
+        self.assertTrue(self.w.runtimes_page.runtime_card.isVisible())
+        self.assertLess(button.mapTo(card, button.rect().topLeft()).y(),
+                        card.engines["read_aloud"].mapTo(card, card.engines["read_aloud"].rect().topLeft()).y())
 
     def test_independent_engines_preserve_preferences_and_work_without_llama(self):
         w = self.w
@@ -294,3 +327,116 @@ class LocalSpeechTests(WindowCase):
         local.close()
         self.assertEqual(len(errors), 1)
         self.assertEqual(done, [{}])
+
+    def _moonshine(self):
+        whisper = self.install("whisper")
+        package = next(m for m in MODELS if m.engine == "moonshine")
+        folder = self.manager.folder(package)
+        folder.mkdir(parents=True)
+        model = folder / package.files[0].name
+        model.write_bytes(b"model")
+        self.card.checks["dictation"].click()
+        selector = self.card.engines["dictation"]
+        selector.setCurrentIndex(selector.findData("whisper"))
+        self.card.models["dictation"].setCurrentIndex(1)
+        self.w._show_page(7)
+        self.w.my_models_page._by_path[str(model)].load_button.click()
+        self.w._show_page(0)
+        return whisper, str(model)
+
+    def test_moonshine_shares_runtime_and_switching_back_preserves_whisper(self):
+        whisper, model = self._moonshine()
+        self.assertEqual(self.manager.binary("whisper"), self.manager.binary("moonshine"))
+        self.assertEqual(self.w.preferences["moonshine_model"], model)
+        self.assertTrue(self.card.language.isHidden())
+        self.assertFalse(self.card.live_note.isHidden())
+        combo = self.card.models["dictation"]
+        self.assertEqual(combo.currentData(), model)
+        self.assertEqual(combo.findData(whisper), -1)
+        selector = self.card.engines["dictation"]
+        selector.setCurrentIndex(selector.findData("whisper"))
+        self.assertEqual(combo.currentData(), whisper)
+        self.assertEqual(combo.findData(model), -1)
+        self.assertFalse(self.card.language.isHidden())
+        self.assertEqual(self.w.preferences["moonshine_model"], model)
+        self.w._show_page(7)
+        self.w._ask_delete_model(model)
+        self.w.delete_prompt.delete_button.click()
+        self.assertFalse(Path(model).exists())
+        self.assertEqual(self.w.preferences["whisper_model"], whisper)
+        self.assertTrue(self.manager.binary("moonshine"))
+
+    def test_live_updates_are_replaced_and_cancel_restores_original_draft(self):
+        self._moonshine()
+        w = self.w
+        local, mic = w.speech.local, w.speech.mic
+        def start(streaming=False):
+            self.assertTrue(streaming)
+            mic.stream_started.emit(16000, 1)
+            mic.started.emit()
+        w.composer.setPlainText("Draft 👋")
+        with patch.object(mic, "start", side_effect=start), patch.object(local, "start_stream") as opened, \
+                patch.object(mic, "finish", side_effect=lambda: mic.recorded.emit(b"")), patch.object(local, "finish_stream") as stop:
+            w.mic_button.click()
+            opened.assert_called_once()
+            self.assertTrue(w.composer.isReadOnly())
+            local.partial.emit("Hello word", "Hello ")
+            self.assertEqual(w.composer.toPlainText(), "Draft 👋 Hello word")
+            selections = w.composer.extraSelections()
+            self.assertEqual(selections[0].cursor.selectedText(), "word")
+            w.speech_cancel.click()
+            self.assertEqual(w.composer.toPlainText(), "Draft 👋")
+            self.assertFalse(w.composer.isReadOnly())
+            self.assertFalse(w.composer.extraSelections())
+            w.mic_button.click()
+            local.partial.emit("Hello word", "Hello ")
+            local.partial.emit("Hello world", "Hello ")
+            w.mic_button.click()
+            stop.assert_called_once()
+            local.finished.emit({"text": "Hello world!"})
+            self.assertFalse(w.composer.isReadOnly())
+            self.assertFalse(w.composer.extraSelections())
+            self.assertEqual(w.composer.toPlainText(), "Draft 👋 Hello world!")
+            w.composer.undo()
+            self.assertEqual(w.composer.toPlainText(), "Draft 👋")
+            w.mic_button.click()
+            local.partial.emit("Wrong chat", "")
+            w._new_chat()
+            local.partial.emit("Too late", "")
+            self.assertFalse(w.composer.toPlainText())
+            self.assertFalse(self.sent)
+
+    def test_streaming_pipe_delivers_partial_before_eof_and_final_only_after(self):
+        local = self.w.speech.local
+        partial, done, errors = [], [], []
+        local.partial.connect(lambda a, b: partial.append((a, b)))
+        local.finished.connect(done.append)
+        local.failed.connect(errors.append)
+        code = ('import sys,json; assert sys.stdin.buffer.read(4)==b"aaaa"; '
+                'print(json.dumps(["one two","one ",False]),flush=True); '
+                'assert sys.stdin.buffer.read()==b"tail"; print(json.dumps(["one two.","one two.",True]))')
+        local._start(sys.executable, ["-c", code], None, 0)
+        local.feed(b"aaaa")
+        self.assertTrue(pump(self.app, lambda: bool(partial), 4))
+        self.assertFalse(done)
+        self.assertEqual(partial, [("one two", "one ")])
+        local.feed(b"tail")
+        local.finish_stream()
+        self.assertTrue(pump(self.app, lambda: local.process is None))
+        self.assertFalse(errors)
+        self.assertEqual(done, [{"text": "one two."}])
+
+    def test_microphone_chunks_preserve_order_and_partial_frames(self):
+        from PySide6.QtCore import QBuffer, QIODevice
+        mic = self.w.speech.mic
+        chunks = []
+        mic.chunk.connect(chunks.append)
+        mic._buffer = QBuffer(mic)
+        mic._buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        mic._sent = 0
+        mic._frame_bytes = 4
+        for block in (b"ab", b"cde", b"fghij"):
+            mic._buffer.write(block)
+            mic._flush_pcm()
+        mic._send_pcm(mic._buffer.data() + b"kl")
+        self.assertEqual(chunks, [b"abcd", b"efgh", b"ijkl"])

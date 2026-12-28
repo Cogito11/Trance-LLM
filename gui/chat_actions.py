@@ -50,13 +50,12 @@ class ChatActionsMixin:
             else: self._draft_images.pop(previous, None)
             if self.pending_files: self._draft_files[previous] = self.pending_files
             else: self._draft_files.pop(previous, None)
-            if self.pending_memo: self._draft_memos[previous] = self.pending_memo
+            if self.pending_memos: self._draft_memos[previous] = self.pending_memos
             else: self._draft_memos.pop(previous, None)
         self._draft_chat_id = self.current_chat["id"] if self.current_chat else None
         self.pending_images = self._draft_images.pop(self._draft_chat_id, []) if self._draft_chat_id else []
         self.pending_files = self._draft_files.pop(self._draft_chat_id, []) if self._draft_chat_id else []
-        self.pending_memo = self._draft_memos.pop(self._draft_chat_id, None)
-        self._refresh_memo()
+        self.pending_memos = self._draft_memos.pop(self._draft_chat_id, [])
         self._refresh_strip()
         self.composer.setPlainText(self._drafts.pop(self._draft_chat_id, "") if self._draft_chat_id else "")
         self.composer.moveCursor(QTextCursor.MoveOperation.End)

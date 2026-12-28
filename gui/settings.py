@@ -12,8 +12,8 @@ from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_V
 from .theme import DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
 from .update_card import UpdateCard
 from .home_ui import StorageCard
-from . import capabilities, storage
-from .speech_packages import engine_for, model_key, MODELS
+from . import storage
+from .speech_ui import SpeechCard
 from .version import install_format, system_description
 from .widgets import NoWheelComboBox, style_combo_popup, DropdownButton, ShrinkableLabel, discard
 
@@ -536,119 +536,6 @@ class _BoxLabel(QLabel):
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()): self._box.click()
 
 
-class SpeechCard(QFrame):
-    """Independent choices for recording a draft and listening to a message."""
-    changed = Signal(str, object)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setObjectName("settingsCard")
-        box = QVBoxLayout(self)
-        box.setContentsMargins(18, 16, 18, 16)
-        box.setSpacing(8)
-        self.checks, self.models, self.engines = {}, {}, {}
-        for key, title, description in (
-            ("dictation", "Dictation", "Use the microphone next to the model picker to write a draft. Choose a model that understands speech."),
-            ("read_aloud", "Read aloud", "Listen to a message using the speaker below it. Choose a model that generates speech."),
-        ):
-            check = self.checks[key] = QCheckBox(title)
-            check.setObjectName("filterCheck")
-            check.setCursor(Qt.CursorShape.PointingHandCursor)
-            box.addWidget(check)
-            note = QLabel(description)
-            note.setObjectName("muted")
-            note.setWordWrap(True)
-            box.addWidget(note)
-            engine = self.engines[key] = NoWheelComboBox()
-            engine.setAccessibleName(title + " runtime")
-            engine.addItem("llama.cpp", "llama")
-            if key == "dictation": engine.addItem("Whisper", "whisper")
-            else: engine.addItem("Piper", "piper")
-            style_combo_popup(engine)
-            engine.currentIndexChanged.connect(lambda _, k=key: self.changed.emit(k + "_engine", self.engines[k].currentData()))
-            row = QHBoxLayout()
-            row.addWidget(engine)
-            combo = self.models[key] = NoWheelComboBox()
-            combo.setAccessibleName(title + " model")
-            combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            style_combo_popup(combo)
-            combo.setEnabled(False)
-            check.toggled.connect(lambda on, c=combo: c.setEnabled(on and c.count() > 1))
-            check.toggled.connect(lambda on, k=key: self.changed.emit(k, on))
-            combo.currentIndexChanged.connect(lambda _, k=key: self._picked(k))
-            row.addWidget(combo, 1)
-            box.addLayout(row)
-            if key == "dictation":
-                self.language = NoWheelComboBox()
-                self.language.setAccessibleName("Whisper language")
-                for code, name in (("", "Auto-detect"), ("en", "English"), ("ar", "Arabic"),
-                                   ("zh", "Chinese"), ("nl", "Dutch"), ("fr", "French"),
-                                   ("de", "German"), ("hi", "Hindi"), ("it", "Italian"),
-                                   ("ja", "Japanese"), ("ko", "Korean"), ("pl", "Polish"),
-                                   ("pt", "Portuguese"), ("ru", "Russian"), ("es", "Spanish"),
-                                   ("tr", "Turkish"), ("uk", "Ukrainian")):
-                    self.language.addItem("Whisper language · " + name, code)
-                style_combo_popup(self.language)
-                self.language.currentIndexChanged.connect(
-                    lambda _: self.changed.emit("whisper_language", self.language.currentData()))
-                box.addWidget(self.language)
-            box.addSpacing(6)
-        self.gpu = QCheckBox("Use GPU for speech (llama.cpp)")
-        self.gpu.setObjectName("filterCheck")
-        self.gpu.toggled.connect(lambda on: self.changed.emit("speech_gpu", on))
-        box.addWidget(self.gpu)
-        note = QLabel("Whisper and Piper run locally on CPU. The GPU setting applies to llama.cpp, which retries on CPU if GPU memory runs out during loading.")
-        note.setWordWrap(True)
-        note.setObjectName("muted")
-        box.addWidget(note)
-        self.manage = QPushButton("Get speech runtimes and models")
-        self.manage.setProperty("compact", True)
-        box.addWidget(self.manage, 0, Qt.AlignmentFlag.AlignLeft)
-
-    def _picked(self, key):
-        combo = self.models[key]
-        path = combo.currentData() or ""
-        combo.setToolTip(path)
-        self.changed.emit(model_key(key, self.engines[key].currentData()), path)
-
-    def refresh(self, preferences, models, packages=None, discovered=()):
-        self.language.setVisible(engine_for(preferences, "dictation") == "whisper")
-        self.language.blockSignals(True)
-        self.language.setCurrentIndex(max(0, self.language.findData(preferences.get("whisper_language", ""))))
-        self.language.blockSignals(False)
-        for key, check in {**self.checks, "speech_gpu": self.gpu}.items():
-            check.blockSignals(True)
-            check.setChecked(preferences.get(key, key == "speech_gpu") is True)
-            check.blockSignals(False)
-        for key, combo in self.models.items():
-            engine = engine_for(preferences, key)
-            selector = self.engines[key]
-            selector.blockSignals(True)
-            selector.setCurrentIndex(selector.findData(engine))
-            selector.blockSignals(False)
-            saved = preferences.get(model_key(key, engine))
-            combo.blockSignals(True)
-            combo.clear()
-            task = "speech-to-text" if key == "dictation" else "text-to-speech"
-            if engine == "llama":
-                choices = [(label, path) for path, label, caps in models if capabilities.supports_speech(caps, key)]
-                empty = f"No compatible {task} models found"
-            else:
-                available = packages and packages.binary(engine)
-                choices = [(label, path) for path, label in packages.models(engine, discovered).items()] if available else []
-                empty = f"Download a {engine.title()} model" if available else f"Install {engine.title()} in Runtimes"
-            prompt = "Choose a voice…" if engine == "piper" else "Choose a model…"
-            combo.addItem(prompt if choices else empty, "")
-            for label, path in sorted(choices, key=lambda pair: pair[0].casefold()):
-                combo.addItem(label, path)
-                combo.setItemData(combo.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
-            combo.setCurrentIndex(max(0, combo.findData(saved)) if isinstance(saved, str) else 0)
-            combo.setToolTip(combo.currentData() or "")
-            combo.setEnabled(self.checks[key].isChecked() and bool(choices))
-            combo.blockSignals(False)
-        self.gpu.setEnabled(any(engine.currentData() == "llama" for engine in self.engines.values()))
-
-
 class AttachmentsCard(QFrame):
     """How attached text files reach the model."""
     inline_toggled = Signal(bool)
@@ -732,7 +619,9 @@ class SettingsPage(QWidget):
         self.default_model_card = DefaultModelCard(); layout.addWidget(self.default_model_card)
         self.default_model_card.choose_requested.connect(self.default_model_requested)
         speech = QLabel("SPEECH"); speech.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(speech)
-        self.speech_card = SpeechCard(); layout.addWidget(self.speech_card)
+        self.manage_speech = QPushButton("Manage dictation and read aloud in Runtimes")
+        self.manage_speech.setProperty("compact", True)
+        layout.addWidget(self.manage_speech, 0, Qt.AlignmentFlag.AlignLeft)
         attachments = QLabel("ATTACHMENTS"); attachments.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(attachments)
         self.attachments_card = AttachmentsCard(); layout.addWidget(self.attachments_card)
         workspaces = QLabel("WORKSPACES"); workspaces.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(workspaces)
@@ -751,109 +640,26 @@ class SettingsPage(QWidget):
         if name in self.cards: self.cards[name].setChecked(True)
 
 
-class SpeechRuntimeCard(QFrame):
-    def __init__(self, packages):
-        super().__init__()
-        self.packages = packages
-        self.setObjectName("settingsCard")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(10)
-        title = QLabel("Speech runtimes")
-        title.setObjectName("themeName")
-        layout.addWidget(title)
-        intro = QLabel("Download a runtime and a model or voice, then select both in Settings → Speech. These run locally on CPU.")
-        intro.setWordWrap(True)
-        intro.setObjectName("muted")
-        layout.addWidget(intro)
-        self.rows = {}
-        for key, runtime in packages.runtimes.items():
-            heading = QLabel("DICTATION" if key == "whisper" else "READ ALOUD")
-            heading.setObjectName("eyebrow")
-            layout.addWidget(heading)
-            row = QHBoxLayout()
-            row.addWidget(QLabel(runtime.label), 1)
-            install = QPushButton()
-            install.setProperty("compact", True)
-            install.clicked.connect(lambda _, p=runtime: self.toggle(p))
-            row.addWidget(install)
-            layout.addLayout(row)
-            row = QHBoxLayout()
-            combo = NoWheelComboBox()
-            combo.setAccessibleName("Whisper model" if key == "whisper" else "Piper voice")
-            combo.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-            style_combo_popup(combo)
-            for model in MODELS:
-                if model.engine == key: combo.addItem(f"{model.label}  ·  {model.size/1e6:.0f} MB", model)
-            combo.currentIndexChanged.connect(self.refresh)
-            row.addWidget(combo, 1)
-            download = QPushButton()
-            download.setProperty("compact", True)
-            download.clicked.connect(lambda _, c=combo: packages.start(c.currentData()))
-            row.addWidget(download)
-            layout.addLayout(row)
-            self.rows[key] = install, combo, download
-        row = QHBoxLayout()
-        self.bar = QProgressBar()
-        self.stop = QPushButton("Cancel")
-        self.stop.setProperty("compact", True)
-        self.stop.clicked.connect(packages.cancel)
-        row.addWidget(self.bar, 1)
-        row.addWidget(self.stop)
-        layout.addLayout(row)
-        self.message = QLabel()
-        self.message.setTextFormat(Qt.TextFormat.PlainText)
-        self.message.setWordWrap(True)
-        layout.addWidget(self.message)
-        self.settings = QPushButton("Open speech settings")
-        self.settings.setProperty("compact", True)
-        layout.addWidget(self.settings, 0, Qt.AlignmentFlag.AlignLeft)
-        packages.changed.connect(self.refresh)
-        packages.progress.connect(self.progress)
-        self.refresh()
-
-    def toggle(self, runtime):
-        if self.packages.installed(runtime):
-            from PySide6.QtWidgets import QMessageBox
-            if QMessageBox.question(self, "Remove runtime", f"Remove {runtime.label}? Your downloaded models will be kept.") == QMessageBox.StandardButton.Yes:
-                self.packages.remove(runtime)
-        else:
-            self.packages.start(runtime)
-
-    def refresh(self):
-        manager = self.packages
-        busy = manager.worker is not None
-        for key, (button, combo, download) in self.rows.items():
-            runtime = manager.runtimes[key]
-            installed = manager.installed(runtime)
-            button.setText("Remove runtime" if installed else f"Download · {runtime.size/1e6:.0f} MB")
-            button.setEnabled(not busy)
-            combo.setEnabled(not busy)
-            present = manager.installed(combo.currentData())
-            download.setEnabled(not busy and not present)
-            download.setText("Downloaded" if present else "Download model" if key == "whisper" else "Download voice")
-        self.bar.setVisible(busy)
-        self.stop.setVisible(busy)
-        if busy: self.progress("", 0, manager.worker.package.size)
-        self.message.setText(manager.message if self.rows else "Speech downloads are available on Linux and Windows x86-64.")
-        self.message.setVisible(bool(self.message.text()))
-
-    def progress(self, key, done, total):
-        self.bar.setRange(0, total)
-        self.bar.setValue(done)
-        self.bar.setFormat(f"{done/1e6:.1f} / {total/1e6:.1f} MB" if done != total else "Verifying and installing…")
-
-
 class RuntimesPage(QWidget):
     """The engines that run models: the built-in Trance engine and the llama.cpp runtimes."""
 
     def __init__(self, runtimes, engine_binary, parent=None, *, engine_bundled=False, speech=None):
         super().__init__(parent)
         layout = _scrolling_page(self, "Runtimes")
-        intro = QLabel("The engines that run your models."); intro.setObjectName("muted"); intro.setWordWrap(True); layout.addWidget(intro)
-        self.engine_card = EngineCard(engine_binary, engine_bundled); layout.addWidget(self.engine_card)
-        self.runtime_card = RuntimeCard(runtimes); layout.addWidget(self.runtime_card)
+        self.engine_card = EngineCard(engine_binary, engine_bundled)
+        layout.addWidget(self.engine_card)
+        self.runtime_card = RuntimeCard(runtimes)
+        layout.addWidget(self.runtime_card)
         if speech is not None:
-            self.speech_card = SpeechRuntimeCard(speech)
+            self.speech_heading = QLabel("SPEECH")
+            self.speech_heading.setObjectName("eyebrow")
+            layout.addSpacing(6)
+            layout.addWidget(self.speech_heading)
+            self.speech_card = SpeechCard(speech)
             layout.addWidget(self.speech_card)
         layout.addStretch(1)
+
+    def scroll_to(self, section):
+        area = self.findChild(QScrollArea, "formScroll")
+        area.widget().layout().activate()
+        area.verticalScrollBar().setValue(section.y() - 16)

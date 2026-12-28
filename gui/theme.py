@@ -190,7 +190,7 @@ QScrollArea#generationScroll {{ background: transparent; border: none; }}
 QScrollArea#formScroll {{ background: transparent; border: none; }}
 QScrollArea#pageScroll {{ background: transparent; border: none; }}
 QWidget#generationContent {{ background: {surface}; }}
-QWidget#generationGroup, QWidget#settingRow {{ background: transparent; }}
+QWidget#setupPage, QWidget#generationGroup, QWidget#settingRow {{ background: transparent; }}
 QLabel#parameter:disabled {{ color: {text_disabled}; }}
 QLabel#settingsScope {{ color: {text_muted}; font-size: 12px; }}
 QFrame#settingsHelp {{ background: transparent; border: none; border-top: 1px solid {border}; }}
@@ -208,13 +208,14 @@ QPushButton#linkButton {{ background: transparent; border: none; color: {accent}
 QPushButton#linkButton:hover {{ color: {accent_hi}; }}
 QPushButton#linkButton:disabled {{ color: {text_disabled}; }}
 QFrame#composerPanel {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
-QWidget#responseControls, QWidget#memoBar {{ background: transparent; }}
+QWidget#responseControls {{ background: transparent; }}
 QPlainTextEdit#messageInput {{ background: transparent; border: none; padding: 4px; }}
 QPushButton {{ background: {raised}; border: 1px solid {border_strong}; padding: 10px 16px; border-radius: 7px; }}
 QPushButton:hover {{ background: {hover}; border-color: {border_hover}; }}
 QPushButton:pressed {{ background: {pressed}; }}
 QPushButton:disabled {{ color: {text_disabled}; background: {control}; border-color: {border}; }}
 QPushButton#primary {{ background: {accent}; color: {on_accent}; border: none; font-weight: 700; }}
+QPushButton#primary[roundSend="true"] {{ padding: 0; border-radius: 18px; }}
 QPushButton#primary:hover {{ background: {accent_hi}; }}
 QPushButton#primary:disabled {{ background: {accent_disabled}; color: {accent_disabled_text}; }}
 QPushButton#dangerButton {{ color: {danger}; border: 1px solid {danger}; font-weight: 700; }}
@@ -301,6 +302,7 @@ QPushButton#themeCard {{ background: {surface}; border: 1px solid {border_strong
 QPushButton#themeCard:hover {{ border-color: {border_hover}; background: {surface}; }}
 QPushButton#themeCard:checked {{ border: 2px solid {accent}; background: {accent_wash}; }}
 QLabel#themeName {{ font-size: 15px; font-weight: 700; }}
+QFrame#setupDivider {{ background: {border}; border: none; }}
 QFrame#settingsCard, QFrame#aboutCard {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
 QFrame#aboutRule {{ background: {border}; border: none; }}
 QLabel#aboutName {{ font-size: 19px; font-weight: 700; }}

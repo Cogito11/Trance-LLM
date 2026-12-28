@@ -242,6 +242,7 @@ class ResultDelegate(QStyledItemDelegate):
             painter.drawText(QRectF(inner.left(), top, room, height), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
 
         tag, tag_color = (("Downloaded", C["accent"]) if downloaded else ("Needs login", C["warning"]) if repo.gated
+                          else ("Moonshine", C["accent"]) if repo.moonshine
                           else ("Whisper", C["accent"]) if repo.whisper
                           else ("Other runtime", C["warning"]) if repo.runtime_notice
                           else (_SPEECH[repo.pipeline], C["accent"]) if repo.pipeline in _SPEECH
@@ -776,9 +777,10 @@ class FindModelsPage(QWidget):
         self.popularity.setText("  \u00b7  ".join(facts))
         notice = ("This model needs a Hugging Face login, which this app cannot do yet. Accept its terms on huggingface.co "
                   "and download it there, or search for another copy." if repo.gated else
-                  "For dictation, install Whisper in More → Runtimes and select this model in Settings → Speech." if repo.whisper else
+                  repo.runtime_notice if repo.moonshine else
+                  "For dictation, install Whisper and select this model in More → Runtimes → Speech." if repo.whisper else
                   repo.runtime_notice if repo.runtime_notice else
-                  f"For {_SPEECH[repo.pipeline]}, choose a llama.cpp-compatible GGUF in Settings → Speech after downloading it." if repo.pipeline in _SPEECH else
+                  f"For {_SPEECH[repo.pipeline]}, choose a llama.cpp-compatible GGUF in Runtimes → Speech after downloading it." if repo.pipeline in _SPEECH else
                   "This model is not built for chat (it makes embeddings, images or audio)." if not_for_chat(repo) else
                   "This model can read images elsewhere; Trance LLM chats with it in text only." if repo.pipeline == "image-text-to-text" else "")
         self.notice.setText(notice); self.notice.setVisible(bool(notice))
@@ -862,6 +864,12 @@ class FindModelsPage(QWidget):
         if state == "done": return self.load_requested.emit(str(hub.destination(self.download_folder, self.repo_id, variant.files[0])))
         if self.worker: return
         self._start_download(self.repo_id, variant, self.download_folder)
+
+    def download_variant(self, repo_id: str, variant: hub.Variant):
+        """Start a catalog selection without navigating to a repository first."""
+        if self.worker: return False
+        self._start_download(repo_id, variant, self.download_folder)
+        return True
 
     def _start_download(self, repo_id: str, variant: hub.Variant, root: Path):
         self._say("")

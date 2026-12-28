@@ -33,7 +33,7 @@ class MemoryTests(unittest.TestCase):
             self.assertEqual(hardware._ram(), 0)
 
     def test_every_nvidia_card_counts(self):
-        done = subprocess.CompletedProcess([], 0, stdout="12288\n12288\n")
+        done = subprocess.CompletedProcess([], 0, stdout="RTX A, 580.95, 8.6, 12288\nRTX B, 580.95, 8.6, 12288\n")
         with patch.object(hardware.shutil, "which", return_value="/usr/bin/nvidia-smi"), patch.object(hardware.subprocess, "run", return_value=done):
             self.assertEqual(hardware._gpu_memory(), 24576 * (1 << 20))
 

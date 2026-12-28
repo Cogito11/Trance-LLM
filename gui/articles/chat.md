@@ -1,6 +1,6 @@
 # Chatting: features and shortcuts
 
-Each saved chat has its own JSON file under `Chats/` in your home folder. The folders on disk match the sidebar. Replies stream in as they are written; **Enter** sends and **Shift+Enter** adds a line. While a reply is being written the **Send** button becomes **Stop** and cancels it. You can keep typing during a reply, but Enter and Send wait until it has finished or been stopped; the box keeps what you typed.
+Each saved chat has its own JSON file under `Chats/` in your home folder. The folders on disk match the sidebar. Replies stream in as they are written; **Enter** sends and **Shift+Enter** adds a line. While a reply is being written the circular **Send** arrow changes to a **Stop** square. Click it to cancel. You can keep typing during a reply, but Enter and Send wait until it has finished or been stopped; the box keeps what you typed.
 
 ## Chats and history
 
@@ -13,14 +13,14 @@ Each saved chat has its own JSON file under `Chats/` in your home folder. The fo
 - **Jumping around.** In a longer chat a column of small ticks runs down the right side, one for each message and reply (yours are the longer ones). Hover a tick to see how that message starts, and click it to jump there. If there are more ticks than fit, scroll the wheel over them.
 - **Links within a reply.** When a reply links to one of its own sections, such as a table of contents, clicking the link scrolls to that section.
 - **Search.** The search box matches titles and message text.
-- **Context.** Completed earlier exchanges are sent with your next message. The engine drops the oldest whole exchanges when the context window is full. Interrupted or failed exchanges stay visible but are never sent back. A **Context** counter under the message box shows how full the window is; hover it for exact counts.
+- **Context.** Completed earlier exchanges are sent with your next message. The engine drops the oldest whole exchanges when the context window is full. Interrupted or failed exchanges stay visible but are never sent back. The **Context** ring shows how much of the window is in use as the reply arrives. Hover for token counts. Estimates are marked until the engine reports its counts. The percentage can drop when you send a message. The new prompt leaves out earlier thinking, and the model may trim older exchanges to make room.
 
 ## Under each message
 
 Every message ends with small buttons:
 
 - **Copy** puts the text on the clipboard, markdown included.
-- **Read aloud** plays the message when enabled in **Settings → Speech**.
+- **Read aloud** plays the message when enabled in **Runtimes → Speech**.
 - **Regenerate** (newest reply only) throws that reply away and writes a new one from the same message, with the model that is loaded and the generation settings as they are now. The message box is left alone. It waits while another reply is being written.
 - **Edit** opens a popup (Ctrl+Enter or **Save** applies). Later prompts use the edited text. Editing your message does not write a new reply.
 - **Branch** copies the chat up to and including that exact message, yours or a reply, into a new chat titled `<title> (branch)` and opens it. Branching at your message leaves the reply it got behind. The original is untouched.
@@ -34,7 +34,7 @@ While the model reads the prompt, the status bar shows how many tokens it has pr
 
 ## Think
 
-The **Think** toggle turns on a model's thinking mode. It works only for GGUF models whose chat template supports it, and is greyed out with an explanation otherwise. The reasoning appears above the reply in a rounded, outlined box, open while the model thinks. Click its header at any time to collapse it; a collapsed box that is still thinking shows the last three lines written, wrapped to fit. When the answer starts, a box you have not touched folds to "Thought for N s"; one you opened or closed yourself stays as you left it, and you can click any finished box to open or close it. Reasoning is never sent back to the model on later turns.
+The **Think** toggle turns on a model's thinking mode. It works only for GGUF models whose chat template supports it, and is greyed out with an explanation otherwise. The reasoning starts collapsed above the reply. While the model thinks, the box previews the last three lines. Once the answer starts, only the header remains. Click the header to open or close the box at any time. Your choice stays in effect for that reply. Reasoning is never sent back to the model on later turns.
 
 Some models have several levels (a template that takes `reasoning_effort`, as gpt-oss does). For those, **Think** opens a list with **Low**, **Medium** and **High**, plus **Off** and **Minimal** when the template allows them.
 
@@ -53,15 +53,19 @@ Files stay part of the conversation for later questions. The figure beside a wai
 
 When the loaded chat model accepts speech, choose **+ → Voice memo** to speak to it directly. Wait for the recording timer and speak for up to one minute. Click **Finish recording** to attach the memo or **×** to discard it. Switching chats during recording also discards the unfinished recording.
 
-Play the memo to check it before sending. You can include typed text, an image or a file in the same message. To record again, remove the memo with **×**. Each draft can hold one memo. Dictation can stay off.
+Each recording appears beside your images and files with a waveform and duration. Click play to preview, click again to pause or click **×** on a card to remove it. Choose **+ → Voice memo** again to add another. You can send up to six recordings (32 MiB combined) in one message, with or without text. They go to the model in recording order. Dictation can stay off.
 
 Draft audio stays in memory until you send. Sent recordings go into `Chats/media/` and can be replayed or downloaded from the chat. The model receives the recording with your message. For follow-up questions, the app includes up to 32 MiB of recorded audio, giving the newest memos priority. Models without audio input skip the recordings. The files remain available for playback.
 
 ## Dictation and Read aloud
 
-Open **More → Settings → Speech**. Both features start off. Enable either one and choose a runtime and a model or voice. Each feature remembers its choices separately. You can use speech with any chat model, or while no chat model is loaded.
+Open **More → Runtimes → Speech**. Both features start off. Enable either one and choose a runtime and a model or voice. Each feature remembers its choices separately. You can use speech with any chat model, or while no chat model is loaded.
 
-For dedicated speech on Linux or Windows x86-64, open **More → Runtimes → Speech runtimes**. Download **Whisper** and a model such as **Whisper Base** for dictation, or **Piper** and a voice such as **Lessac** for reading. Then click **Open speech settings** and choose the runtime and model in the corresponding row. Both run on CPU, keep audio in memory and release resources when finished. You can also keep llama.cpp selected for either feature.
+For dedicated speech on Linux or Windows x86-64, open **More → Runtimes → Speech**. Download the shared **Whisper / Moonshine** runtime and a dictation model, or **Piper** and a voice such as **Lessac** for reading. Select the active runtime and model below the downloads, then check **Enable**. The square on the dictation button fills as your microphone picks up sound. Both run on CPU, keep audio in memory and release resources when finished. You can also keep llama.cpp selected for either feature.
+
+For live English dictation, download **Moonshine Streaming Small** from the dictation list. **Tiny** uses less memory and **Medium** may take longer to update. If you already use Whisper, the shared runtime is installed. In **Runtimes → Speech**, turn on **Dictation**, select **Moonshine Streaming** and pick the downloaded model.
+
+Click the microphone and wait for **Live dictation**. Words appear in the message box as you speak. Dimmed words may change. Stop recording to finish recognition and edit the draft. **×** discards the live text and keeps what you typed before starting. Selecting **Whisper** or **llama.cpp** restores transcription after recording. Each option remembers its own model.
 
 If Whisper Base misses words, try **Whisper Small**. It needs more memory and may take longer. **Whisper language** defaults to **Auto-detect**. Choose the language you speak if Whisper guesses incorrectly, especially on short questions. You can switch or delete speech models and voices in **More → My models**.
 

@@ -643,7 +643,8 @@ class ChatActionTests(WindowCase):
         x = lambda widget: widget.mapTo(w, widget.rect().topLeft()).x()
         y = lambda widget: widget.mapTo(w, widget.rect().center()).y()
         self.assertLess(x(w.save_chat_button), x(w.chat_menu_button))
-        self.assertLess(x(w.chat_title), x(w.model_button)); self.assertLess(x(w.model_button), x(w.save_chat_button))
+        self.assertLess(x(w.chat_title), x(w.save_chat_button))
+        self.assertGreater(y(w.model_button), y(w.save_chat_button))
         self.assertLess(abs(y(w.save_chat_button) - y(w.chat_title)), 30); self.assertLess(abs(y(w.chat_menu_button) - y(w.chat_title)), 30)
 
     def test_save_chat_turns_a_temporary_chat_into_a_normal_one(self):

@@ -60,6 +60,9 @@ class DesktopEngineTests(unittest.TestCase):
         one=self.generate(messages); two=self.generate(messages)
         text=lambda events:b''.join(bytes.fromhex(e["bytes"]) for e in events if e["event"]=="delta")
         self.assertEqual(text(one),text(two));self.assertGreater(len(text(one)),0)
+        counts = [e["generated_tokens"] for e in one if e["event"] == "delta"]
+        self.assertEqual(counts, sorted(set(counts)))
+        self.assertEqual(counts[-1], one[-1]["generated_tokens"])
         prompt="<user>\nHi!\n\n<assistant>"
         legacy=subprocess.run([str(BINARY),"generate","--model",str(ROOT/"models/trance1.1_21m.bin"),"--prompt",prompt,
                               "--max-new-tokens","8","--seed","4004","--temperature",".8","--top-k","40","--top-p",".95"],

@@ -20,7 +20,7 @@ import struct
 import uuid
 from pathlib import Path
 
-from .storage import atomic_bytes
+from .storage import atomic_bytes, audio_clips
 
 _SAFE_NAME = re.compile(r"^[0-9a-f]{32}\.[a-z0-9]{1,5}$")
 
@@ -57,8 +57,8 @@ def message_files(message: dict) -> set[str]:
     names = set()
     for item in [*(message.get("images") or []), *(message.get("files") or [])]:
         if isinstance(item, dict) and isinstance(item.get("file"), str): names.add(item["file"])
-    audio = message.get("audio")
-    if isinstance(audio, dict) and isinstance(audio.get("file"), str): names.add(audio["file"])
+    for audio in audio_clips(message):
+        if isinstance(audio.get("file"), str): names.add(audio["file"])
     return names
 
 
@@ -139,6 +139,23 @@ def join_wavs(clips: list[bytes], pause_seconds: float = 0.18) -> bytes:
     fmt = first["fmt"] + (b"\x00" if len(first["fmt"]) & 1 else b"")
     body = b"WAVE" + b"fmt " + struct.pack("<I", len(first["fmt"])) + fmt + b"data" + struct.pack("<I", len(samples)) + samples + (b"\x00" if len(samples) & 1 else b"")
     return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def waveform(data: bytes, bars=29):
+    """Sample peaks from 16-bit microphone PCM once, independent of clip duration."""
+    wav = parse_wav(data)
+    if not wav or wav["bits"] != 16 or wav["format"] != 1: return [0.0] * bars
+    from array import array
+    import sys
+    samples = array("h", wav["data"])
+    if sys.byteorder != "little": samples.byteswap()
+    peaks = []
+    for i in range(bars):
+        start, end = i * len(samples) // bars, (i + 1) * len(samples) // bars
+        block = samples[start:end:max(1, (end - start) // 1024)]
+        peaks.append(max(map(abs, block), default=0))
+    scale = max(1, max(peaks))
+    return [(peak / scale) ** 0.6 for peak in peaks]
 
 
 def clock(seconds: float) -> str:

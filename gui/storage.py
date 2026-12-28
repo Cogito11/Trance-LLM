@@ -103,12 +103,17 @@ def _image_names(message: dict) -> list[str]:
     return [i["file"] for i in message.get("images") or [] if isinstance(i, dict) and isinstance(i.get("file"), str)]
 
 
+def audio_clips(message: dict) -> list[dict]:
+    """Single clips use the original audio record. Multiple memos are ordered."""
+    audio = message.get("audio")
+    clips = audio if isinstance(audio, list) else [audio]
+    return [clip for clip in clips if isinstance(clip, dict)]
+
+
 def memo_names(message: dict) -> list[str]:
     """Only recordings from the user are prompt inputs. Generated speech stays in the player."""
-    audio = message.get("audio")
-    if message.get("role") == "user" and isinstance(audio, dict) and isinstance(audio.get("file"), str):
-        return [audio["file"]]
-    return []
+    if message.get("role") != "user": return []
+    return [clip["file"] for clip in audio_clips(message) if isinstance(clip.get("file"), str)]
 
 
 def has_user_input(message: dict) -> bool:

@@ -68,10 +68,17 @@ class StreamProtocolTests(AppCase):
             response.readline.side_effect = [b"data: " + json.dumps(e).encode() for e in events] + [b""]
             stream = ChatStream("http://localhost/chat", {})
             rec = Recorder(stream, "started_stream", "done", "failed")
+            rec.counts = []
+            stream.token_progress.connect(rec.counts.append)
             rec.progress = []
             stream.prompt_progress.connect(lambda *args: rec.progress.append(args))
             stream.run()
             return rec
+
+    def test_live_token_progress_uses_valid_server_counts(self):
+        events = [{"timings": {"predicted_n": n}} for n in (-1, "bad", 2**32, 24)]
+        rec = self.read_stream(*events, {"choices": [{"finish_reason": "stop"}]})
+        self.assertEqual(rec.counts, [24])
 
     def test_prompt_progress_precedes_generation_and_ignores_invalid_or_late_updates(self):
         def update(n):

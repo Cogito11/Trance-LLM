@@ -193,20 +193,58 @@ class _SectionHeader(QWidget):
         self._chevron.update()
 
 
-class SendStopButton(QPushButton):
-    """One button for both jobs: "Send" with an arrow while idle, "Stop" with a square while a reply is being written.
+class ContextRing(QLabel):
+    """A compact gauge with the full count available by hover and to screen readers."""
+    def __init__(self):
+        super().__init__("Context 0% Used")
+        self.setFixedSize(28, 28)
+        self.fraction = 0
+        self.caption = "0%"
 
-    The arrow and the square are painted in the theme's colors (see `restyle`), after the word.
-    """
-    ICON, GAP = 14, 5                              # the icon is drawn GAP pixels in from the left of its box: that is the space after the word
+    def set_usage(self, used, window, tip):
+        self.fraction = min(1, used / window) if window else 0
+        percent = round(100 * self.fraction)
+        self.caption = "<1%" if used and window and not percent else f"{percent}%"
+        if used and not window:
+            self.caption = "–"
+            self.setText(f"Context {used:,} tokens")
+        else:
+            self.setText(f"Context {self.caption} Used")
+        self.setAccessibleName(self.text())
+        self.setAccessibleDescription(tip)
+        self.setToolTip(tip)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ring = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        painter.setPen(QPen(QColor(C["border_strong"]), 2))
+        painter.drawEllipse(ring)
+        painter.setPen(QPen(QColor(C["accent"]), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawArc(ring, 90 * 16, -round(360 * 16 * self.fraction))
+        font = painter.font()
+        font.setPixelSize(9)
+        if len(self.caption) == 4: font.setStretch(82)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(C["text_muted"]))
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.caption)
+        painter.end()
+
+
+class SendStopButton(QPushButton):
+    """Circular Send and Stop control with a stable hit target."""
+    ICON = 20
     LABELS = {"send": "Send", "stop": "Stop"}
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("primary")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)       # puts the icon after the word, whatever the language
-        self.setIconSize(QSize(self.ICON + self.GAP, self.ICON))
+        self.setFixedSize(self.sizeHint())
+        self.setProperty("roundSend", True)
+        self.setIconSize(QSize(self.ICON, self.ICON))
         self._mode = "send"
         self.set_mode("send")
 
@@ -216,19 +254,12 @@ class SendStopButton(QPushButton):
     def set_mode(self, mode: str):
         assert mode in self.LABELS
         self._mode = mode
-        self.setText(self.LABELS[mode])
         self.setIcon(self._icon(mode))
         self.setAccessibleName("Stop response" if mode == "stop" else "Send message")
         self.setToolTip("Stop the reply that is being written" if mode == "stop" else "Send message (Enter)")
 
     def sizeHint(self) -> QSize:
-        """Both words get the room of the wider one, so the button does not change size when it changes job."""
-        hint, metrics, flags = super().sizeHint(), self.fontMetrics(), Qt.TextFlag.TextShowMnemonic.value      # measured the way the style measures a button's text
-        widest = max(metrics.size(flags, text).width() for text in self.LABELS.values())
-        return QSize(hint.width() - metrics.size(flags, self.text()).width() + widest, hint.height())
-
-    def minimumSizeHint(self) -> QSize:
-        return self.sizeHint()
+        return QSize(36, 36)
 
     def restyle(self):
         """The icon colors come from the palette; redraw them after a theme change."""
@@ -237,14 +268,14 @@ class SendStopButton(QPushButton):
     def _icon(self, mode: str) -> QIcon:
         icon, scale = QIcon(), 2
         for state, color in ((QIcon.Mode.Normal, C["on_accent"]), (QIcon.Mode.Disabled, C["accent_disabled_text"])):
-            pixmap = QPixmap((self.ICON + self.GAP) * scale, self.ICON * scale); pixmap.fill(Qt.GlobalColor.transparent); pixmap.setDevicePixelRatio(scale)
+            pixmap = QPixmap((self.ICON) * scale, self.ICON * scale); pixmap.fill(Qt.GlobalColor.transparent); pixmap.setDevicePixelRatio(scale)
             painter = QPainter(pixmap); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            centre = QPointF(self.GAP + self.ICON / 2, self.ICON / 2)
+            centre = QPointF(self.ICON / 2, self.ICON / 2)
             if mode == "stop":
                 painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(QColor(color))
                 painter.drawRoundedRect(QRectF(centre.x() - 4.5, centre.y() - 4.5, 9, 9), 1.8, 1.8)
             else:
-                draw_line_icon(painter, "arrow", centre, color, size=self.ICON, width=1.9)
+                draw_line_icon(painter, "up", centre, color, size=self.ICON, width=1.9)
             painter.end(); icon.addPixmap(pixmap, state)
         return icon
 
@@ -447,8 +478,9 @@ class ReflowRow(QWidget):
     """
     HYSTERESIS = 24
 
-    def __init__(self, start, end, parent=None, *, spacing: int = 16):
+    def __init__(self, start, end, parent=None, *, spacing: int = 16, allow_elision=False):
         super().__init__(parent)
+        self._allow_elision = allow_elision
         self.start, self.end, self._stacked = QHBoxLayout(), QHBoxLayout(), False
         self.start.setSpacing(spacing); self.end.setSpacing(spacing)
         for widget in start: self.start.addWidget(widget)
@@ -465,7 +497,18 @@ class ReflowRow(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        needed = self.start.sizeHint().width() + self.end.sizeHint().width() + 2 * self.grid.horizontalSpacing()
+        self._reflow()
+
+    def event(self, event):
+        result = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest and self._allow_elision:
+            # The microphone, voice toggle and thinking levels can change without a resize.
+            self._reflow()
+        return result
+
+    def _reflow(self):
+        needed = sum((group.minimumSize() if self._allow_elision else group.sizeHint()).width()
+                     for group in (self.start, self.end)) + 2 * self.grid.horizontalSpacing()
         stacked = self._stacked
         if not stacked and self.width() <= needed: stacked = True
         elif stacked and self.width() > needed + self.HYSTERESIS: stacked = False

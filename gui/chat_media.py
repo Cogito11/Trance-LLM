@@ -11,7 +11,7 @@ from .attachments import MAX_PICTURES, load_picture
 from .backends.router import backend_kind
 from .library import format_size
 from .icons import sidebar_icon
-from .storage import prompt_messages, file_entries, memo_names
+from .storage import prompt_messages, file_entries, memo_names, audio_clips
 from .workspace import PICTURE_SUFFIXES, WorkspaceError
 from .composer import IMAGE_EXTENSIONS
 
@@ -32,6 +32,8 @@ class ChatMediaMixin:
 
     def _voice_key(self) -> str:
         return str(Path(self.active_model).resolve()) if self.active_model else ""
+
+    MAX_MEMOS = 6
 
     def _can_send_memo(self):
         return bool(self.active_model and capabilities.supports_speech(self.abilities, "dictation"))
@@ -180,9 +182,9 @@ class ChatMediaMixin:
         file.setEnabled(bool(self.abilities["text_out"]))
         if self._can_send_memo():
             memo = menu.addAction(sidebar_icon("microphone"), "Voice memo", self.speech.record_memo)
-            if self.pending_memo or self.speech.recording_memo or self.speech.dictating or self.training_active:
+            if len(self.pending_memos) >= self.MAX_MEMOS or self.speech.recording_memo or self.speech.dictating or self.training_active:
                 memo.setEnabled(False)
-                memo.setToolTip("Remove the attached memo first" if self.pending_memo else "Recording is unavailable right now")
+                memo.setToolTip(f"Up to {self.MAX_MEMOS} voice memos per message" if len(self.pending_memos) >= self.MAX_MEMOS else "Recording is unavailable right now")
             else:
                 memo.setToolTip("Record audio for the chat model. Review it before sending.")
         menu.popup(self.attach_button.mapToGlobal(QPoint(0, -menu.sizeHint().height() - 6)))
@@ -202,25 +204,27 @@ class ChatMediaMixin:
         if not info or not info["seconds"]:
             self.statusBar().showMessage("The voice memo was empty. Try recording again.")
             return
-        self.pending_memo = {"data": wav, "seconds": round(info["seconds"], 2)}
-        self._refresh_memo()
+        if len(self.pending_memos) >= self.MAX_MEMOS or sum(len(m["data"]) for m in self.pending_memos) + len(wav) > self.MAX_PROMPT_AUDIO:
+            self.statusBar().showMessage("This message has reached its voice memo limit. Send the current memos first.")
+            return
+        self.pending_memos.append({"data": wav, "seconds": round(info["seconds"], 2), "waveform": media.waveform(wav)})
+        self._refresh_strip()
         self.composer.setFocus()
 
-    def _remove_memo(self):
+    def _save_memos(self):
+        clips = []
+        try:
+            for memo in self.pending_memos:
+                name = media.store(self.chat_dir, memo["data"], "wav")
+                clips.append({"file": name, "seconds": memo["seconds"]})
+        except OSError:
+            for clip in clips:
+                try: (media.media_dir(self.chat_dir) / clip["file"]).unlink(missing_ok=True)
+                except OSError: pass
+            raise
         self.speech.stop_preview()
-        self.pending_memo = None
-        self._refresh_memo()
-
-    def _refresh_memo(self):
-        self.memo_bar.setVisible(bool(self.pending_memo))
-        if self.pending_memo:
-            self.memo_label.setText("Voice memo  ·  " + media.clock(self.pending_memo["seconds"]))
-
-    def _save_memo(self):
-        memo = self.pending_memo
-        name = media.store(self.chat_dir, memo["data"], "wav")
-        self._remove_memo()
-        return {"file": name, "seconds": memo["seconds"]}
+        self.pending_memos = []
+        return clips[0] if len(clips) == 1 else clips
 
     def _attach(self, sources):
         """Add what was chosen, pasted or dropped: pictures for a model that sees, anything else as a text file."""
@@ -265,9 +269,14 @@ class ChatMediaMixin:
         self.composer.setFocus()
 
     def _remove_attachment(self, index):
-        """The strip shows the pictures first, then the files."""
+        """The strip shows pictures, documents and recordings in that order."""
         if 0 <= index < len(self.pending_images): self.pending_images.pop(index)
         elif 0 <= index - len(self.pending_images) < len(self.pending_files): self.pending_files.pop(index - len(self.pending_images))
+        elif 0 <= (memo := index - len(self.pending_images) - len(self.pending_files)) < len(self.pending_memos):
+            self.speech.stop_preview()
+            self.pending_memos.pop(memo)
+            self._refresh_strip()
+            return
         else: return
         self._refresh_strip(); self._collect_media()
 
@@ -277,6 +286,10 @@ class ChatMediaMixin:
     def _refresh_strip(self):
         items = [{"name": i["name"], "thumb": i["thumb"]} for i in self.pending_images]
         items += [{"name": f["name"], "kind": "file", "detail": f"{format_size(f['bytes'])} \u00b7 {documents.tokens(f['chars'])}"} for f in self.pending_files]
+        for index, memo in enumerate(self.pending_memos):
+            name = "Voice memo" if len(self.pending_memos) == 1 else f"Voice memo {index + 1}"
+            items.append({"name": name, "kind": "memo", "index": index, "detail": media.clock(memo["seconds"]),
+                          "waveform": memo["waveform"]})
         self.attachment_strip.set_items(items)
 
     # -- attached files: the copies in the chat's workspace, and what the model is sent
@@ -411,15 +424,18 @@ class ChatMediaMixin:
         message["audio"] = {"file": name, "seconds": round(info.get("seconds", 0.0), 2), "voice": message.get("speech_voice", "")}
         message.pop("audio_pending", None)
 
-    def _save_audio(self, index):
+    def _save_audio(self, index, clip=0):
         """Download: copy a message's audio file to where the person chooses."""
         chat = self.current_chat
         if not chat or not 0 <= index < len(chat["messages"]): return
-        audio = chat["messages"][index].get("audio") or {}
+        clips = audio_clips(chat["messages"][index])
+        if not 0 <= clip < len(clips): return
+        audio = clips[clip]
         source = media.path_of(self.chat_dir, audio.get("file"))
         if source is None: self.statusBar().showMessage("That audio file is no longer on disk"); return
         stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", chat.get("title", "")).strip(" .-") or "speech"
-        path, _ = QFileDialog.getSaveFileName(self, "Save audio", f"{stem[:40]}.wav", "WAV audio (*.wav)")
+        suffix = f"-{clip + 1}" if len(clips) > 1 else ""
+        path, _ = QFileDialog.getSaveFileName(self, "Save audio", f"{stem[:40]}{suffix}.wav", "WAV audio (*.wav)")
         if not path: return
         try: shutil.copyfile(source, path)
         except OSError as error: self.statusBar().showMessage(f"Could not save the audio: {error}"); return

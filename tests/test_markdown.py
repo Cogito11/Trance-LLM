@@ -23,6 +23,17 @@ class MarkdownTests(unittest.TestCase):
         self.assertNotIn("\ue000", html); self.assertNotIn("\ue001", html)      # placeholders never leak into the output
         return html
 
+    def test_nested_blocks_never_leak_internal_markers_or_replace_literal_text(self):
+        markup = "<hr>" * 8 + "<table><tr><td><pre>example</pre></td></tr></table>"
+        for style in ("reply", "thinking"):
+            rendered = markdown._style(markup, style)
+            self.assertNotIn("@@KEEP", rendered)
+            self.assertIn("example", rendered)
+            self.assertIn("copy:", rendered)
+            rendered = to_html("# Heading\n\n@@KEEP0@@", style)
+            self.assertIn("@@KEEP0@@", rendered)
+            self.assertEqual(rendered.count("Heading"), 1)
+
     # ---- callouts
     def test_github_alerts_become_tinted_boxes_in_their_own_colors(self):
         for kind, token, title in (("NOTE", "info", "Note"), ("TIP", "success", "Tip"), ("IMPORTANT", "important", "Important"),

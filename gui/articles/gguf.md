@@ -8,7 +8,7 @@ GGUF files are listed automatically from the home’s `Models/` folder, LM Studi
 
 ## Loading settings
 
-Enable **Open Loading Settings Upon Selection** at the bottom of the model picker to review a GGUF model before loading it. **Load model** remembers the settings for that model. **Cancel** leaves the current model alone. To change a running model, open **Generation → Model** and choose **Apply and reload**. A default model loads automatically at launch with its saved settings.
+Enable **Open Loading Settings Upon Selection** at the bottom of the model picker to review a GGUF model before loading it. **Load model** remembers the settings for that model. **Cancel** leaves the current model alone. To change a running model, use **Model settings** beside **Eject** in the picker, or open **Generation → Model** and choose **Apply and reload**. A default model loads automatically at launch with its saved settings.
 
 - **Context** sets how many tokens the model can work with at once.
 - **GPU layers** starts on **Auto**. Set 0 to keep the model layers on the CPU. Higher numbers move more layers onto the GPU if supported. When the layer count is known the maximum includes the output layer.
@@ -28,6 +28,8 @@ The estimate covers total memory across CPU and GPU. It changes with context and
 - **Check for updates** (top of the llama.cpp runtime card) asks GitHub for the newest numbered release and says whether your runtime is behind. A download older than that shows **Update available**. Update installs the new build beside the old one, checks it, and only then removes the old one; if anything fails the old runtime stays in use.
 - **Download** always installs the latest release, looked up at that moment. If GitHub cannot be reached it installs the build this version of Trance was tested with and tells you.
 - **Also offer the newest builds** switches from numbered releases to the newest development build. These have the latest model support and fixes, and may also have new bugs. Numbered releases are the default.
+
+The recommendation uses the detected GPU and driver. On NVIDIA it favors CUDA 13 on Turing or newer hardware with drivers from the 580 series or later. Older drivers may work best with CUDA 12. On older GPUs such as the MX130, the app prefers Vulkan when a compatible device is available. Vulkan is also an option for AMD and Intel GPUs. Apple silicon uses Metal. Without a supported GPU the app suggests CPU only. These are starting points. Compare reply speeds with the same model and settings to find the best build for your computer.
 
 Choosing a GGUF model while no runtime is installed opens a popup that offers to download the recommended one (with its size) and then loads your model automatically.
 

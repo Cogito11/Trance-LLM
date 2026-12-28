@@ -45,6 +45,14 @@ class ModelManagementMixin:
     def _select_model(self, path):
         if backend_kind(path) != "gguf" or not self.model_picker.loading_settings.isChecked():
             return self._load_model(path)
+        self._show_loading_options(path)
+
+    def _edit_loaded_model(self):
+        if not self._can_eject() or backend_kind(self.active_model) != "gguf": return
+        self.model_picker.dismiss()
+        self._show_loading_options(self.active_model)
+
+    def _show_loading_options(self, path):
         if self._busy or self.training_active: return
         key, info = self._gguf_info(path)
         if not info:
@@ -83,6 +91,7 @@ class ModelManagementMixin:
                 QTimer.singleShot(0, self, self._load_default_model)
         if "compare_a" in vars(self): self._fill_compare_models()
         self._refresh_default_card()
+        self._refresh_speech_card()
         self._active_model_changed()
 
     def _templates_found(self, thoughts):
@@ -95,7 +104,7 @@ class ModelManagementMixin:
         for combo in (self.compare_a,self.compare_b):
             previous = combo.currentData(); combo.blockSignals(True); combo.clear(); combo.addItem("Choose a model…","")
             for info in self.models:
-                if info.get("architecture") == "whisper": continue
+                if info.get("architecture") in capabilities.DICTATION_ENGINES: continue
                 combo.addItem(model_label(info),info["path"])
             index = combo.findData(previous)
             if index < 1 and combo is not self.compare_b and combo.count() > 1: index = 1
@@ -123,10 +132,11 @@ class ModelManagementMixin:
         self._speech_files = {info["path"]: info for info in self.speech_packages.voices()}
         known = {m["path"] for m in self.models}
         # A new download can be ready before the asynchronous GGUF scan completes.
-        for listed, label in self.speech_packages.whisper_files():
+        for listed, package in self.speech_packages.dictation_files():
             path = str(listed.resolve())
             if path not in known:
-                self._speech_files[path] = dict(path=path, listed_path=str(listed), title=label, kind="gguf", architecture="whisper",
+                self._speech_files[path] = dict(path=path, listed_path=str(listed), title=package.label, kind="gguf",
+                                                architecture="moonshine_streaming" if package.engine == "moonshine" else "whisper",
                                                 context_length=0, size_bytes=0)
         for info in [*self.models, *self._speech_files.values()]:
             base = self._model_records.get(info["path"])
@@ -138,8 +148,10 @@ class ModelManagementMixin:
                 entry = {**base, "facts": list(base["facts"])}
                 if info.get("kind") == "piper":
                     entry.update(engine="piper", speech=("read_aloud",))
-                elif info.get("architecture") == "whisper":
-                    entry.update(engine="whisper", speech=("dictation",), summary=["Whisper", "transcribe.cpp"])
+                elif info.get("architecture") in capabilities.DICTATION_ENGINES:
+                    engine = capabilities.DICTATION_ENGINES[info["architecture"]]
+                    label = "Moonshine · Live English" if engine == "moonshine" else "Whisper"
+                    entry.update(engine=engine, speech=("dictation",), summary=[label, "transcribe.cpp"])
                 elif info.get("kind") == "gguf":
                     caps = self.speech.abilities(info)
                     roles = tuple(k for k in ("dictation", "read_aloud") if capabilities.supports_speech(caps, k))
@@ -167,16 +179,16 @@ class ModelManagementMixin:
     def _select_speech_model(self, path, feature):
         info = self._library_info(path)
         if not info or not Path(path).is_file() or info.get("incomplete"): return
-        engine = "whisper" if info.get("architecture") == "whisper" else "piper" if info.get("kind") == "piper" else "llama"
+        engine = "piper" if info.get("kind") == "piper" else capabilities.DICTATION_ENGINES.get(info.get("architecture"), "llama")
         if engine != "llama" and not self.speech_packages.binary(engine):
-            self._show_speech_card(6)
+            self._show_speech_card()
             self.statusBar().showMessage(f"Install {engine.title()} before selecting this model.")
             return
         self.preferences[feature + "_engine"] = engine
         self.speech.configure(model_key(feature, engine), path)
         self._refresh_speech_card()
         self._refresh_library()
-        note = "" if self.preferences.get(feature) else " Enable it in Settings → Speech."
+        note = "" if self.preferences.get(feature) else " Enable it in Runtimes → Speech."
         self.statusBar().showMessage(f"Selected {info['title']} for {feature.replace('_', ' ')}.{note}")
 
     def _models_downloaded(self, paths):
@@ -198,7 +210,7 @@ class ModelManagementMixin:
         entries = []
         missing = self.runtimes.resolve() is None                     # no llama.cpp runtime: GGUF rows say so
         for info in self.models:
-            if info.get("architecture") == "whisper": continue
+            if info.get("architecture") in capabilities.DICTATION_ENGINES: continue
             if info.get("kind") == "gguf":
                 quant = f" {info['quantization']}" if info.get("quantization") else ""
                 context = self._chosen_context(info["path"], info["context_length"], estimate=True)
@@ -243,8 +255,8 @@ class ModelManagementMixin:
         if str(Path(path).resolve()) == self.engine.loaded_model and not reload: return True      # already loaded
         if backend_kind(path) == "gguf":
             _, info = self._gguf_info(path)
-            if info and info.get("architecture") == "whisper":
-                self.statusBar().showMessage(capabilities.WHISPER_NOTICE)
+            if info and info.get("architecture") in capabilities.DICTATION_ENGINES:
+                self.statusBar().showMessage(capabilities.DICTATION_NOTICES[info["architecture"]])
                 return False
             if self.runtimes.resolve() is None:
                 self.statusBar().showMessage(NO_RUNTIME)
@@ -266,13 +278,14 @@ class ModelManagementMixin:
         name = self._model_name(path)
         flavor = next((f for f in self.runtimes.flavors if f.id == self.runtimes.recommended()), None)
         if flavor is None and self.runtimes.flavors: flavor = self.runtimes.flavors[0]
+        self._offered_flavor = flavor.id if flavor else ""
         self.runtime_prompt.offer(name, flavor=flavor.label if flavor else "", size_mb=flavor.approx_mb if flavor else 0)
         if self.runtimes.installing: self.runtime_prompt.set_installing()      # already downloading (started in Settings): just wait for it
         self.runtime_prompt.open()
 
     def _install_runtime_for_model(self):
         self.runtime_prompt.set_installing()
-        self.runtimes.start_install(self.runtimes.recommended())
+        self.runtimes.start_install(self._offered_flavor)
 
     def _close_anyway(self):
         self._close_confirmed = True; self.close()
@@ -280,6 +293,9 @@ class ModelManagementMixin:
     def _runtimes_changed(self):
         self._refresh_model_ui()                                                # the "Needs runtime" tags follow what is installed
         prompt = self.runtime_prompt
+        if (prompt.isVisible() and not prompt.installing and self._runtime_model
+                and self._offered_flavor != self.runtimes.recommended()):
+            self._offer_runtime(self._runtime_model)
         if prompt.installing and not self.runtimes.installing and self.runtimes.resolve() is not None:
             path = self._runtime_model
             prompt.finish()                                                     # installed: close, then load what was picked
@@ -294,16 +310,14 @@ class ModelManagementMixin:
 
     def _refresh_default_card(self):
         if "settings_page" not in vars(self): return
-        self.settings_page.set_models([(m["path"],model_label(m)) for m in self.models if m.get("architecture") != "whisper"],
+        self.settings_page.set_models([(m["path"],model_label(m)) for m in self.models if m.get("architecture") not in capabilities.DICTATION_ENGINES],
                                       self.preferences.get("default_model",""))
 
-        self._refresh_speech_card()
-
     def _refresh_speech_card(self):
-        if "settings_page" not in vars(self): return
-        self.settings_page.speech_card.refresh(self.preferences, [
+        if "runtimes_page" not in vars(self): return
+        self.runtimes_page.speech_card.refresh(self.preferences, [
             (m["path"], model_label(m), self.speech.abilities(m)) for m in self.models if m.get("kind") == "gguf"
-        ], self.speech_packages, self.models)
+        ], self.models)
 
     def _choose_default_model(self):
         """Settings asked to choose the launch default: show the model picker in its "choose a default" form."""
@@ -327,8 +341,8 @@ class ModelManagementMixin:
                 self._save_preferences()
             else: info = model_info(Path(path))
             self.models.append(info); self.refresh_models()
-            if info.get("architecture") == "whisper":
-                self.statusBar().showMessage(capabilities.WHISPER_NOTICE)
+            if info.get("architecture") in capabilities.DICTATION_ENGINES:
+                self.statusBar().showMessage(capabilities.DICTATION_NOTICES[info["architecture"]])
                 return
             if make_default: self._set_default_model(info["path"])      # choosing a file while picking the launch default makes it the default
             if load: self._select_model(info["path"])         # choosing a file in the picker loads it, like choosing from the list
@@ -407,7 +421,7 @@ class ModelManagementMixin:
         if not error:
             if info in self.models: self.models.remove(info)
             if info.get("kind") != "piper": self._forget_added(path, info.get("listed_path"))
-            for key in ("whisper_model", "piper_model", "dictation_model", "read_aloud_model"):
+            for key in ("whisper_model", "moonshine_model", "piper_model", "dictation_model", "read_aloud_model"):
                 if self.preferences.get(key) == path: self.preferences[key] = ""
             package = self.speech_packages.package_for_path(info.get("listed_path") or path)
             if package:

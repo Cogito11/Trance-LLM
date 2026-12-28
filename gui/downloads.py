@@ -93,7 +93,7 @@ class DownloadRow(QFrame):
         """Update the bar and the line under the name. The record's own message is shown for the states without a live rate."""
         record = self.record; state = record["state"]
         if total: self.progress.setValue(int(1000 * done / max(1, total)))
-        if state == "downloading": line = progress_text(done, total, speed)
+        if state == "downloading": line = record.get("message") or progress_text(done, total, speed)
         elif state == "done": line = f"Downloaded  \u00b7  {format_size(record.get('total', 0))}" if record["kind"] == "model" else "Installed."
         else:
             kept = f"{format_size(done)} of {format_size(total)} kept" if done and total and record["kind"] == "model" else ""
@@ -107,6 +107,7 @@ class DownloadsPage(QWidget):
     cancel_requested = Signal(str)         # the id of a running download
     load_requested = Signal(str)           # the path of a downloaded model
     find_requested = Signal()
+    speech_requested = Signal()
     runtimes_requested = Signal()
     changed = Signal()                     # the list changed in a way worth saving (not every progress tick)
 
@@ -215,7 +216,7 @@ class DownloadsPage(QWidget):
                 row = DownloadRow(record)
                 row.resume.connect(self.resume_requested); row.cancel.connect(self.cancel_requested)
                 row.load.connect(lambda r: self.load_requested.emit((r.get("paths") or [""])[0]))
-                row.remove.connect(self.remove); row.runtimes.connect(self.runtimes_requested)
+                row.remove.connect(self.remove); row.runtimes.connect(self.speech_requested if record["id"].startswith("speech:") else self.runtimes_requested)
                 self._rows[record["id"]] = row; self.list_layout.addWidget(row)
         self.empty.setVisible(not self._records)
         self.clear_button.setVisible(any(r["state"] == "done" for r in self._records))

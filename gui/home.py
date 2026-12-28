@@ -75,8 +75,8 @@ def is_home(path: Path) -> bool:
         return False
 
 
-def prepare_home(path: Path, *, create=False, explicit=False):
-    """Initialize a dedicated home, or verify and repair an already selected one."""
+def validate_home(path: Path, *, create=False, explicit=False):
+    """Check the location without creating anything while navigating setup."""
     path = path.resolve()
     if not explicit and not is_home(path):
         if not create:
@@ -89,6 +89,12 @@ def prepare_home(path: Path, *, create=False, explicit=False):
         folder = path / name
         if folder.exists() and not folder.is_dir():
             raise ValueError(f"A file is blocking creation of {folder}.")
+    return path
+
+
+def prepare_home(path: Path, *, create=False, explicit=False):
+    """Initialize a dedicated home, or verify and repair an already selected one."""
+    path = validate_home(path, create=create, explicit=explicit)
     created = []
     try:
         for folder in (path, *(path / name for name in FOLDERS)):
@@ -173,7 +179,7 @@ def relocate_preferences(settings: dict, root: Path):
         return value
 
     for key in ("default_model", "download_dir", "llama_server_path", "dictation_model", "read_aloud_model",
-                "whisper_model", "piper_model"):
+                "whisper_model", "moonshine_model", "piper_model"):
         if key in settings:
             settings[key] = rebase(settings[key])
     for key in ("model_folders", "gguf_paths"):

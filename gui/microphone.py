@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import math
 import sys
 import wave
 
@@ -38,12 +39,21 @@ def input_format(device):
 class Microphone(QObject):
     started = Signal()
     elapsed = Signal(int)
+    level = Signal(float)
     recorded = Signal(bytes)
+    stream_started = Signal(int, int)
+    chunk = Signal(bytes)
     failed = Signal(str)
 
     def __init__(self, parent):
         super().__init__(parent)
         self._source = self._probe = self._buffer = None
+        self._streaming = False
+        self._meter = QTimer(self)
+        self._meter.timeout.connect(self._measure_level)
+        self._chunks = QTimer(self)
+        self._chunks.setInterval(100)
+        self._chunks.timeout.connect(self._flush_pcm)
         self._limit = QTimer(self)
         self._limit.setSingleShot(True)
         self._limit.timeout.connect(self.finish)
@@ -54,7 +64,8 @@ class Microphone(QObject):
         if self._source is not None:
             self.elapsed.emit(self._source.elapsedUSecs() // 1_000_000)
 
-    def start(self):
+    def start(self, *, streaming=False):
+        self._streaming = streaming
         try:
             from PySide6.QtMultimedia import QAudioSource
         except ImportError:
@@ -94,8 +105,43 @@ class Microphone(QObject):
             return
         self._source.stateChanged.connect(self._state_changed)
         self._clock.start(500)
+        self._meter_cursor = 0
+        self._level = 0.
+        self._meter.start(50)
         self._limit.start(MAX_SECONDS * 1000)
+        if self._streaming:
+            self._sent = 0
+            self._frame_bytes = fmt.bytesPerFrame()
+            self._chunks.start()
+            self.stream_started.emit(fmt.sampleRate(), fmt.channelCount())
         self.started.emit()
+
+    def _measure_level(self):
+        # Sample a bounded slice of recent Int16 audio without moving either recording cursor.
+        if self._buffer is None: return
+        data = self._buffer.buffer()
+        end = len(data) & ~1
+        start = max(self._meter_cursor, end - 9600)
+        self._meter_cursor = end
+        samples = memoryview(bytes(data[start:end])).cast("h")
+        rms = math.sqrt(sum(x * x for x in samples) / len(samples)) if samples else 0.
+        db = 20 * math.log10(max(1., rms) / 32768)
+        # Speech spans a wide range. Rise immediately, then decay smoothly between syllables.
+        level = max(self._level * .65, min(1., (db + 54) / 48))
+        self._level = level if level > .015 else 0.
+        self.level.emit(self._level)
+
+    def _flush_pcm(self):
+        if self._buffer is not None:
+            self._send_pcm(self._buffer.buffer())
+
+    def _send_pcm(self, buffer):
+        # Copy just the new, whole PCM frames and leave the recording cursor untouched.
+        end = len(buffer) - len(buffer) % self._frame_bytes
+        if end > self._sent:
+            chunk = bytes(buffer[self._sent:end])
+            self._sent = end
+            self.chunk.emit(chunk)
 
     def _state_changed(self, state):
         from PySide6.QtMultimedia import QtAudio
@@ -110,9 +156,16 @@ class Microphone(QObject):
         if len(samples) < fmt.bytesForDuration(200_000):
             self.failed.emit("The recording was too short. Try speaking for a little longer.")
             return
-        self.recorded.emit(pcm_wav(samples, fmt.sampleRate(), fmt.channelCount()))
+        if self._streaming:
+            self._send_pcm(samples)
+            self.recorded.emit(b"")
+        else:
+            self.recorded.emit(pcm_wav(samples, fmt.sampleRate(), fmt.channelCount()))
 
     def _stop(self):
+        self._meter.stop()
+        self.level.emit(0.)
+        self._chunks.stop()
         self._clock.stop()
         self._limit.stop()
         source, self._source = self._source, None

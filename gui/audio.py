@@ -172,6 +172,16 @@ class AudioPlayback(QObject):
         self._reading.open(QIODevice.OpenModeFlag.ReadOnly)
         self._check_then(self._play_reading)
 
+    def preview_state(self):
+        if self._reading is None or self._player is None: return False, 0.0
+        paused = self._player.playbackState().name == "PausedState"
+        return paused, self._player.position() / max(1, self._player.duration())
+
+    def toggle_preview(self):
+        if self._reading is not None and self._player is not None:
+            if self.preview_state()[0]: self._player.play()
+            else: self._player.pause()
+
     def _play_reading(self):
         if self._reading is None: return
         if not self._ensure():

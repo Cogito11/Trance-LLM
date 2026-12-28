@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from .storage import audio_clips
+
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _HEADING = re.compile(r"^(\s{0,3})(#{1,6})(?=\s|$)")
 
@@ -70,8 +72,7 @@ def chat_markdown(chat: dict) -> str:
         if files: blocks.append("*" + (f"File: {files[0]}" if len(files) == 1 else f"{len(files)} files: " + ", ".join(files)) + "*")
         content = str(message.get("content") or "").strip("\n")
         if content.strip(): blocks.append(_close_fences(_demote_headings(content)))
-        audio = message.get("audio")
-        if isinstance(audio, dict):
+        for audio in audio_clips(message):
             label = "Voice memo" if user else "Spoken reply"
             blocks.append(f"*{label}, {float(audio.get('seconds') or 0):.1f} s of audio" + (f", voice: {audio['voice']}" if audio.get("voice") else "") + "*")
         outcome = "" if user else _outcome(message)

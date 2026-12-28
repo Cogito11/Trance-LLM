@@ -62,7 +62,7 @@ class ModelRow(QFrame):
         self.details = QWidget(); self.details.setStyleSheet("background: transparent;")
         self.details.setVisible(False); box.addWidget(self.details)
         self.details_button.toggled.connect(self._toggle_details)
-        if rec.get("engine") in ("piper", "whisper"):
+        if rec.get("engine") in ("piper", "whisper", "moonshine"):
             feature = rec["speech"][0]
             selected = feature in rec["selected"]
             self.load_button.setText("Selected" if selected else SPEECH_ACTIONS[feature])

@@ -11,12 +11,18 @@ import urllib.request
 from PySide6.QtCore import QObject, QThread, Signal
 
 from . import APP_VERSION
+from .capabilities import DICTATION_ENGINES
 from .runtimes import current_platform, safe_extract
 
 
 def engine_for(preferences, feature):
-    alternate = "whisper" if feature == "dictation" else "piper"
-    return alternate if preferences.get(feature + "_engine") == alternate else "llama"
+    engine = preferences.get(feature + "_engine")
+    allowed = DICTATION_ENGINES.values() if feature == "dictation" else ("piper",)
+    return engine if engine in allowed else "llama"
+
+
+def runtime_for(engine):
+    return "whisper" if engine == "moonshine" else engine
 
 
 def model_key(feature, engine):
@@ -64,7 +70,7 @@ def runtime_packages(platform):
     piper = (File(f"{base}/piper_windows_amd64.zip", 22477236, "f3c58906402b24f3a96d92145f58acba6d86c9b5db896d207f78dc80811efcea")
              if windows else File(f"{base}/piper_linux_x86_64.tar.gz", 26460462, "a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992"))
     return {
-        "whisper": Package("whisper", "transcribe.cpp-0.6.0", "Whisper · transcribe.cpp 0.6.0", (whisper,),
+        "whisper": Package("whisper", "transcribe.cpp-0.6.0", "Whisper / Moonshine · transcribe.cpp 0.6.0", (whisper,),
                            "transcribe.dll" if windows else "libtranscribe.so"),
         "piper": Package("piper", "piper-2023.11.14-2", "Piper · 2023.11.14-2", (piper,), "piper.exe" if windows else "piper"),
     }
@@ -74,6 +80,12 @@ def _whisper(size, revision, length, digest):
     name = f"whisper-{size}"
     url = f"https://huggingface.co/handy-computer/{name}-gguf/resolve/{revision}/{name}-Q4_K_M.gguf"
     return Package("whisper", name, f"Whisper {size.title()} · Q4_K_M", (File(url, length, digest),))
+
+
+def _moonshine(size, revision, length, digest):
+    name = f"moonshine-streaming-{size}"
+    url = f"https://huggingface.co/handy-computer/{name}-gguf/resolve/{revision}/{name}-Q8_0.gguf"
+    return Package("moonshine", name, f"Moonshine Streaming {size.title()} · English · Q8_0", (File(url, length, digest),))
 
 
 def _voice(code, language, size, digest, config_size, config_digest):
@@ -90,6 +102,12 @@ MODELS = (
              "86e1100470df173fa9079f941e33e4d52d11c03923407dd1ec51fd1937d8e609"),
     _whisper("small", "4afdc7942ecf1997f359deae48a63506b062eac4", 171630656,
              "b204d2005a3e5d4fe6153bd61e5e8b32e757ff7b017ac8f61c6f051c2f80e939"),
+    _moonshine("small", "e53f28b0cb90308390c852068b950a1aadd238b0", 198506848,
+               "d03670f69629b649085d0f44a63d97668b4119117cc9611a4e4ad94341713dfc"),
+    _moonshine("tiny", "4125c28c22a76494162094ab3566387cd92fb2f5", 50462816,
+               "930e4622ad3a24158b91406c30c977fa6a26b34cb32d6ac3e57cfb23383a869e"),
+    _moonshine("medium", "56302cde2ae162d1357a833d91775bcd06e91e1b", 295793568,
+               "f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e"),
     _voice("en_US-lessac", "English (US)", 63201294, "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f",
            4885, "efe19c417bed055f2d69908248c6ba650fa135bc868b0e6abb3da181dab690a0"),
     _voice("en_US-ryan", "English (US)", 63221984, "33b53106e049f68a51f014e4fa10bf5a04e0f7d6668692dc05228cc4554c1d71",
@@ -109,6 +127,12 @@ MODELS = (
     _voice("zh_CN-huayan", "Chinese", 63201294, "9929917bf8cabb26fd528ea44d3a6699c11e87317a14765312420be230be0f3d",
            4822, "d521dc45504a8ccc99e325822b35946dd701840bfb07e3dbb31a40929ed6a82b"),
 )
+
+
+STARTER_MODELS = {
+    "whisper": next(m for m in MODELS if m.name == "moonshine-streaming-small"),
+    "piper": next(m for m in MODELS if m.name == "en_US-lessac"),
+}
 
 
 class Installer(QThread):
@@ -161,6 +185,7 @@ class Installer(QThread):
 
 class SpeechPackages(QObject):
     changed = Signal()
+    starter_ready = Signal(object)
     progress = Signal(str, int, int)
     record = Signal(dict)
 
@@ -169,6 +194,8 @@ class SpeechPackages(QObject):
         self.root = root
         self.runtimes = runtime_packages(current_platform())
         self.worker = None
+        self._queue = []
+        self._starters = {}
         self.message = ""
 
     def folder(self, package):
@@ -182,20 +209,20 @@ class SpeechPackages(QObject):
         return all((folder / f.name).is_file() for f in package.files)
 
     def binary(self, engine):
-        package = self.runtimes.get(engine)
+        package = self.runtimes.get(runtime_for(engine))
         if package and self.installed(package): return self.folder(package) / package.binary
         return None
 
-    def whisper_files(self):
+    def dictation_files(self):
         for package in MODELS:
-            if package.engine == "whisper" and self.installed(package):
-                yield self.folder(package) / package.files[0].name, package.label
+            if package.engine in DICTATION_ENGINES.values() and self.installed(package):
+                yield self.folder(package) / package.files[0].name, package
 
     def models(self, engine, discovered):
-        if engine == "whisper":
-            choices = {m["path"]: m.get("title") or Path(m["path"]).stem for m in discovered if m.get("architecture") == "whisper"}
-            for path, label in self.whisper_files():
-                choices[str(path.resolve())] = label
+        if engine in DICTATION_ENGINES.values():
+            choices = {m["path"]: m.get("title") or Path(m["path"]).stem for m in discovered if DICTATION_ENGINES.get(m.get("architecture")) == engine}
+            for path, package in self.dictation_files():
+                if package.engine == engine: choices[str(path.resolve())] = package.label
             return choices
         return {info["path"]: info["title"] for info in self.voices() if not info["incomplete"]}
 
@@ -212,6 +239,33 @@ class SpeechPackages(QObject):
         for item in MODELS:
             if self.folder(item) / item.files[0].name == Path(path): return item
         return None
+
+    def enqueue_runtime(self, package, *, include_model=False):
+        """Queue a runtime and, optionally, its starter. Each file set has its own Downloads row."""
+        if package not in self.runtimes.values(): return
+        if include_model:
+            self._starters[package.engine] = STARTER_MODELS[package.engine]
+        for item in (package, self._starters.get(package.engine)):
+            if not item or self.installed(item) or item in self._queue: continue
+            if self.worker and item == self.worker.package: continue
+            self._queue.append(item)
+            self._record(item, "downloading", "Queued")
+        self._advance()
+
+    def _advance(self):
+        while self._queue and not self.worker:
+            package = self._queue.pop(0)
+            if self.installed(package):
+                self._record(package, "done")
+            elif not package.binary and not self.binary(package.engine):
+                self._record(package, "failed", "Install the speech runtime first.")
+                self._starters.pop(runtime_for(package.engine), None)
+            else:
+                self.start(package)
+        for engine, model in list(self._starters.items()):
+            if self.binary(engine) and self.installed(model):
+                del self._starters[engine]
+                self.starter_ready.emit(model)
 
     def start(self, package):
         if self.worker or self.installed(package): return
@@ -238,10 +292,26 @@ class SpeechPackages(QObject):
         worker.deleteLater()
         self.message = worker.error or f"{worker.package.label} installed."
         self._record(worker.package, "failed" if worker.error else "done", worker.error)
-        self.changed.emit()
+        if worker.error: self._drop_starter(worker.package)
+        self._advance()
+        if not self.worker: self.changed.emit()
 
-    def cancel(self):
-        if self.worker: self.worker.requestInterruption()
+    def _drop_starter(self, package):
+        model = self._starters.pop(runtime_for(package.engine), None)
+        if model in self._queue:
+            self._queue.remove(model)
+            self._record(model, "failed", "Cancelled because the runtime was not installed.")
+
+    def cancel(self, key=None):
+        if self.worker and (key is None or key == self.worker.package.key):
+            self.worker.requestInterruption()
+            self._drop_starter(self.worker.package)
+        for package in self._queue[:]:
+            if package.key == key:
+                self._queue.remove(package)
+                self._record(package, "failed", "Cancelled.")
+                self._drop_starter(package)
+                break
 
     def remove(self, package):
         if self.worker or not package.binary or not self.installed(package): return
@@ -256,6 +326,8 @@ class SpeechPackages(QObject):
         self.changed.emit()
 
     def close(self):
+        self._queue.clear()
+        self._starters.clear()
         if self.worker:
             self.cancel()
             self.worker.wait()

@@ -80,6 +80,7 @@ class ChatStream(QThread):
 
     A model that asks for tools ends with ``done`` carrying ``tool_calls``: a list of {"id", "name", "arguments"}."""
     prompt_progress = Signal(int, int, int)
+    token_progress = Signal(int)
     started_stream = Signal()
     delta = Signal(str)
     thinking = Signal(str)      # the model's reasoning, kept apart from its answer
@@ -108,6 +109,7 @@ class ChatStream(QThread):
         started, tokens, reason, usage_tokens, prompt_tokens, speed = time.monotonic(), 0, "stop", None, None, None
         calls: dict[int, dict] = {}
         timings = {}
+        last_count_at = 0.0
         ended = False
         try:
             self._conn = conn = factory(parts.hostname, parts.port, timeout=self.timeout)
@@ -177,6 +179,10 @@ class ChatStream(QThread):
                     if choice.get("finish_reason"):
                         reason = choice["finish_reason"]
                         ended = True
+                count = stats.get("predicted_n")
+                if type(count) is int and 0 < count < 2**31 and time.monotonic() - last_count_at >= 0.1:
+                    self.token_progress.emit(count)
+                    last_count_at = time.monotonic()
             if self._cancelled.is_set(): reason = "cancelled"
             elif not ended:
                 self.failed.emit("The server disconnected before finishing the reply.")

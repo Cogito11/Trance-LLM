@@ -70,25 +70,25 @@ class VoiceMemoTests(WindowCase):
             self.assertFalse(self.sent)
             w.memo_finish.click()
         self.assertFalse(w.speech.recording_memo)
-        self.assertTrue(w.memo_bar.isVisible())
+        self.assertTrue(w.attachment_strip.isVisible())
         self.assertFalse(w.composer.toPlainText())
         self.assertFalse(self.media_files())
         self.assertFalse(self.sent)
         with patch.object(w.audio, "read_aloud") as preview:
-            w.memo_play.click()
+            w.attachment_strip._buttons[0].click()
             preview.assert_called_once_with(self.wav)
-            self.assertEqual(w.memo_play.toolTip(), "Stop preview")
-            w.memo_play.click()
+            self.assertEqual(w.attachment_strip._buttons[0].toolTip(), "Pause voice memo 1")
+            w.attachment_strip._buttons[0].click()
         user, reply = self.send("")
-        self.assertFalse(w.memo_bar.isVisible())
-        self.assertFalse(w.pending_memo)
+        self.assertFalse(w.attachment_strip.isVisible())
+        self.assertFalse(w.pending_memos)
         self.assertEqual(reply["status"], "complete")
         self.assertEqual(user["audio"]["seconds"], 1)
         stored = media.path_of(self.state, user["audio"]["file"])
         self.assertEqual(stored.read_bytes(), self.wav)
         self.assertEqual(ChatStore(self.state).load()[0][0]["messages"][0], user)
         self.assertIn("Voice memo, 1.0 s", chat_markdown(w.current_chat))
-        self.assertEqual([i for i, _ in w.transcript._players], [0, 1])
+        self.assertEqual([i for i, _ in w.transcript._players], [(0, 0), (1, 0)])
         w._generate_reply(1)
         self.idle()
         self.send("What did I say?")
@@ -115,25 +115,25 @@ class VoiceMemoTests(WindowCase):
             w.speech.record_memo()
             w.speech_cancel.click()
             mic.recorded.emit(self.wav)
-            self.assertIsNone(w.pending_memo)
+            self.assertFalse(w.pending_memos)
             w.speech.record_memo()
             w._new_chat()
             mic.recorded.emit(self.wav)
             self.assertFalse(w.speech.recording_memo)
-            self.assertIsNone(w.pending_memo)
+            self.assertFalse(w.pending_memos)
         first = w.current_chat
         w._attach_memo(self.wav)
         w._new_chat()
-        self.assertIsNone(w.pending_memo)
+        self.assertFalse(w.pending_memos)
         w.current_chat = first
         w._display_chat()
-        self.assertEqual(w.pending_memo["data"], self.wav)
+        self.assertEqual(w.pending_memos[0]["data"], self.wav)
         self.load("plain")
         w._send_chat()
         self.assertFalse(self.sent)
         self.assertIn("hears speech", w.statusBar().currentMessage())
-        w.memo_remove.click()
-        self.assertIsNone(w.pending_memo)
+        w.attachment_strip.removed.emit(0)
+        self.assertFalse(w.pending_memos)
         self.assertFalse(self.media_files())
 
     def test_save_error_missing_audio_and_regeneration(self):
@@ -144,7 +144,7 @@ class VoiceMemoTests(WindowCase):
         with patch("gui.media.store", side_effect=OSError("disk full")):
             w._send_chat()
         self.assertFalse(self.sent)
-        self.assertIsNotNone(w.pending_memo)
+        self.assertTrue(w.pending_memos)
         w._send_chat()
         self.idle()
         self.assertEqual(self.sent[-1][1][0]["content"][-1], {"type": "text", "text": "Describe this sound"})
@@ -176,3 +176,60 @@ class VoiceMemoTests(WindowCase):
         self.assertEqual([p["type"] for p in prompt[-1]["content"]], ["input_audio", "image_url", "text"])
         self.assertEqual(prompt[-1]["content"][-1]["text"], "look")
         self.assertTrue(all("memos" not in turn for turn in prompt))
+
+    def test_inline_waveforms_pause_and_multiple_memos_in_order(self):
+        from test_multimodal_window import pump
+        from array import array
+        w = self.w
+        self.load("audio")
+        w.voice_button.setChecked(False)
+        w._attach_files([str(self._document())])
+        data = pcm_wav(array("h", [0] * 16000 + [2000] * 16000).tobytes(), 16000, 1)
+        w._attach_memo(self.wav)
+        w._attach_memo(data)
+        strip = w.attachment_strip
+        self.assertEqual([item["kind"] for item in strip._items], ["file", "memo", "memo"])
+        self.assertGreater(len(set(strip._items[2]["waveform"])), 1)
+        self.assertEqual(strip._items[2]["detail"], "0:02")
+        self.assertEqual(strip._rect(0).height(), strip._rect(1).height())
+        if w.audio.available:
+            strip._buttons[1].click()
+            self.assertTrue(pump(self.app, lambda: strip._progress > 0, 5))
+            strip._buttons[1].click()
+            self.assertTrue(pump(self.app, lambda: strip._paused, 2))
+            strip._buttons[1].click()
+            self.assertTrue(pump(self.app, lambda: not strip._paused, 2))
+        strip.removed.emit(0)
+        user, reply = self.send("Compare them")
+        self.assertEqual(reply["status"], "complete")
+        self.assertEqual([clip["seconds"] for clip in user["audio"]], [1, 2])
+        self.assertEqual([k for k, _ in w.transcript._players], [(0, 0), (0, 1)])
+        self.assertEqual([base64.b64decode(p["input_audio"]["data"]) for p in self.sent[0][1][0]["content"][:-1]], [self.wav, data])
+        self.assertEqual(chat_markdown(w.current_chat).count("Voice memo,"), 2)
+        saved = self.state / "second.wav"
+        with patch("gui.chat_media.QFileDialog.getSaveFileName", return_value=(str(saved), "")):
+            w.transcript._activate((0, 1), "download")
+        self.assertEqual(saved.read_bytes(), data)
+        self.assertEqual(media.message_files(user), {a["file"] for a in user["audio"]})
+        self.assertEqual(ChatStore(self.state).load()[0][0]["messages"][0], user)
+        w._delete_message(0)
+        self.assertFalse(self.media_files())
+
+    def _document(self):
+        doc = self.pics / "memo.txt"
+        doc.write_text("Hello")
+        return doc
+
+    def test_partial_save_keeps_all_drafts_and_cleans_incomplete_files(self):
+        self.load("audio")
+        w = self.w
+        w._attach_memo(self.wav)
+        w._attach_memo(self.wav)
+        first = media.store(self.state, self.wav, "wav")
+        with patch("gui.media.store", side_effect=[first, OSError("disk full")]):
+            w._send_chat()
+        self.assertEqual(len(w.pending_memos), 2)
+        self.assertFalse(self.sent)
+        self.assertFalse(self.media_files())
+        w.attachment_strip.removed.emit(1)
+        self.assertEqual(len(w.pending_memos), 1)

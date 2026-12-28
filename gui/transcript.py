@@ -16,7 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QTextBrowser, QToolTip
 from . import media
-from .storage import has_user_input
+from .storage import has_user_input, audio_clips
 from .markdown import (
     CODE_BODY_PAD, CODE_HEAD_PAD, COPY_SCHEME, TABLE_PAD, mark_copied, named_targets,
     to_html as to_markdown_html
@@ -111,6 +111,7 @@ class Transcript(QTextBrowser):
     for it, so it scrolls and wraps with the text; `message_action` reports Edit, Branch, Delete, Regenerate and Generate
     response, and Copy is handled here. Without ``actions`` a reply's note is shown as plain text instead (the comparison page does this).
     """
+    save_clip = Signal(int, int)
     message_action = Signal(str, int)              # "edit" / "branch" / "delete" / "regenerate" / "respond", and the index of the message in the list given to render
 
     view_changed = Signal()                    # redrawn, or jumped: what is on screen may be different
@@ -418,7 +419,7 @@ class Transcript(QTextBrowser):
             messages = getattr(self, "_last", ([],))[0]
             try: message = messages[int(url.path())]
             except (ValueError, IndexError): return
-            message["thinking_open"] = not self.thinking_opened(message)      # from what is showing now, so the first click on a block that opened by itself closes it
+            message["thinking_open"] = not self.thinking_opened(message)
             self.restyle()
         elif url.scheme() == "tool":
             messages = getattr(self, "_last", ([],))[0]
@@ -450,11 +451,8 @@ class Transcript(QTextBrowser):
 
     @staticmethod
     def thinking_opened(message: dict) -> bool:
-        """Whether a message's thinking is showing in full. The reader's own choice wins, at any time; until they have made one
-        it is open while the model is still thinking (so they can watch) and folds away once the answer starts."""
-        choice = message.get("thinking_open")
-        if choice is not None: return bool(choice)
-        return message.get("status") == "generating" and not message.get("content")
+        """Start folded and keep an explicit choice through streaming and completion."""
+        return message.get("thinking_open") is True
 
     @staticmethod
     def _preview_lines(thinking: str, font: QFont, width: int, limit: int = THINK_PREVIEW_LINES) -> list[str]:
@@ -634,9 +632,11 @@ class Transcript(QTextBrowser):
                 footer_html = f'<p style="margin-top:6px;margin-bottom:0px;font-size:20px">{FOOTER_MARK}</p>' if footer else ""
                 if footer: order.append(index)
                 audio_html = ""
-                if self._audio is not None and isinstance(m.get("audio"), dict):
+                clips = audio_clips(m) if self._audio is not None else []
+                if clips:
                     audio_html = f'<p style="margin-top:{8 if content.strip() else 0}px;margin-bottom:0px;font-size:{self._player_font_size()}px">{AUDIO_MARK}</p>'
-                    players.append(index)
+                    audio_html *= len(clips)
+                    players.extend((index, n) for n in range(len(clips)))
                 elif not user and self._audio is not None and m.get("audio_pending") and m.get("status") == "generating":
                     audio_html = f'<p style="color:{muted};margin-top:8px;margin-bottom:0px">Generating audio\u2026</p>'
                 elif not user and self._audio is not None and m.get("speech_error"):          # the text was written but could not be spoken: say so where the player would be
@@ -951,18 +951,20 @@ class Transcript(QTextBrowser):
             if cursor.isNull(): break
             self._players.append((index, cursor.selectionStart()))
 
-    def _audio_info(self, index: int):
+    def _audio_info(self, index: int, clip=0):
         """(file, seconds) of a reply's audio; the file is None when it has been removed from disk."""
-        audio = self._message(index).get("audio") or {}
+        clips = audio_clips(self._message(index))
+        if not 0 <= clip < len(clips): return None, 0.0
+        audio = clips[clip]
         path = media.path_of(self._media_state, audio.get("file")) if self._media_state else None
         return (str(path) if path else None), float(audio.get("seconds") or 0)
 
-    def _player_layout(self, index: int, line: QRectF):
+    def _player_layout(self, index: tuple[int, int], line: QRectF):
         """The player's row and its pieces, as (row rectangle, [(name, rectangle, tip, enabled)]). The pieces are the round play
         button, the position bar, the time (not clickable) and the download button."""
-        path, _seconds = self._audio_info(index)
+        path, _seconds = self._audio_info(*index)
         row = QRectF(line.left() - 2, line.center().y() - PLAYER_HEIGHT / 2 + 4, min(PLAYER_WIDTH, max(220.0, line.width() - 4)), PLAYER_HEIGHT - 8)
-        if self._message(index).get("role") == "user":
+        if self._message(index[0]).get("role") == "user":
             row.moveRight(line.right() - 2)
         mid = row.center().y()
         play = QRectF(row.left() + 6, mid - PLAYER_BUTTON / 2, PLAYER_BUTTON, PLAYER_BUTTON)
@@ -998,9 +1000,9 @@ class Transcript(QTextBrowser):
                 if name != "time" and rect.contains(QPointF(point)): return index, name, rect, tip, enabled
         return None
 
-    def _scrub_to(self, index: int, x: float):
+    def _scrub_to(self, index: tuple[int, int], x: float):
         """Move a clip to where the pointer is on its position bar."""
-        path, seconds = self._audio_info(index)
+        path, seconds = self._audio_info(*index)
         for i, _row, parts in self._visible_players() or ():
             if i != index: continue
             track = next(rect for name, rect, _t, _e in parts if name == "seek").adjusted(2, 9, -2, -9)
@@ -1012,7 +1014,7 @@ class Transcript(QTextBrowser):
 
     def _paint_players(self, painter: QPainter):
         for index, row, parts in self._visible_players():
-            path, seconds = self._audio_info(index)
+            path, seconds = self._audio_info(*index)
             active = bool(path) and self._audio.is_current(path)
             length = ((self._audio.duration_ms(path) / 1000.0) or seconds) if active else seconds
             position = self._audio.position_ms(path) / 1000.0 if active else 0.0
@@ -1273,12 +1275,12 @@ class Transcript(QTextBrowser):
                 return True
         return super().viewportEvent(event)
 
-    def _activate(self, index: int, name: str):
+    def _activate(self, index: int | tuple[int, int], name: str):
         if name == "play":
-            path, _seconds = self._audio_info(index)
+            path, _seconds = self._audio_info(*index)
             if path and self._audio is not None: self._audio.toggle(path)
         elif name == "download":
-            self.message_action.emit("save_audio", index)
+            self.save_clip.emit(*index)
         elif name == "copy":
             QGuiApplication.clipboard().setText(str(self._message(index).get("content", "")))
             self._reply_copied = index; self.viewport().update()

@@ -17,6 +17,7 @@ from .runtime import ENGINE
 class EngineClient(QObject):
     delta = Signal(str)
     prompt_progress = Signal(int, int, int)
+    token_progress = Signal(int)
     started = Signal(dict)
     finished = Signal(dict)
     failed = Signal(str)
@@ -106,6 +107,7 @@ class EngineClient(QObject):
         fields = {k: v for k, v in self._pending.items() if k != "model"}
         self._first_token_seconds = None
         self._sent_at = time.monotonic()
+        self._last_count_at = 0.0
         self._send("generate", prompt_progress=1, **fields)
 
     def _read(self):
@@ -153,6 +155,10 @@ class EngineClient(QObject):
                     self._fail("Engine returned invalid streamed bytes")
                     self.process.kill()
                     return
+                count = event.get("generated_tokens")
+                if type(count) is int and 0 < count < 2**31 and time.monotonic() - self._last_count_at >= 0.1:
+                    self.token_progress.emit(count)
+                    self._last_count_at = time.monotonic()
                 if text:
                     self.delta.emit(text)
             elif kind == "done":

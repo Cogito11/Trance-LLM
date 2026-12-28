@@ -74,6 +74,22 @@ class CatalogTests(unittest.TestCase):
             with patch.object(sys, "platform", sys_platform), patch("platform.machine", return_value=machine):
                 self.assertEqual(runtimes.current_platform(), expected)
 
+    def test_recommendation_uses_driver_architecture_and_vulkan_device(self):
+        from gui.hardware import _nvidia_cards
+        linux = FLAVORS[("linux", "x64")]
+        def pick(text, vulkan=True):
+            cards = tuple(_nvidia_cards(text))
+            return recommend(linux, nvidia=bool(cards), cards=cards, vulkan=vulkan)
+        self.assertEqual(pick("RTX 4060, 620.73.04, 8.9, 8188"), "cuda13")
+        self.assertEqual(pick("RTX 2060, 580.95.01, 7.5, 6144"), "cuda13")
+        self.assertEqual(pick("RTX 4060, 570.82, 8.9, 8188"), "cuda12")
+        self.assertEqual(pick("GeForce MX130, 580.95, 5.0, 2048"), "vulkan")
+        self.assertEqual(pick("GeForce MX130, 570.82, 2048"), "vulkan")
+        self.assertEqual(pick("GeForce MX130, 570.82, 5.0, 2048", False), "cuda12")
+        self.assertEqual(pick("GTX 1060, 510.75, 6.1, 6144", False), "cpu")
+        self.assertEqual(pick("No devices were found", False), "cpu")
+        self.assertEqual(pick(""), "vulkan")
+
     def test_recommendation_prefers_the_best_available_flavor(self):
         linux = FLAVORS[("linux", "x64")]
         self.assertEqual(recommend(linux, nvidia=True, vulkan=True), "cuda12")

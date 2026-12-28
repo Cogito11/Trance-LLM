@@ -71,7 +71,7 @@ class ChatSpeechTests(WindowCase):
         super().setUp()
         w = self.w
         self.assertTrue(pump(self.app, lambda: not w._initial_discovery))
-        self.card = w.settings_page.speech_card
+        self.card = w.runtimes_page.speech_card
         w.current_chat["messages"] = [{"role": "user", "content": "Hello"},
                                      {"role": "assistant", "content": "The **sky** is blue.", "status": "complete"}]
         w._display_chat()
@@ -123,7 +123,20 @@ class ChatSpeechTests(WindowCase):
             mic.finish()
             self.assertEqual(media.wav_info(recorded.pop())["seconds"], 0.5)
             mic._open()
+            levels = []
+            mic.level.connect(levels.append)
+            mic._measure_level()
+            self.assertEqual(levels[-1], 0)
+            samples = b"\x00\x80" * 800
+            mic._buffer.write(samples)
+            mic._measure_level()
+            self.assertEqual(levels[-1], 1)
+            mic._measure_level()
+            self.assertTrue(0 < levels[-1] < 1)
+            self.assertEqual(mic._buffer.pos(), 16000 + len(samples))
             mic.cancel()
+            self.assertEqual(levels[-1], 0)
+            self.assertFalse(mic._meter.isActive())
             self.assertEqual(stream.stop.call_count, 2)
             self.assertFalse(mic._limit.isActive())
             self.assertFalse(recorded or errors)
@@ -158,10 +171,13 @@ class ChatSpeechTests(WindowCase):
         w.composer.setPlainText("Already typed")
         w.mic_button.click()
         self.assertTrue(w.speech.dictating)
+        self.mic.level.emit(.75)
+        self.assertEqual(w.mic_button._level, .75)
         w._send_chat()
         self.assertFalse(self.sent)
         w.mic_button.click()
         self.assertTrue(pump(self.app, lambda: not w.speech.dictating))
+        self.assertEqual(w.mic_button._level, 0.)
         self.assertEqual(w.composer.toPlainText(), "Already typed The sky is blue.", w.statusBar().currentMessage())
         self.assertEqual(w.active_model, self.paths["plain"])
         self.assertFalse(self.sent)
@@ -362,7 +378,7 @@ class ChatSpeechTests(WindowCase):
         w = self.w
         self.card.checks["dictation"].click()
         w.mic_button.click()
-        self.assertIn("Settings", w.statusBar().currentMessage())
+        self.assertIn("Runtimes", w.statusBar().currentMessage())
         # An older setting can still point to an unsupported model. Hide it and refuse capture.
         w.preferences["dictation_model"] = self.paths["plain"]
         w._refresh_speech_card()

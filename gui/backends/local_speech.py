@@ -39,6 +39,7 @@ def piper_config(voice):
 
 
 class LocalSpeech(QObject):
+    partial = Signal(str, str)
     audio = Signal(dict)
     finished = Signal(dict)
     failed = Signal(str)
@@ -46,6 +47,7 @@ class LocalSpeech(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.process = None
+        self.streaming = False
         self._buffer = bytearray()
 
     def transcribe(self, library, model, wav, language=""):
@@ -54,6 +56,18 @@ class LocalSpeech(QObject):
         if isinstance(language, str) and language.isascii() and language.isalpha() and len(language) in (2, 3):
             args += ["--whisper-language", language]
         self._start(sys.executable, args, wav, 0)
+
+    def start_stream(self, library, model, rate, channels):
+        args = [] if FROZEN else ["-m", "gui"]
+        args += ["--whisper-worker", str(library), str(model), "--live-pcm", str(rate), str(channels)]
+        self._start(sys.executable, args, None, 0)
+
+    def feed(self, chunk):
+        if self.streaming and self.process.write(chunk) != len(chunk):
+            self._fail("Could not send microphone audio to Moonshine.")
+
+    def finish_stream(self):
+        if self.streaming: self.process.closeWriteChannel()
 
     def speak(self, executable, voice, text):
         # Piper writes one complete RIFF stream per input line. Use a single
@@ -82,14 +96,30 @@ class LocalSpeech(QObject):
         proc.readyReadStandardOutput.connect(self._read)
         proc.finished.connect(self._done)
         proc.errorOccurred.connect(self._error)
+        self.streaming = data is None
+        self._final = ""
         proc.start(str(program), args)
-        proc.write(data)
-        proc.closeWriteChannel()
+        if not self.streaming:
+            proc.write(data)
+            proc.closeWriteChannel()
 
     def _read(self):
         proc = self.sender()
         if proc is not self.process: return
         self._buffer.extend(bytes(proc.readAllStandardOutput()))
+        if self.streaming:
+            while b"\n" in self._buffer:
+                line, _, self._buffer = self._buffer.partition(b"\n")
+                try:
+                    text, stable, final = json.loads(line)
+                    if not isinstance(text, str) or not isinstance(stable, str): raise ValueError
+                except (TypeError, ValueError):
+                    self._fail("Moonshine returned an invalid transcript.")
+                    return
+                if final: self._final = text.strip()
+                else: self.partial.emit(text, stable)
+                if self.process is not proc: return
+            return
         while self._total and len(self._buffer) >= 12:
             length = int.from_bytes(self._buffer[4:8], "little") + 8
             if self._buffer[:4] != b"RIFF" or not 44 <= length <= 64 << 20:
@@ -120,7 +150,7 @@ class LocalSpeech(QObject):
                 self._fail("Piper did not finish the audio.")
                 return
         else:
-            result["text"] = self._buffer.decode("utf-8", "replace").strip()
+            result["text"] = self._final if self.streaming else self._buffer.decode("utf-8", "replace").strip()
             if not result["text"]:
                 self._fail("No speech was recognized. Try recording again.")
                 return
@@ -137,6 +167,7 @@ class LocalSpeech(QObject):
 
     def cancel(self):
         proc, self.process = self.process, None
+        self.streaming = False
         self._buffer.clear()
         if proc is None: return
         if proc.state() == QProcess.ProcessState.NotRunning:

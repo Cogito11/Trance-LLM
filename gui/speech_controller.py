@@ -23,6 +23,7 @@ class SpeechController(QObject):
     def __init__(self, window):
         super().__init__(window)
         self.window = window
+        window.speech_packages.starter_ready.connect(self._use_starter)
         self.backend = LlamaServerBackend(lambda: window.runtimes.resolve(), self)
         self._reported = {}
         window.engine.loaded.connect(self._remember_capabilities)
@@ -34,6 +35,7 @@ class SpeechController(QObject):
         self.backend.state_changed.connect(self._progress)
         self.local = LocalSpeech(self)
         self.local.audio.connect(self._play)
+        self.local.partial.connect(window.composer.update_dictation)
         self.local.finished.connect(self._finished)
         self.local.failed.connect(self._failed)
         self._program = None
@@ -42,8 +44,11 @@ class SpeechController(QObject):
         self.idle.setInterval(120_000)
         self.idle.timeout.connect(self._unload)
         self.mic = Microphone(self)
+        self.mic.stream_started.connect(self._start_live)
+        self.mic.chunk.connect(self.local.feed)
         self.mic.started.connect(self._recording)
         self.mic.elapsed.connect(self._recording_time)
+        self.mic.level.connect(self._input_level)
         self.mic.failed.connect(self._failed)
         self.mic.recorded.connect(self._recorded)
         window.audio.reading_ended.connect(self._ended)
@@ -55,7 +60,9 @@ class SpeechController(QObject):
         self._generation_status = ""
         window.mic_button.clicked.connect(self.dictate)
         window.memo_finish.clicked.connect(lambda: self.mic.finish())
-        window.memo_play.clicked.connect(self.preview_memo)
+        self._preview = -1
+        window.attachment_strip.preview.connect(self.preview_memo)
+        window.audio.changed.connect(self._preview_changed)
         window.speech_cancel.clicked.connect(self.cancel)
         self.model = ""
         self._phase = ""
@@ -100,6 +107,19 @@ class SpeechController(QObject):
         if known and known[0] and known[0] == self._signature(info): return known[1]
         return self.window._abilities_of(info)
 
+    def _use_starter(self, model):
+        """Prepare new homes without enabling speech or replacing a previous choice."""
+        w = self.window
+        feature = "read_aloud" if model.engine == "piper" else "dictation"
+        engine_key = feature + "_engine"
+        if w.preferences.get(feature) or engine_key in w.preferences or w.preferences.get(feature + "_model"):
+            return
+        path = w.speech_packages.folder(model) / model.files[0].name
+        w.preferences[engine_key] = model.engine
+        w.preferences[model_key(feature, model.engine)] = str(path.resolve())
+        w._save_preferences()
+        w._refresh_speech_card()
+
     def configure(self, key, value):
         self.release()
         self.window.preferences[key] = value
@@ -117,11 +137,8 @@ class SpeechController(QObject):
         w.mic_button.setAccessibleName(tip)
         w.transcript.set_read_aloud(w.preferences.get("read_aloud") is True, self._reading)
         previewing = self._phase == "memo_preview"
-        w.memo_play.set_kind("stop" if previewing else "play")
-        tip = "Stop preview" if previewing else "Play voice memo"
-        w.memo_play.setToolTip(tip)
-        w.memo_play.setAccessibleName(tip)
-        w.memo_play.setEnabled(not self.dictating)
+        if previewing: self._preview_changed()
+        else: w.attachment_strip.set_preview(-1, enabled=not (self.dictating or self.recording_memo))
         w.memo_finish.setVisible(self._phase == "memo_recording")
         w.speech_status.setVisible(bool(self._phase) and not previewing)
         w.speech_cancel.setVisible(bool(self._phase) and not previewing)
@@ -129,7 +146,12 @@ class SpeechController(QObject):
         w.speech_cancel.setAccessibleName(cancel)
         w.speech_cancel.setToolTip(cancel)
 
+    def _input_level(self, level):
+        if self._phase == "recording":
+            self.window.mic_button.set_level(level)
+
     def _set_phase(self, phase, text=""):
+        if phase != "recording": self.window.mic_button.set_level(0.)
         self._phase = phase
         self.window.speech_status.setText(text)
         self.refresh()
@@ -156,10 +178,10 @@ class SpeechController(QObject):
         if engine != "llama":
             binary = w.speech_packages.binary(engine)
             if not binary:
-                w.statusBar().showMessage(f"Install {engine.title()} in More → Runtimes.")
+                w.statusBar().showMessage(f"Install {engine.title()} in More → Runtimes → Speech.")
                 return False
             if not isinstance(path, str) or path not in w.speech_packages.models(engine, w.models) or not Path(path).is_file():
-                w.statusBar().showMessage(f"Choose a downloaded {engine.title()} model in Settings → Speech.")
+                w.statusBar().showMessage(f"Choose a downloaded {engine.title()} model in Runtimes → Speech.")
                 return False
             self._unload()
             w.audio.stop()
@@ -168,11 +190,11 @@ class SpeechController(QObject):
         info = next((m for m in w.models if m.get("kind") == "gguf" and m["path"] == path), None)
         if not info or not Path(path).is_file():
             name = "dictation" if key == "dictation" else "read aloud"
-            w.statusBar().showMessage(f"Choose a downloaded {name} model in Settings → Speech.")
+            w.statusBar().showMessage(f"Choose a downloaded {name} model in Runtimes → Speech.")
             return False
         if not capabilities.supports_speech(self.abilities(info), key):
-            w.statusBar().showMessage(capabilities.WHISPER_NOTICE if info.get("architecture") == "whisper"
-                                      else "Choose a compatible model in Settings → Speech.")
+            w.statusBar().showMessage(capabilities.DICTATION_NOTICES[info["architecture"]] if info.get("architecture") in capabilities.DICTATION_ENGINES
+                                      else "Choose a compatible model in Runtimes → Speech.")
             return False
         if w.runtimes.resolve() is None:
             w.statusBar().showMessage(NO_RUNTIME)
@@ -199,11 +221,19 @@ class SpeechController(QObject):
             self.cancel()
         elif self._prepare("dictation"):
             self._set_phase("opening", "Opening microphone…")
-            self.mic.start()
+            if engine_for(self.window.preferences, "dictation") == "moonshine":
+                self.window.composer.begin_dictation()
+                self.mic.start(streaming=True)
+            else:
+                self.mic.start()
+
+    def _start_live(self, rate, channels):
+        if self._phase == "opening" and self.window.composer.live_dictation:
+            self.local.start_stream(self._program, self.model, rate, channels)
 
     def record_memo(self):
         w = self.window
-        if (w.training_active or self.dictating or self.recording_memo or w.pending_memo
+        if (w.training_active or self.dictating or self.recording_memo or len(w.pending_memos) >= w.MAX_MEMOS
                 or not w._can_send_memo()): return
         self.cancel()
         if self.backend.busy:
@@ -213,14 +243,20 @@ class SpeechController(QObject):
         self._set_phase("memo_opening", "Opening microphone…")
         self.mic.start()
 
-    def preview_memo(self):
+    def _preview_changed(self):
         if self._phase == "memo_preview":
-            self.stop_preview()
+            self.window.attachment_strip.set_preview(self._preview, *self.window.audio.preview_state())
+
+    def preview_memo(self, index):
+        w = self.window
+        if self.dictating or self.recording_memo or not 0 <= index < len(w.pending_memos): return
+        if self._phase == "memo_preview" and self._preview == index:
+            w.audio.toggle_preview()
             return
-        if not self.window.pending_memo or self.dictating or self.recording_memo: return
         self.cancel()
+        self._preview = index
         self._set_phase("memo_preview")
-        self.window.audio.read_aloud(self.window.pending_memo["data"])
+        w.audio.read_aloud(w.pending_memos[index]["data"])
 
     def stop_preview(self):
         if self._phase == "memo_preview": self.cancel()
@@ -232,6 +268,9 @@ class SpeechController(QObject):
 
     def _recording_time(self, seconds):
         elapsed = f"{clock(seconds)} / {clock(MAX_SECONDS)}"
+        if self.window.composer.live_dictation:
+            self.window.speech_status.setText(f"Live dictation  ·  {elapsed}  ·  Stop to edit")
+            return
         self.window.speech_status.setText(f"Recording voice memo  ·  {elapsed}" if self.recording_memo else
                                           f"Recording  {elapsed}  ·  Click the square to transcribe")
 
@@ -241,6 +280,10 @@ class SpeechController(QObject):
             self.window._attach_memo(wav)
             return
         if self._phase != "recording": return
+        if self.window.composer.live_dictation:
+            self._set_phase("transcribing", "Finishing live dictation…")
+            self.local.finish_stream()
+            return
         self._input = wav
         self._set_phase("transcribing", "Loading dictation model…")
         self._load()
@@ -282,12 +325,12 @@ class SpeechController(QObject):
         try:
             if self._phase == "transcribing":
                 if not capabilities.supports_speech(caps, "dictation"):
-                    raise ValueError("This model cannot transcribe audio. Check its mmproj file or choose another model in Settings → Speech.")
+                    raise ValueError("This model cannot transcribe audio. Check its mmproj file or choose another model in Runtimes → Speech.")
                 self.window.speech_status.setText("Transcribing on CPU…" if self.backend.cpu_only else "Transcribing…")
                 self.backend.transcribe(self._input)
             elif self._phase == "reading":
                 if not capabilities.supports_speech(caps, "read_aloud"):
-                    raise ValueError("This model cannot speak. Check its mmproj file or choose another model in Settings → Speech.")
+                    raise ValueError("This model cannot speak. Check its mmproj file or choose another model in Runtimes → Speech.")
                 settings = self.window._model_sampling.get(self.model, {})
                 voice = settings.get("voice")
                 if voice not in caps["voices"]: voice = next(iter(caps["voices"]), "")
@@ -332,7 +375,9 @@ class SpeechController(QObject):
 
     def _finished(self, result):
         if self.recording_memo or self._phase == "memo_preview": return
-        if self._phase == "transcribing" and result.get("text"):
+        if self.window.composer.live_dictation:
+            if self._phase == "transcribing": self.window.composer.end_dictation(result.get("text", ""))
+        elif self._phase == "transcribing" and result.get("text"):
             composer = self.window.composer
             cursor = composer.textCursor()
             cursor.movePosition(QTextCursor.MoveOperation.End)
@@ -358,6 +403,10 @@ class SpeechController(QObject):
         if playing: self.window.audio.stop()
 
     def _reset(self, error=""):
+        if self.window.composer.live_dictation:
+            self.window.composer.end_dictation()
+            self.mic.cancel()
+            self.local.cancel()
         self._next_clip.stop()
         self._clips.clear()
         self._generation_status = ""

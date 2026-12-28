@@ -4,10 +4,10 @@ from __future__ import annotations
 import math
 from pathlib import Path
 from PySide6.QtCore import QEvent, Qt, Signal, QPointF, QRectF
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QPlainTextEdit, QToolTip, QWidget
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QTextCursor
+from PySide6.QtWidgets import QPlainTextEdit, QTextEdit, QToolTip, QWidget
 from .theme import COLORS as C
-from .icons import draw_line_icon
+from .icons import draw_line_icon, LineIconButton
 
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
@@ -28,17 +28,22 @@ def rounded_thumbnail(image: QImage, height: int, radius: int = 10, max_width: i
 
 class AttachmentStrip(QWidget):
     """What is attached to the message being written: rounded thumbnails for pictures and a small card for each text
-    file, above the box, each with a close button. They wrap onto further rows when the box is narrow.
+    file or voice memo, above the box, each with a close button. They wrap onto further rows when the box is narrow.
 
     Hidden while there is nothing. ``set_items`` takes dicts with ``name`` and either a ``thumb`` QImage, or
-    ``kind="file"`` and a ``detail`` line; ``removed`` reports the position of the one whose button was pressed.
+    file or memo details. A memo includes its index and waveform. The ``removed`` signal reports the position of the one whose button was pressed.
     """
     removed = Signal(int)
+    preview = Signal(int)
     GAP, CLOSE, FILE_WIDTH = 8, 18, 180
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._items: list[dict] = []
+        self._buttons = {}
+        self._playing, self._progress = -1, 0.0
+        self._paused = False
+        self._preview_enabled = True
         self._hover = -1
         self._rects: list[QRectF] = []
         self.setFixedHeight(THUMB + 8); self.setMouseTracking(True); self.setVisible(False)
@@ -51,15 +56,44 @@ class AttachmentStrip(QWidget):
         return rounded_thumbnail(cover.copy((cover.width() - THUMB) // 2, (cover.height() - THUMB) // 2, THUMB, THUMB), THUMB, 9)
 
     def set_items(self, items: list[dict]):
+        for button in self._buttons.values():
+            button.hide()
+            button.deleteLater()
+        self._buttons.clear()
+        for item in items:
+            if item.get("kind") == "memo":
+                n = item["index"]
+                button = self._buttons[n] = LineIconButton("play", 30, self, circle=True)
+                button.clicked.connect(lambda _, i=n: self.preview.emit(i))
+                button.show()
+        self._sync_buttons()
         self._items = [{**item, "tile": self._tile(item.get("thumb"))} for item in items]       # cut once here, not on every repaint
         self._hover = -1
         self.setVisible(bool(items)); self._arrange(); self.update()
 
+    def set_preview(self, index, paused=False, progress=0.0, enabled=True):
+        changed = (self._playing, self._paused, self._preview_enabled) != (index, paused, enabled)
+        self._playing, self._paused, self._preview_enabled = index, paused, enabled
+        self._progress = progress
+        if changed: self._sync_buttons()
+        if changed or index >= 0: self.update()
+
+    def _sync_buttons(self):
+        for index, button in self._buttons.items():
+            active = index == self._playing
+            pause = active and not self._paused
+            button.set_kind("pause" if pause else "play")
+            action = "Pause" if pause else "Resume" if active else "Play"
+            button.setToolTip(f"{action} voice memo {index + 1}")
+            button.setAccessibleName(button.toolTip())
+            button.setEnabled(self._preview_enabled)
+
     def _arrange(self):
         x, y, rects = 2, 6, []
         for item in self._items:
-            width = self.FILE_WIDTH if item.get("kind") == "file" else THUMB
+            width = self.FILE_WIDTH if item.get("kind") in ("file", "memo") else THUMB
             if rects and x + width + 6 > self.width(): x, y = 2, y + THUMB + self.GAP
+            if item.get("kind") == "memo": self._buttons[item["index"]].move(x + 9, y + 13)
             rects.append(QRectF(x, y, width, THUMB)); x += width + self.GAP
         self._rects = rects
         self.setFixedHeight(y + THUMB + 2)
@@ -98,11 +132,34 @@ class AttachmentStrip(QWidget):
         painter.drawText(QRectF(left, rect.top() + 29, width, 17), Qt.AlignmentFlag.AlignVCenter,
                          painter.fontMetrics().elidedText(str(item.get("detail", "")), Qt.TextElideMode.ElideRight, int(width) + 8))
 
+    def _paint_memo(self, painter, rect, item):
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(C["control"]))
+        painter.drawRoundedRect(rect, 9, 9)
+        bars = item["waveform"]
+        left = rect.left() + 48
+        for n, amplitude in enumerate(bars):
+            played = item["index"] == self._playing and n < self._progress * len(bars)
+            painter.setBrush(QColor(C["accent"] if played else C["text_subtle"]))
+            height = 2 + amplitude * 19
+            painter.drawRoundedRect(QRectF(left + n * 4, rect.top() + 18 - height / 2, 2.5, height), 1, 1)
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        painter.setFont(font)
+        label = QRectF(left, rect.top() + 30, rect.width() - 61, 20)
+        painter.setPen(QColor(C["text"]))
+        painter.drawText(label, Qt.AlignmentFlag.AlignVCenter, item["name"])
+        painter.setPen(QColor(C["text_muted"]))
+        painter.drawText(label, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, item["detail"])
+        painter.restore()
+
     def paintEvent(self, event):
         painter = QPainter(self); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         for i, item in enumerate(self._items):
             rect = self._rect(i)
             if item.get("kind") == "file": self._paint_file(painter, rect, item)
+            elif item.get("kind") == "memo": self._paint_memo(painter, rect, item)
             elif item.get("tile") is not None: painter.drawImage(rect.topLeft(), item["tile"])
             painter.setPen(QPen(QColor(C["border_strong"]), 1)); painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 9, 9)
@@ -137,12 +194,58 @@ class Composer(QPlainTextEdit):
 
     def __init__(self, parent=None, *, auto_size=False):
         super().__init__(parent)
+        self._live_start = None
         self._auto_size = auto_size
         self._sizing = False
         if auto_size:
             self.textChanged.connect(self._fit_content)
             self.document().documentLayout().documentSizeChanged.connect(self._fit_content)
             self._fit_content()
+
+    @property
+    def live_dictation(self):
+        return self._live_start is not None
+
+    def begin_dictation(self):
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self._live_start = cursor.position()
+        self._prefix = "" if cursor.atBlockStart() or cursor.block().text()[-1:].isspace() else " "
+        self._live_edited = False
+        self.setReadOnly(True)
+
+    def update_dictation(self, text, stable):
+        """Replace only this recording's suffix. Qt positions count UTF-16 units."""
+        if not self.live_dictation: return
+        cursor = self.textCursor()
+        cursor.setPosition(self._live_start)
+        cursor.movePosition(QTextCursor.MoveOperation.End, QTextCursor.MoveMode.KeepAnchor)
+        if self._live_edited: cursor.joinPreviousEditBlock()
+        else: cursor.beginEditBlock()
+        if text:
+            cursor.insertText(self._prefix + text)
+            self._live_edited = True
+        else:
+            cursor.removeSelectedText()
+        cursor.endEditBlock()
+        self.setTextCursor(cursor)
+        selections = []
+        if len(stable) < len(text):
+            start = self._live_start + len((self._prefix + stable).encode("utf-16-le")) // 2
+            cursor.setPosition(start, QTextCursor.MoveMode.KeepAnchor)
+            tentative = QTextEdit.ExtraSelection()
+            tentative.cursor = cursor
+            tentative.format.setForeground(QColor(C["text_muted"]))
+            selections.append(tentative)
+        self.setExtraSelections(selections)
+        self.ensureCursorVisible()
+
+    def end_dictation(self, text=""):
+        if not self.live_dictation: return
+        self.update_dictation(text, text)
+        self._live_start = None
+        self.setReadOnly(False)
+        if text: self.setFocus()
 
     def _fit_content(self):
         if not self._auto_size or self._sizing: return

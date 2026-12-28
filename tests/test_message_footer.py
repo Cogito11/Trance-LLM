@@ -93,10 +93,10 @@ class FooterCase(unittest.TestCase):
 
 
 class SendStopButtonTests(FooterCase):
-    def test_one_button_says_send_with_an_arrow_until_a_reply_is_being_written(self):
+    def test_one_button_shows_an_arrow_until_a_reply_is_being_written(self):
         w = self.window()
         button = w.send_button
-        self.assertEqual((button.mode(), button.text()), ("send", "Send"))
+        self.assertEqual((button.mode(), button.text()), ("send", ""))
         self.assertFalse(button.icon().isNull()); self.assertEqual(button.accessibleName(), "Send message")
         self.assertFalse(hasattr(w, "stop_button"), "Stop is no longer a button of its own")
 
@@ -105,12 +105,12 @@ class SendStopButtonTests(FooterCase):
         send_icon = button.icon().pixmap(button.iconSize()).toImage()
         width = button.width()
         self.busy(w); self.settle()
-        self.assertEqual((button.mode(), button.text()), ("stop", "Stop"))
+        self.assertEqual((button.mode(), button.text()), ("stop", ""))
         self.assertTrue(button.isEnabled()); self.assertEqual(button.accessibleName(), "Stop response")
         self.assertNotEqual(button.icon().pixmap(button.iconSize()).toImage(), send_icon, "a different icon: the square")
         self.assertEqual(button.width(), width, "it does not change size when it changes job")
         self.busy(w, False); self.settle()
-        self.assertEqual((button.mode(), button.text()), ("send", "Send")); self.assertTrue(button.isEnabled())
+        self.assertEqual((button.mode(), button.text()), ("send", "")); self.assertTrue(button.isEnabled())
 
     def test_stop_stops_and_send_sends(self):
         w = self.window()

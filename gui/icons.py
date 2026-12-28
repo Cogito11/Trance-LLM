@@ -35,6 +35,8 @@ def line_icon(kind: str) -> QPainterPath:
         circle = QRectF(2.5, 2.5, 11, 11)
         p.arcMoveTo(circle, 40); p.arcTo(circle, 40, 285)
         p.moveTo(10.2, 0.9); p.lineTo(12.6, 3.7); p.lineTo(9.1, 4.7)                     # the arrowhead, at the end of the arc's start
+    elif kind == "up":
+        p.moveTo(8, 13); p.lineTo(8, 2.5); p.moveTo(3.5, 7); p.lineTo(8, 2.5); p.lineTo(12.5, 7)
     elif kind == "arrow":                                                                # points right
         p.moveTo(2.5, 8); p.lineTo(13, 8); p.moveTo(8.6, 3.6); p.lineTo(13, 8); p.lineTo(8.6, 12.4)
     elif kind == "download":                                                             # an arrow into a tray
@@ -64,6 +66,8 @@ def line_icon(kind: str) -> QPainterPath:
         p.moveTo(3, 1.5); p.lineTo(9, 1.5); p.lineTo(13, 5.5); p.lineTo(13, 14.5); p.lineTo(3, 14.5); p.closeSubpath()
         p.moveTo(9, 1.5); p.lineTo(9, 5.5); p.lineTo(13, 5.5)
         p.moveTo(5.5, 9); p.lineTo(10.5, 9); p.moveTo(5.5, 11.5); p.lineTo(9, 11.5)
+    elif kind == "pause":
+        p.moveTo(5, 3); p.lineTo(5, 13); p.moveTo(11, 3); p.lineTo(11, 13)
     elif kind == "play":
         p.moveTo(4, 2); p.lineTo(13, 8); p.lineTo(4, 14); p.closeSubpath()
     elif kind == "microphone":
@@ -104,12 +108,18 @@ class LineIconButton(QPushButton):
     (``circle=True``: the plus button that attaches pictures)."""
     def __init__(self, kind: str, size: int = 30, parent=None, *, circle: bool = False):
         super().__init__(parent)
+        self._level = 0.
         self.setObjectName("iconButton"); self._kind, self._circle = kind, circle
         self.setFixedSize(size, size); self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_kind(self, kind):
         self._kind = kind
         self.update()
+
+    def set_level(self, level):
+        if self._level != level:
+            self._level = level
+            self.update()
 
     def _paint_circle(self):
         painter = QPainter(self)
@@ -119,7 +129,17 @@ class LineIconButton(QPushButton):
         painter.setBrush(QColor(C["hover"]) if hover else Qt.BrushStyle.NoBrush)
         painter.drawEllipse(QRectF(self.rect()).adjusted(1, 1, -1, -1))
         color = C["accent"] if hover else C["text"] if on else C["text_disabled"]
-        draw_line_icon(painter, self._kind, QPointF(self.width() / 2, self.height() / 2), color, size=13, width=1.7)
+        center = QPointF(self.width() / 2, self.height() / 2)
+        if self._kind == "stop":
+            box = QRectF(center.x() - 7, center.y() - 7, 14, 14)
+            path = QPainterPath()
+            path.addRoundedRect(box, 2, 2)
+            painter.setClipPath(path)
+            painter.fillRect(box.adjusted(0, 14 * (1 - self._level), 0, 0), QColor(C["accent"]))
+            painter.setClipping(False)
+            painter.strokePath(path, QPen(QColor(color), 1.5))
+        else:
+            draw_line_icon(painter, self._kind, center, color, size=16 if self.width() >= 34 else 13, width=1.7)
         painter.end()
 
     def paintEvent(self, event):

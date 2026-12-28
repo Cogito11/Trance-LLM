@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import APP_VERSION
-from .capabilities import STT, TTS, WHISPER_NOTICE, pick_projector, speech_tasks
+from .capabilities import STT, TTS, MOONSHINE_NOTICE, WHISPER_NOTICE, pick_projector, speech_tasks
 from .gguf import SPLIT_PART, helper_kind
 
 HUB = "https://huggingface.co"
@@ -89,8 +89,14 @@ class Repo:
             self.architecture.lower() == "whisper" or self.name.lower().startswith("whisper-"))
 
     @property
+    def moonshine(self) -> bool:
+        return self.architecture.lower() == "moonshine_streaming" or (
+            self.author.lower() == "handy-computer" and self.name.lower().startswith("moonshine-streaming-"))
+
+    @property
     def runtime_notice(self) -> str:
         """Use the GGUF architecture first. Some publishers supply only a name and tags."""
+        if self.moonshine: return MOONSHINE_NOTICE
         if self.architecture:
             return WHISPER_NOTICE if self.architecture.lower() == "whisper" else ""
         if re.search(r"(?:^|[-_. ])whisper(?:$|[-_. \d])", self.name, re.I) and (
@@ -281,7 +287,7 @@ def _described(url: str, params: list[tuple[str, str]]):
 def matches_task(repo: Repo, task: str) -> bool:
     """Prefer the publisher's task labels. Some multimodal releases only have a chat label."""
     if not task: return True
-    if repo.whisper: return task == STT
+    if repo.whisper or repo.moonshine: return task == STT
     if repo.runtime_notice: return False
     if task == repo.pipeline or task in repo.tags: return True
     if repo.pipeline in SPEECH_TASKS: return False

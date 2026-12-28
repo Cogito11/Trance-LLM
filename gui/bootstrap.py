@@ -56,14 +56,19 @@ def main():
     parser.add_argument("--project",type=Path)
     parser.add_argument("--training-worker",type=Path)
     parser.add_argument("--diagnostics",action="store_true")
+    parser.add_argument("--vulkan-probe", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--audio-probe",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--whisper-worker", nargs=2, help=argparse.SUPPRESS)
+    parser.add_argument("--live-pcm", nargs=2, type=int, help=argparse.SUPPRESS)
     parser.add_argument("--whisper-language", default="", help=argparse.SUPPRESS)
     parser.add_argument("--verify-detached-worker",type=Path,help=argparse.SUPPRESS)
     options,rest=parser.parse_known_args()
     if options.whisper_worker:
         from .whisper_worker import main as whisper_main
-        return whisper_main(*options.whisper_worker, language=options.whisper_language)
+        return whisper_main(*options.whisper_worker, language=options.whisper_language, live_pcm=options.live_pcm)
+    if options.vulkan_probe:
+        from .vulkan_probe import main as probe_vulkan
+        return probe_vulkan()
     if options.audio_probe:
         # A throwaway copy that only asks Qt Multimedia for the sound outputs, so a crash there cannot take the app down (gui/audio.py).
         from .audio import probe_main

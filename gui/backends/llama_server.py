@@ -83,6 +83,7 @@ class _HealthWaiter(QThread):
 
 class LlamaServerBackend(QObject):
     prompt_progress = Signal(int, int, int)
+    token_progress = Signal(int)
     delta = Signal(str)
     thinking = Signal(str)
     started = Signal(dict)
@@ -320,9 +321,11 @@ class LlamaServerBackend(QObject):
         self.state_changed.emit("Preparing context\u2026")
         payload = build_payload(Path(pending["model"]).name, pending["messages"], pending["settings"])
         payload["return_progress"] = True
+        payload["timings_per_token"] = True
         stream = ChatStream(f"http://127.0.0.1:{self._port}/v1/chat/completions", payload,
                             {"Authorization": f"Bearer {self._token}"}, parent=self)
         stream.prompt_progress.connect(self.prompt_progress)
+        stream.token_progress.connect(self.token_progress)
         stream.started_stream.connect(self._stream_started)
         stream.delta.connect(self.delta)
         if mode == "reply": stream.delta.connect(self._remember_delta)

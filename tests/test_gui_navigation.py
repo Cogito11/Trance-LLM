@@ -861,11 +861,60 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(w.context_label.text(),"Context 20% Used");self.assertIn("About",w.context_label.toolTip());self.assertIn("estimated",w.context_label.toolTip())
         self.load_mock("");w._display_chat();self.assertIn("tokens",w.context_label.text());self.assertIn("Load a model",w.context_label.toolTip())
 
+    def test_chat_columns_and_narrow_speech_controls(self):
+        w = self.window
+        w.resize(1800, 800)
+        self.app.processEvents()
+        self.assertEqual(w.composer_panel.width(), 1080)
+        self.assertEqual(w.context_label.size(), w.attach_button.size())
+        self.assertEqual(w.chat_content.geometry().center().x(), w.composer_panel.geometry().center().x())
+        self.assertAlmostEqual(w.pages.currentWidget().rect().center().x(), w.composer_panel.geometry().center().x(), delta=1)
+        w.transcript.render([{"role":"assistant", "content":"```python\nprint(42)\n```", "status":"complete"}])
+        self.app.processEvents()
+        self.assertEqual(w.chat_content.width(), w.composer_panel.width())
+        w.transcript.render([])
+        w.resize(650, 710)
+        w.think_button.set_levels(["low", "medium", "high"], "medium")
+        w.mic_button.show()
+        w.voice_button.show()
+        self.app.processEvents()
+        self.app.processEvents()
+        left = lambda item: item.mapTo(w, item.rect().topLeft()).x()
+        self.assertLess(left(w.model_button), left(w.mic_button))
+        self.assertLess(left(w.mic_button), left(w.send_button))
+        self.assertLessEqual(left(w.send_button) + w.send_button.width(), w.width())
+        self.assertEqual(w.send_button.width(), w.send_button.height())
+
+    def test_context_tracks_new_prompt_total_including_cache_after_reasoning(self):
+        w = self.window
+        self.load_mock()
+        messages = w.current_chat["messages"] = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello", "thinking": "x" * 400, "status": "complete",
+             "prompt_tokens": 900, "metrics": {"generated_tokens": 124}, "context_length": 2048}]
+        w._update_context()
+        self.assertEqual(w.context_label.caption, "50%")
+        messages.extend([{"role": "user", "content": "next"},
+                         {"role": "assistant", "content": "", "status": "generating", "context_length": 2048}])
+        w.operation, w.reply_chat = "chat", w.current_chat
+        w._prompt_progress(12, 960, 900)
+        self.assertEqual(w.context_label.toolTip(), "960 / 2,048 tokens")
+        w._generation_started({})
+        w._token_progress(64)
+        self.assertEqual(w.context_label.caption, "50%")
+        w.operation = None
+
     def test_events_from_the_engine_update_the_counter(self):
         w=self.window;self.load_mock();w.operation="chat";w.reply_chat=w.current_chat
         w.current_chat["messages"]=[{"role":"user","content":"hi"},{"role":"assistant","content":"","status":"generating"}]
         w._generation_started({"prompt_tokens":512,"dropped_messages":0,"context_length":2048})
         self.assertEqual(w.context_label.text(),"Context 25% Used");self.assertEqual(w.context_label.toolTip(),"512 / 2,048 tokens")
+        w._thinking_delta("x" * 400)
+        w._render_active()
+        self.assertIn("About 612", w.context_label.toolTip())
+        w.engine.token_progress.emit(256)
+        self.assertEqual(w.context_label.caption, "38%")
+        self.assertEqual(w.context_label.toolTip(), "768 / 2,048 tokens")
         w._finished({"reason":"stop","generated_tokens":512,"elapsed_seconds":1.0,"prompt_tokens":512,"context_length":2048})
         self.assertEqual(w.context_label.text(),"Context 50% Used");self.assertEqual(w.current_chat["messages"][-1]["context_length"],2048)
 

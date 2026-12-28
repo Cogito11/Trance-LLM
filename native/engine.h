@@ -98,7 +98,8 @@ static void engine_generate(Model *m, const Config *c, Cache *z, const Tokenizer
         // The formatting newline still belongs in the model's history,
         // but is not part of the response shown to the user.
         if(bytes.empty()) continue;
-        tj::Value delta=engine_event("delta",id); delta.object["bytes"]=bytes; tj::emit(delta);
+        tj::Value delta=engine_event("delta",id);
+        delta.object["bytes"]=bytes; delta.object["generated_tokens"]=produced; tj::emit(delta);
     }
     tj::Value done=engine_event("done",id);
     done.object["reason"]=reason; done.object["generated_tokens"]=produced;

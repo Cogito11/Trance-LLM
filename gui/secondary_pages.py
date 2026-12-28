@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QComboBox, QLayout, QScrollArea
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QComboBox, QLayout
 from .runtime import FROZEN
 from .downloads import DownloadsPage
 from . import storage
@@ -72,8 +72,7 @@ class SecondaryPagesMixin:
         storage_card.maintenance_requested.connect(self._storage_maintenance)
         self.settings_page.theme_selected.connect(self._set_theme)
         self.settings_page.default_model_requested.connect(self._choose_default_model)
-        self.settings_page.speech_card.changed.connect(self.speech.configure)
-        self.settings_page.speech_card.manage.clicked.connect(lambda: self._show_speech_card(6))
+        self.settings_page.manage_speech.clicked.connect(self._show_speech_card)
         attachments_card = self.settings_page.attachments_card
         attachments_card.inline.setChecked(self.preferences.get("inline_documents", True) is not False)
         attachments_card.inline_toggled.connect(self._inline_documents_toggled)
@@ -87,16 +86,21 @@ class SecondaryPagesMixin:
         self._native_gpu = gpu
         if "runtimes_page" in vars(self): self.runtimes_page.engine_card.set_gpu(gpu)
 
-    def _show_speech_card(self, index):
-        self._show_page(index)
-        page = self.pages.currentWidget()
-        scroll = page.findChild(QScrollArea, "formScroll")
-        QTimer.singleShot(0, page, lambda: scroll.ensureWidgetVisible(page.speech_card, 12, 16))
+    def _show_chat_runtimes(self):
+        self._show_page(6)
+        page = self.runtimes_page
+        QTimer.singleShot(0, page, lambda: page.scroll_to(page.runtime_card))
+
+    def _show_speech_card(self):
+        self._show_page(6)
+        page = self.runtimes_page
+        QTimer.singleShot(0, page, lambda: page.scroll_to(page.speech_heading))
 
     def _build_runtimes_page(self):
         self.runtimes_page = RuntimesPage(self.runtimes, self.engine.trance.binary, engine_bundled=FROZEN,
                                           speech=self.speech_packages)
-        self.runtimes_page.speech_card.settings.clicked.connect(lambda: self._show_speech_card(5))
+        self.runtimes_page.speech_card.changed.connect(self.speech.configure)
+        self._refresh_speech_card()
         if self._native_gpu: self.runtimes_page.engine_card.set_gpu(self._native_gpu)
         return self.runtimes_page
 
@@ -104,7 +108,7 @@ class SecondaryPagesMixin:
         self.my_models_page = MyModelsPage()
         self.my_models_page.load_requested.connect(self._load_model)
         self.my_models_page.speech_requested.connect(self._select_speech_model)
-        self.my_models_page.speech_settings.connect(lambda: self._show_speech_card(5))
+        self.my_models_page.speech_settings.connect(self._show_speech_card)
         self.speech_packages.changed.connect(self._refresh_library)
         self.my_models_page.add_requested.connect(lambda: self._browse_model(load=False))
         self.my_models_page.refresh_requested.connect(self.refresh_models)
@@ -131,7 +135,8 @@ class SecondaryPagesMixin:
         self.downloads_page.cancel_requested.connect(self._cancel_download)
         self.downloads_page.load_requested.connect(self._load_model)
         self.downloads_page.find_requested.connect(lambda: self._show_page(8))
-        self.downloads_page.runtimes_requested.connect(lambda: self._show_page(6))
+        self.downloads_page.runtimes_requested.connect(self._show_chat_runtimes)
+        self.downloads_page.speech_requested.connect(self._show_speech_card)
         self.downloads_page.changed.connect(self._save_downloads)
         return self.downloads_page
 

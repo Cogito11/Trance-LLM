@@ -86,8 +86,12 @@ def speech_hint(*names: str) -> bool:
 STT = "automatic-speech-recognition"
 TTS = "text-to-speech"
 WHISPER_NOTICE = ("Whisper needs a different runtime. Install Whisper (transcribe.cpp) in More → Runtimes, "
-                  "then select Whisper and a compatible GGUF in Settings → Speech → Dictation.")
-_RECOGNITION = re.compile(r"(?:^|[-_. ])(?:stt|asr|whisper|voxtral|speech[-_ ]to[-_ ]text|qwen3asr)(?:$|[-_. \d])", re.I)
+                  "then select Whisper and a compatible GGUF in Runtimes → Speech → Dictation.")
+MOONSHINE_NOTICE = ("Moonshine Streaming uses transcribe.cpp. Install the dictation runtime in More → Runtimes, "
+                    "then select Moonshine Streaming in Runtimes → Speech → Dictation.")
+DICTATION_ENGINES = {"whisper": "whisper", "moonshine_streaming": "moonshine"}
+DICTATION_NOTICES = {"whisper": WHISPER_NOTICE, "moonshine_streaming": MOONSHINE_NOTICE}
+_RECOGNITION = re.compile(r"(?:^|[-_. ])(?:stt|asr|whisper|moonshine[-_. ]streaming|voxtral|speech[-_ ]to[-_ ]text|qwen3asr)(?:$|[-_. \d])", re.I)
 _SYNTHESIS = re.compile(r"(?:^|[-_. ])(?:tts|qwen3tts|text[-_ ]to[-_ ]speech|kokoro|soprano|chatterbox|zonos\d*|voxcpm\d*|pocket[-_ ]?tts|orpheus|outetts)(?:$|[-_. \d])", re.I)
 _TWO_WAY = re.compile(r"(?:^|[-_. ])lfm3[-_. ]?(?:audio|omni)(?:$|[-_. ])", re.I)
 
@@ -158,7 +162,7 @@ def file_hints(info: dict) -> dict:
     """Read the projector without loading the model. A speaker reference encoder cannot transcribe."""
     record = {**TEXT_ONLY, "voices": []}
     projector = info.get("projector")
-    if not projector or info.get("architecture") == "whisper": return record
+    if not projector or info.get("architecture") in DICTATION_ENGINES: return record
     try: stat = Path(projector).stat()
     except OSError: return record
     found = _projector_abilities(projector, stat.st_mtime_ns, stat.st_size)

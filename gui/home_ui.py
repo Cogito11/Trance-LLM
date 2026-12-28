@@ -7,10 +7,10 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                               QMessageBox, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout)
+                               QMessageBox, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from .modal import ModalOverlay
-from .home import default_home, FOLDERS, backup_home, folder_sizes, free_space, is_home, prepare_home, remember_home
+from .home import default_home, FOLDERS, backup_home, folder_sizes, free_space, is_home, prepare_home, remember_home, validate_home
 from .version import DEB, INSTALLER, SOURCE, install_kind
 
 
@@ -35,7 +35,7 @@ class HomeDialog(QDialog):
     resized = Signal()
 
     def __init__(self, suggested: Path, parent=None, *, error=""):
-        first_run = isinstance(parent, HomeOverlay)
+        self.first_run = first_run = isinstance(parent, HomeOverlay)
         super().__init__(parent.card if first_run else parent)
         if first_run:
             self.setWindowFlags(Qt.WindowType.Widget)
@@ -47,15 +47,15 @@ class HomeDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(26, 24, 26, 24)
         layout.setSpacing(14)
-        layout.addWidget(label("TRANCE LLM   /   STORAGE", "eyebrow"))
-        layout.addWidget(label("Choose your home folder" if not first_run else "Welcome to Trance LLM", "title"))
+        layout.addWidget(label("STEP 2 OF 3   /   STORAGE" if first_run else "TRANCE LLM   /   STORAGE", "eyebrow"))
+        layout.addWidget(label("Choose your home folder", "title"))
         if not first_run:
             intro = "Choose a location for a new home or open an existing home or backup."
         else:
             kind = install_kind()
             location = "in Documents" if kind in (DEB, INSTALLER) else (
                 "in the source folder" if kind == SOURCE else "beside the app")
-            intro = (f"By default, Trance LLM keeps your files in a single folder {location}. "
+            intro = (f"By default, TranceLLM keeps your files in a single folder {location}. "
                      "Models can take several gigabytes. You can change this location later in Settings → Storage.")
         layout.addWidget(label(intro, "aboutValue"))
         frame = QFrame()
@@ -86,9 +86,12 @@ class HomeDialog(QDialog):
         self.error.setProperty("bad", True)
         layout.addWidget(self.error)
         actions = QHBoxLayout()
+        if first_run:
+            self.back = button("Back", parent.show_welcome)
+            actions.addWidget(self.back)
         actions.addStretch()
-        actions.addWidget(button("Cancel", self.reject))
-        self.confirm = button("", self._confirm)
+        if not first_run: actions.addWidget(button("Cancel", self.reject))
+        self.confirm = button("", parent.show_downloads if first_run else self._confirm)
         self.confirm.setObjectName("primary")
         self.confirm.setDefault(True)
         actions.addWidget(self.confirm)
@@ -108,7 +111,7 @@ class HomeDialog(QDialog):
         self.existing = existing
         self.path_label.setText(str(path))
         self.free.setText(f"{free_space(path)}   ·   " + ("Existing home" if existing else "New home"))
-        self.confirm.setText("Use this home" if existing else "Create home")
+        self.confirm.setText("Next" if self.first_run else "Use this home" if existing else "Create home")
         self._error("")
 
     def _new(self):
@@ -135,22 +138,110 @@ class HomeDialog(QDialog):
 
 
 class HomeOverlay(ModalOverlay):
-    """First launch shares the Storage form, embedded in the main window."""
+    """First-run wizard. Bind the selected home only at Finish or the first download."""
     CARD_WIDTH = 560
 
     def __init__(self, parent, error):
+        from .starters import StarterPage
+
         super().__init__(parent)
+        self.pending = ""
+        self.welcome = QWidget()
+        self.welcome.setObjectName("setupPage")
+        intro = QVBoxLayout(self.welcome)
+        intro.setContentsMargins(30, 26, 30, 26)
+        intro.setSpacing(14)
+        intro.addWidget(label("STEP 1 OF 3   /   WELCOME", "eyebrow"))
+        intro.addStretch()
+        logo = QLabel()
+        logo.setPixmap(parent.windowIcon().pixmap(60, 60))
+        intro.addWidget(logo)
+        intro.addWidget(label("Welcome to TranceLLM", "title"))
+        intro.addWidget(label("Your all-in-one local AI app. Chat with models, compare their answers, or train a model of your own on this computer.", "aboutValue"))
+        intro.addWidget(label("First, choose where to keep your chats and models. Then pick any optional downloads you’d like to start with."))
+        intro.addStretch()
+        actions = QHBoxLayout()
+        actions.addStretch()
+        self.next = button("Next", self.show_folder)
+        self.next.setObjectName("primary")
+        actions.addWidget(self.next)
+        intro.addLayout(actions)
         self.form = HomeDialog(default_home(), self, error=error)
+        self.starters = StarterPage()
+        self.starters.previous.connect(self.show_folder)
+        self.starters.requested.connect(self._commit)
+        self.starters.finished.connect(self._finish)
         layout = QVBoxLayout(self.card)
         layout.setContentsMargins(1, 1, 1, 1)
-        layout.addWidget(self.form)
+        self.steps = (self.welcome, self.form, self.starters)
+        for step in self.steps: layout.addWidget(step)
         self.form.resized.connect(self._fit)
+        self._show(self.form if error else self.welcome)
+
+    def _show(self, page):
+        self.page = page
+        for step in self.steps: step.setVisible(page is step)
+        self.CARD_WIDTH = 734 if page is self.starters else 560
+        self._fit()
+        self.focus_page()
+
+    def focus_page(self):
+        (self.next if self.page is self.welcome else self.form.confirm if self.page is self.form
+         else self.starters.finish).setFocus()
+
+    def show_welcome(self):
+        self._show(self.welcome)
+
+    def show_folder(self):
+        self._show(self.form)
+
+    def show_downloads(self):
+        try:
+            validate_home(self.form.path, create=not self.form.existing)
+        except (ValueError, OSError) as error:
+            self.form._error(str(error))
+            return
+        self._show(self.starters)
+
+    def _commit(self, key):
+        if self.starters.window_owner is not None:
+            return self.starters.start(key)
+        self.pending = key
+        self.form._confirm()
+        if not self.form.result():
+            self.pending = ""
+            self.show_folder()
+
+    def activate_downloads(self):
+        window = self.parent()
+        window.centralWidget().setEnabled(False)
+        self.raise_()
+        self.starters.activate(window, self.pending)
+        self.focus_page()
+
+    def _finish(self):
+        if self.starters.window_owner is None:
+            self._commit("")
+            return
+        self.parent().centralWidget().setEnabled(True)
+        self._close()
+        self.parent().composer.setFocus()
+        self.deleteLater()
 
     def _card_height(self, width):
-        return max(300, min(self.height() - 2 * self.MARGIN, self.form.layout().totalHeightForWidth(width - 4) + 4))
+        target = self.page.layout().totalHeightForWidth(width - 4) + 4
+        minimum = 380 if self.page is self.welcome else 604 if self.page is self.starters else 300
+        return min(self.height() - 2 * self.MARGIN, max(minimum, target))
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.page is not self.form:
+            if self.page is self.starters and self.pending: self._finish()
+            elif self.page is self.starters: self.show_folder()
+            else: self.form.reject()
+        else:
+            super().keyPressEvent(event)
 
     def can_dismiss(self):
-        # A stray backdrop click shouldn't quit the application.
         return False
 
 

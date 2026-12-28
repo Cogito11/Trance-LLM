@@ -214,8 +214,19 @@ def interact():
         window.resize(1050, 710)
         assert overlay.geometry() == window.rect()
         assert not hasattr(window, 'engine')
+        assert overlay.welcome.isVisible()
+        overlay.next.click()
+        assert overlay.form.isVisible()
+        overlay.form.back.click()
+        assert overlay.welcome.isVisible()
+        overlay.next.click()
         overlay.form._select(target, existing=False)
         overlay.form.confirm.click()
+        assert overlay.starters.isVisible() and not target.exists()
+        overlay.starters.back.click()
+        assert overlay.form.path == target
+        overlay.form.confirm.click()
+        overlay.starters.finish.click()
     else:
         assert window.home_overlay is None
     def verify_open():
@@ -243,3 +254,99 @@ assert not (target / 'data').exists()
             self.skipTest("XDG-isolated QSettings test")
         for _ in range(2):
             subprocess.run([sys.executable, "-c", script, str(self.root)], env=env, check=True, timeout=20)
+
+    def test_optional_downloads_continue_after_finish(self):
+        if sys.platform != "linux":
+            self.skipTest("XDG-isolated QSettings test")
+        script = """
+import sys, threading
+from pathlib import Path
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from gui import bootstrap, hardware, huggingface, runtimes, speech_packages
+from gui.starters import STARTERS, starter_index
+root = Path(sys.argv.pop())
+app = QApplication([])
+hardware._result = 8 << 30, 32 << 30
+assert [starter_index(x << 30) for x in (0, 4, 8, 12, 24)] == [0, 0, 1, 2, 2]
+runtimes.current_platform = lambda: ("linux", "x64")
+runtimes.RuntimeManager.resolve = lambda self: None
+hold = threading.Event()
+def model(repo, variant, folder, *args, **kwargs):
+    assert variant is STARTERS[2][2] and folder == root / 'Models'
+    hold.wait(10)
+    target = folder / 'test.gguf'
+    target.touch()
+    return [target]
+def speech(worker):
+    hold.wait(10)
+    worker.target.mkdir(parents=True)
+    if worker.package.binary:
+        (worker.target / worker.package.binary).touch()
+        (worker.target / '.installed').touch()
+    else:
+        for asset in worker.package.files:
+            (worker.target / asset.name).touch()
+def runtime(worker):
+    hold.wait(10)
+    return worker.root / 'fake-cpu'
+huggingface.download = model
+speech_packages.Installer.run = speech
+runtimes._InstallThread._install = runtime
+def setup():
+    global w, overlay, page
+    w = next(w for w in app.topLevelWidgets() if hasattr(w, 'home_overlay'))
+    overlay = w.home_overlay
+    overlay.next.click()
+    overlay.form._select(root, existing=False)
+    overlay.form.confirm.click()
+    page = overlay.starters
+    assert page.models.currentIndex() == 1
+    size = page.sizes['whisper'].text()
+    page.includes['whisper'].click()
+    assert page.sizes['whisper'].text() != size
+    page.includes['whisper'].click()
+    page.models.setCurrentIndex(2)
+    page.buttons['model'].click()
+    QTimer.singleShot(50, active)
+def active():
+    assert w.home_overlay is None and overlay.isVisible() and page.back.isHidden()
+    assert w.find_models_page.downloading() and w.download_folder == root / 'Models'
+    for key in ('llama', 'whisper', 'piper'): page.buttons[key].click()
+    assert page.buttons['piper'].text() == 'Queued'
+    assert len(w.downloads_page.active()) == 6
+    w._cancel_download(page.packages['piper'].key)
+    assert w.speech_packages.worker.package == page.packages['whisper']
+    assert len(w.downloads_page.active()) == 4
+    page.buttons['piper'].click()
+    page.finish.click()
+    assert not overlay.isVisible() and w.centralWidget().isEnabled()
+    assert len(w.downloads_page.active()) == 6
+    w._show_page(9)
+    hold.set()
+    QTimer.singleShot(100, verify)
+def verify():
+    if w._downloads_running():
+        QTimer.singleShot(50, verify)
+        return
+    assert len(w.downloads_page.records()) == 6
+    assert all(r['state'] == 'done' for r in w.downloads_page.records()), w.downloads_page.records()
+    assert all(w.speech_packages.installed(p) for p in w.speech_packages.runtimes.values())
+    w.downloads_page._rows[speech_packages.STARTER_MODELS['piper'].key].primary.click()
+    card = w.runtimes_page.speech_card
+    assert card.isVisible()
+    for feature, engine in (('dictation', 'moonshine'), ('read_aloud', 'piper')):
+        assert not card.checks[feature].isChecked() and not w.preferences.get(feature)
+        assert card.engines[feature].currentData() == engine
+        assert card.models[feature].isEnabled()
+        assert card.models[feature].currentData() == w.preferences[engine + '_model']
+        assert Path(w.preferences[engine + '_model']).is_file()
+    w.close()
+    app.quit()
+QTimer.singleShot(0, setup)
+QTimer.singleShot(15000, lambda: app.exit(1))
+assert bootstrap.main() == 0
+"""
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", XDG_CONFIG_HOME=str(self.base / "qt"), HOME=str(self.base))
+        env.pop("TRANCE_PROJECT_DIR", None)
+        subprocess.run([sys.executable, "-c", script, str(self.root)], env=env, check=True, timeout=20)

@@ -71,6 +71,23 @@ class SidebarTests(WindowCase):
         """Which rows are usable right now."""
         return {title: row.field.isEnabled() for title, row in w.setting_rows.items()}
 
+    def test_settings_for_loaded_model_are_independent_of_selection_preference(self):
+        w = self.window()
+        w._select_model(self.gguf[0]["path"])
+        self.idle(w)
+        w._open_model_picker()
+        self.assertFalse(w.model_picker.loading_settings.isChecked())
+        self.assertTrue(w.model_picker.settings_button.isVisible())
+        w.model_picker.settings_button.click()
+        self.assertFalse(w.model_picker.isVisible())
+        self.assertTrue(w.loading_prompt.isVisible())
+        self.assertEqual(w.loading_prompt.load_button.text(), "Reload model")
+        w.loading_prompt.context.setValue(3072)
+        w.loading_prompt.load_button.click()
+        self.idle(w)
+        self.assertEqual(w.context_spin.value(), 3072)
+        self.assertFalse(w.model_picker.loading_settings.isChecked())
+
     def test_loading_popup_is_optional_and_cancel_does_not_change_the_model(self):
         w = self.window()
         path = self.gguf[0]["path"]

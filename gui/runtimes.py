@@ -17,7 +17,6 @@ update never goes to anything older.
 """
 from __future__ import annotations
 
-import ctypes.util
 import hashlib
 import json
 import os
@@ -37,8 +36,9 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
+from . import hardware
 from .runtime import BUNDLE, external_environment
 
 PINNED_TAG = "b12317"
@@ -92,9 +92,9 @@ FLAVORS = {
     ("linux", "x64"): [
         _flavor(*_CPU, 23, f"llama-{_T}-bin-ubuntu-x64.tar.gz"),
         _flavor(*_VULKAN, 36, f"llama-{_T}-bin-ubuntu-vulkan-x64.tar.gz"),
-        _flavor("cuda12", "NVIDIA CUDA 12", "Fastest on NVIDIA cards and works with most drivers. Includes the CUDA runtime.", 792,
+        _flavor("cuda12", "NVIDIA CUDA 12", "For NVIDIA cards with older drivers. Includes the CUDA runtime.", 792,
                 f"llama-{_T}-bin-ubuntu-cuda-12.8-x64.tar.gz", f"cudart-llama-{_T}-bin-ubuntu-cuda-12.8-x64.tar.gz"),
-        _flavor("cuda13", "NVIDIA CUDA 13", "For recent NVIDIA drivers. Includes the CUDA runtime.", 621,
+        _flavor("cuda13", "NVIDIA CUDA 13", "For Turing or newer NVIDIA GPUs with 580-series or newer drivers. Includes the CUDA runtime.", 621,
                 f"llama-{_T}-bin-ubuntu-cuda-13.5-x64.tar.gz", f"cudart-llama-{_T}-bin-ubuntu-cuda-13.5-x64.tar.gz"),
     ],
     ("linux", "arm64"): [
@@ -110,9 +110,9 @@ FLAVORS = {
     ("windows", "x64"): [
         _flavor(*_CPU, 25, f"llama-{_T}-bin-win-cpu-x64.zip"),
         _flavor(*_VULKAN, 38, f"llama-{_T}-bin-win-vulkan-x64.zip"),
-        _flavor("cuda12", "NVIDIA CUDA 12", "Fastest on NVIDIA cards and works with most drivers. Includes the CUDA runtime.", 709,
+        _flavor("cuda12", "NVIDIA CUDA 12", "For NVIDIA cards with older drivers. Includes the CUDA runtime.", 709,
                 f"llama-{_T}-bin-win-cuda-12.4-x64.zip", "cudart-llama-bin-win-cuda-12.4-x64.zip"),
-        _flavor("cuda13", "NVIDIA CUDA 13", "For recent NVIDIA drivers. Includes the CUDA runtime.", 605,
+        _flavor("cuda13", "NVIDIA CUDA 13", "For Turing or newer NVIDIA GPUs with 580-series or newer drivers. Includes the CUDA runtime.", 605,
                 f"llama-{_T}-bin-win-cuda-13.5-x64.zip", "cudart-llama-bin-win-cuda-13.5-x64.zip"),
     ],
 }
@@ -125,18 +125,20 @@ def current_platform() -> tuple[str, str]:
     return system, arch
 
 
-def detect_nvidia() -> bool:
-    return shutil.which("nvidia-smi") is not None
-
-
-def detect_vulkan() -> bool:
-    return bool(ctypes.util.find_library("vulkan") or ctypes.util.find_library("vulkan-1"))
-
-
-def recommend(flavors, *, nvidia: bool, vulkan: bool) -> str:
+def recommend(flavors, *, nvidia: bool, vulkan: bool, cards=()) -> str:
+    """Choose a compatible build, favoring Vulkan on pre-Turing GPUs."""
     ids = [f.id for f in flavors]
+    if not ids: return ""
     if "metal" in ids: return "metal"
-    if nvidia and "cuda12" in ids: return "cuda12"
+    if nvidia:
+        # All visible CUDA devices must be supported when llama.cpp splits layers.
+        minimum = (528, 33) if sys.platform == "win32" else (525, 60, 13)
+        modern = cards and all(c.driver >= (580,) and c.capability >= (7, 5) for c in cards)
+        if modern and "cuda13" in ids: return "cuda13"
+        legacy = any((c.capability and c.capability < (7, 5)) or "mx130" in c.name.lower() for c in cards)
+        if legacy and vulkan and "vulkan" in ids: return "vulkan"
+        if "cuda12" in ids and all(c.driver >= minimum and (not c.capability or c.capability >= (5,)) for c in cards):
+            return "cuda12"
     if vulkan and "vulkan" in ids: return "vulkan"
     return "cpu" if "cpu" in ids else ids[0]
 
@@ -497,6 +499,11 @@ class _VersionThread(QThread):
         probe_version(self.binary); self.found.emit()
 
 
+def recommended_flavor(flavors):
+    cards, vulkan = hardware.graphics()
+    return recommend(flavors, nvidia=bool(cards), vulkan=vulkan, cards=cards)
+
+
 class RuntimeManager(QObject):
     """Owns runtime discovery and installation; the UI only reads state and calls these methods."""
     changed = Signal()
@@ -517,6 +524,11 @@ class RuntimeManager(QObject):
         self._get_custom, self._set_custom = get_custom, set_custom
         self._get_active, self._set_active = get_active, set_active   # which download to prefer when several exist
         self.flavors = FLAVORS.get(current_platform(), []) if flavors is None else flavors
+        if not hardware.ready() and parent is not None:
+            hardware.start()
+            self._hardware_timer = QTimer(self)
+            self._hardware_timer.timeout.connect(self._hardware_ready)
+            self._hardware_timer.start(150)
         self.tag, self.base_url = tag, base_url
         self.bundled_dir = Path(bundled_dir) if bundled_dir else BUNDLE / "llama.cpp"
         self._path_lookup = path_lookup
@@ -786,7 +798,12 @@ class RuntimeManager(QObject):
         return f"managed:{self.offer_tag}-{flavor_id}"
 
     def recommended(self) -> str:
-        return recommend(self.flavors, nvidia=detect_nvidia(), vulkan=detect_vulkan()) if self.flavors else ""
+        return recommended_flavor(self.flavors)
+
+    def _hardware_ready(self):
+        if hardware.ready():
+            self._hardware_timer.stop()
+            self.changed.emit()
 
     def status(self) -> str:
         info = self.resolve()

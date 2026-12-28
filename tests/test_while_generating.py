@@ -227,8 +227,8 @@ class ThinkingBoxTests(FooterCase):
     def messages(self, **extra):
         return [{"role": "user", "content": "q"}, thinking_message(**extra)]
 
-    def test_thinking_is_open_in_an_outlined_box_while_the_model_thinks(self):
-        t = self.transcript(self.messages())
+    def test_expanded_thinking_is_in_an_outlined_box_while_the_model_thinks(self):
+        t = self.transcript(self.messages(thinking_open=True))
         text = t.toPlainText()
         for line in ("Thinking\u2026", "First, the moon", "Second, there is", "Last, the sun"): self.assertIn(line, text)
         self.assertEqual(len(t._thinks), 1)
@@ -239,13 +239,14 @@ class ThinkingBoxTests(FooterCase):
     def test_the_box_can_be_collapsed_and_opened_again_while_it_is_still_thinking(self):
         messages = self.messages(); messages[1]["thinking"] += "\nThen a fourth line."
         t = self.transcript(messages)
-        t._link_clicked(QUrl("think:1"))
-        self.assertIs(messages[1]["thinking_open"], False)
+        self.assertFalse(t.thinking_opened(messages[1]))
         text = t.toPlainText()
         self.assertIn("Thinking\u2026", text); self.assertIn("Then a fourth line.", text, "the line being written is shown")
         self.assertNotIn("First, the moon", text); self.assertEqual(len(t._thinks), 1, "still outlined")
         t._link_clicked(QUrl("think:1"))
         self.assertIs(messages[1]["thinking_open"], True); self.assertIn("First, the moon", t.toPlainText())
+        t._link_clicked(QUrl("think:1"))
+        self.assertIs(messages[1]["thinking_open"], False)
 
     def lines_shown(self, t):
         """The preview's lines: everything in the box under its header."""

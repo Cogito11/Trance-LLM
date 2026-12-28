@@ -21,7 +21,7 @@ GENERATION_WIDTH = 280
 class GenerationPanelMixin:
     def _build_generation(self, layout):
         self.settings = SidePanel(GENERATION_WIDTH); self.settings.setObjectName("settings")
-        outer = QVBoxLayout(self.settings); outer.setContentsMargins(0,0,0,0); outer.setSpacing(0)
+        outer = QVBoxLayout(self.settings); outer.setContentsMargins(1,0,0,0); outer.setSpacing(0)
         self.panel_bar, self.panel_tabs = segmented_bar(("Generation", "Tools"), self._select_panel)
         tabs = QHBoxLayout(); tabs.setContentsMargins(12, 18, 12, 0); tabs.addWidget(self.panel_bar)
         outer.addLayout(tabs)

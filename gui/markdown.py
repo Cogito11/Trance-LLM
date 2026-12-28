@@ -321,7 +321,7 @@ _LIST = re.compile(r'<(ul|ol) style="margin-top:\s*\d+px; margin-bottom:\s*\d+px
 _ITEM = re.compile(r'(<li\b[^>]*? style=" )margin-top:\s*\d+px; margin-bottom:\s*\d+px;')
 _TABLE = re.compile(r"<table\b[^>]*>.*?</table>", re.DOTALL)
 _ZERO_MARGINS = re.compile(r"margin-top:\s*\d+px; margin-bottom:\s*\d+px;")
-_HR = re.compile(r"<hr\s*/?>")
+_BLOCK = re.compile("|".join((_HEADING.pattern, _TABLE.pattern, _PRE_RUN.pattern, r"<hr\s*/?>")), re.DOTALL)
 
 
 def _rule_html(style: str, *, spacing: str | None = None, color: str | None = None) -> str:
@@ -357,29 +357,37 @@ def _list_html(match: re.Match, style: str) -> str:
     return f'<{match.group(1)} style="margin-top:{above}px; margin-bottom:{below}px;{match.group(2)}-qt-list-indent: {match.group(3)};'
 
 
-def _style(body: str, style: str) -> str:
-    kept: list[str] = []
-
-    def keep(markup: str) -> str:
-        kept.append(markup)
-        return f"@@KEEP{len(kept) - 1}@@"
-
-    def old_code(match: re.Match) -> str:                   # a <pre> Qt still produced (fenced code is handled before Qt sees it)
-        text = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"</pre>\s*<pre\b[^>]*>", "\n", match.group(0))))
-        return keep(_code_html("", text, style))
-
-    body = _PRE_RUN.sub(old_code, body)
-    body = _TABLE.sub(lambda m: keep(_table_html(m.group(0), style)), body)
-    body = _HR.sub(lambda m: keep(_rule_html(style)), body)
-    body = _HEADING.sub(lambda m: keep(_heading_html(m, style)), body)
+def _style_text(body: str, style: str) -> str:
     body = _PARAGRAPH.sub(lambda m: m.group(1) + _gap("paragraph", style) + ";", body)
     body = _LIST.sub(lambda m: _list_html(m, style), body)
     body = _ITEM.sub(lambda m: m.group(1) + _gap("item", style) + ";", body)
     body = body.replace("font-family:'monospace';", f"font-family:'monospace'; background-color:{C['control']}; font-style:normal;")
     body = body.replace("color:#0000ff;", f"color:{C['accent']};")
-    for n, markup in enumerate(kept):
-        body = body.replace(f"@@KEEP{n}@@", markup)
     return body
+
+
+def _style(body: str, style: str) -> str:
+    """Style each Qt block in place. Generated HTML never passes through the text rules."""
+    def code(match):
+        raw = re.sub(r"</pre>\s*<pre\b[^>]*>", "\n", match.group(0))
+        return _code_html("", html.unescape(re.sub(r"<[^>]+>", "", raw)), style)
+
+    parts, cursor = [], 0
+    for block in _BLOCK.finditer(body):
+        if cursor < block.start(): parts.append(_style_text(body[cursor:block.start()], style))
+        markup = block.group(0)
+        if block.group(1):
+            parts.append(_heading_html(block, style))
+        elif markup.startswith("<table"):
+            # Preserve preformatted code in table cells without restyling the code card.
+            parts.append(_PRE_RUN.sub(code, _table_html(markup, style)))
+        elif markup.startswith("<pre"):
+            parts.append(code(block))
+        else:
+            parts.append(_rule_html(style))
+        cursor = block.end()
+    if cursor < len(body): parts.append(_style_text(body[cursor:], style))
+    return "".join(parts)
 
 
 def _body(text: str, style: str, depth: int = 0) -> str:
