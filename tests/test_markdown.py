@@ -34,6 +34,14 @@ class MarkdownTests(unittest.TestCase):
             self.assertIn("@@KEEP0@@", rendered)
             self.assertEqual(rendered.count("Heading"), 1)
 
+    def test_tool_results_highlight_json_and_escape_unstructured_text(self):
+        formatted = markdown.tool_field_html("Result", '[{"answer":true}]', "toolcopy:1:0:result", False, empty="")
+        self.assertIn(markdown.highlight_html('[\n  {\n    "answer": true\n  }\n]', "json"), formatted)
+        raw = markdown.tool_field_html("Result", '<b>plain & text</b>', "toolcopy:1:0:result", False, empty="")
+        self.assertIn("&lt;b&gt;plain &amp; text&lt;/b&gt;", raw)
+        self.assertNotIn("<b>plain", raw)
+        self.assertIn('href="toolcopy:1:0:result"', raw)
+
     # ---- callouts
     def test_github_alerts_become_tinted_boxes_in_their_own_colors(self):
         for kind, token, title in (("NOTE", "info", "Note"), ("TIP", "success", "Tip"), ("IMPORTANT", "important", "Important"),

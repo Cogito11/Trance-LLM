@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 
+from .activity import steps_for
 from .chat_store import ChatStore
 from .media import message_files
 
@@ -43,11 +44,12 @@ class ChatHistory:
             # choices without retaining the actual reasoning or tool payloads.
             expanded = {}
             for i, message in enumerate(item.pop("messages")):
-                if "thinking_open" in message:
-                    expanded[i, None] = message["thinking_open"]
-                for j, tool in enumerate(message.get("tools") or []):
-                    if isinstance(tool, dict) and "open" in tool:
-                        expanded[i, j] = tool["open"]
+                for key in ("thinking_open", "work_open"):
+                    if key in message: expanded[i, key, None] = message[key]
+                for key in ("tools", "activity"):
+                    for j, step in enumerate(message.get(key) or []):
+                        if isinstance(step, dict) and "open" in step:
+                            expanded[i, key, j] = step["open"]
             if expanded:
                 self._expanded[other] = expanded
             del self._recent[other]
@@ -56,14 +58,16 @@ class ChatHistory:
 
     def open(self, chat, protected=()):
         self.store.hydrate(chat)
-        for (index, tool), opened in self._expanded.pop(chat["id"], {}).items():
-            if index >= len(chat["messages"]):
-                continue
+        for (index, key, number), opened in self._expanded.pop(chat["id"], {}).items():
+            if index >= len(chat["messages"]): continue
             message = chat["messages"][index]
-            if tool is None:
-                message["thinking_open"] = opened
-            elif tool < len(message.get("tools") or []):
-                message["tools"][tool]["open"] = opened
+            if number is None:
+                message[key] = opened
+            else:
+                if key == "activity" and not message.get(key):
+                    message[key] = steps_for(message)
+                if number < len(message.get(key) or []):
+                    message[key][number]["open"] = opened
         self._touch(chat, protected)
         return chat
 

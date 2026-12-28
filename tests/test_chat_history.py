@@ -79,11 +79,15 @@ class HistoryTests(unittest.TestCase):
         first, second = history.chats[:2]
         reply = history.open(first)["messages"][-1]
         reply["thinking_open"] = True
+        reply["work_open"] = True
+        reply["activity"] = [dict(kind="thinking", start=0, open=True), dict(kind="tool", index=0)]
         reply["tools"][0]["open"] = True
         history.open(second)
         self.assertNotIn("messages", first)
         restored = history.open(first)["messages"][-1]
         self.assertTrue(restored["thinking_open"])
+        self.assertTrue(restored["work_open"])
+        self.assertTrue(restored["activity"][0]["open"])
         self.assertTrue(restored["tools"][0]["open"])
 
     def test_interrupted_tool_recovered_even_in_unopened_chat(self):

@@ -111,7 +111,7 @@ Open **Tools → Shared Context** in the right sidebar. All tools start off on a
 
 Trance LLM adds the selected details to the prompt when you send or regenerate a message. They take up a little context space. The original message stays unchanged in history and exports. The model may repeat shared information in its reply.
 
-Use **All** or **None** to switch a whole section on or off for this chat. In **More → Tools**, choose **Show** to keep a tool in the sidebar and **Default on** to start with it enabled. Hiding a tool disables it for every chat and clears its default. Group actions skip hidden tools.
+Use **All** or **None** to switch a whole section on or off for this chat. In **More → Tools**, use **Show in sidebar** to choose which tools appear and **Default state** to set each one to **On** or **Off**. **All on** and **All off** change the defaults for all visible tools in that section. Hiding a tool disables it for every chat and clears its default. Group actions skip hidden tools.
 
 New chats, temporary chats, copies and branches start with your defaults. A change in the sidebar overrides that tool's default for this chat until you close the app. Compare and speech-only models skip Shared Context.
 
@@ -160,7 +160,7 @@ Branching or duplicating a chat gives the copy its own copy of the files, except
 
 Renaming a chat, whether you do it or the model does, also renames its own workspace folder (not one you picked or chose, or one another chat shares). The letters and numbers at the end, which identify the chat, stay the same. If the folder cannot be renamed (because it is open in another program, say), the chat takes the new name and the folder keeps the old one.
 
-Each call appears in the reply as one line; click it to see what was asked and what came back. **Stop** ends the whole sequence. Exports list the tools a reply used.
+When a reply uses tools, **Working…** shows the steps in order. While the model thinks, the current collapsed thinking step previews its last three lines. The preview disappears when the next step or the answer begins. Click a step to inspect a thought, an intermediate response, or a tool call. Expanded tool calls show **Parameters** and **Result**. Each **Copy** button copies the full original text, even when the preview is shortened or JSON is formatted for readability. The group folds into **Worked for … seconds** when the reply ends. The final answer stays visible. The timer excludes time waiting for your answers or file approvals and stops when the final answer begins. Older chats keep their thoughts together if the original order was never recorded. **Stop** ends the whole sequence. Exports list the tools a reply used.
 
 ## Reply formatting
 

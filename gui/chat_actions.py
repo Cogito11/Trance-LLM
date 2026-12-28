@@ -242,9 +242,18 @@ class ChatActionsMixin:
         self.speech.message_changed(message)
         previous = (message.get("content",""), message.get("edited"))
         message["content"], message["edited"] = text, True
-        for record in message.get("tools") or []: record["at"] = 0          # the places they happened are gone with the old words
+        records = message.get("tools") or []
+        offsets = [record.get("at", 0) for record in records]
+        activity = message.get("activity")
+        for record in records: record["at"] = 0
+        if activity:
+            # Edited text replaces all output spans. The original thoughts and calls keep their order.
+            message["activity"] = [s for s in activity if s["kind"] != "content"]
+            message["activity"].append({"kind": "content", "start": 0, "end": len(text)})
         if any(c is chat for c in self.chats) and not self._save_chats(chat):
             message["content"] = previous[0]
+            for record, at in zip(records, offsets): record["at"] = at
+            if activity: message["activity"] = activity
             if previous[1] is None: message.pop("edited", None)
             else: message["edited"] = previous[1]
             return

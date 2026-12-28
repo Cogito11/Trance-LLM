@@ -14,24 +14,24 @@ from .workspace import PICTURE_SUFFIXES, Change, Workspace, WorkspaceError
 
 # key -> (title, what the switch says). The key is also the function name the model calls.
 WORKSPACE = {
-    "list_files": ("List files", "See what is in this chat's folder"),
+    "list_files": ("List files", "See the files and folders in this workspace"),
     "search_files": ("Search files", "Find text in file names and contents"),
-    "read_file": ("Read files", "Open text files in this chat's folder"),
-    "create_folder": ("Create folders", "Add new folders"),
-    "create_file": ("Create files", "Add new text files"),
-    "edit_file": ("Edit files", "Change existing files"),
+    "read_file": ("Read files", "Read text files or view images with a vision model"),
+    "create_folder": ("Create folders", "Organize workspace files in new subfolders"),
+    "create_file": ("Create files", "Save a new text file without overwriting existing files"),
+    "edit_file": ("Edit files", "Replace matching text in an existing file"),
     "rename_file": ("Rename files", "Rename or move files within the folder"),
 }
 UTILITIES = {
-    "calculate": ("Calculator", "Exact arithmetic and math functions"),
-    "convert_units": ("Unit converter", "Length, mass, temperature, data and more"),
+    "calculate": ("Calculator", "Evaluate arithmetic expressions and math functions"),
+    "convert_units": ("Unit converter", "Convert lengths, weights, temperatures and more"),
     "date_math": ("Date arithmetic", "Add to dates and count days between them"),
-    "random_number": ("Random numbers", "Draw numbers from a range"),
-    "count_text": ("Word and character counter", "Words, characters, lines and sentences"),
+    "random_number": ("Random numbers", "Pick one or more numbers within a range"),
+    "count_text": ("Word and character counter", "Count words, characters, lines and sentences"),
     "format_json": ("JSON formatter", "Validate, format or minify JSON"),
     "search_text": ("Text search", "Find words and phrases, with line numbers"),
-    "analyze_csv": ("CSV analysis", "Column totals, averages and groups"),
-    "ask_user": ("Ask a question", "Pause for a choice or a written answer"),
+    "analyze_csv": ("CSV analysis", "Summarize columns and group rows by value"),
+    "ask_user": ("Ask a question", "Offer choices and wait for your selection or written answer"),
     "rename_chat": ("Rename chat", "Let the model name this chat and its folder"),
 }
 WRITES = ("create_folder", "create_file", "edit_file", "rename_file")

@@ -10,6 +10,7 @@ from functools import partial
 from PySide6.QtCore import QObject
 
 from . import agent_tools, tool_session
+from .activity import WorkLog
 from .attachments import MAX_PICTURES, load_picture, picture_url
 from .storage import is_unnamed
 
@@ -48,6 +49,7 @@ class ToolFlow(QObject):
     def _reset(self):
         self._writing = self._stop_requested = self._close_after_write = False
         self._question = None
+        self._work = None
         self._model = ""
         self._records, self._next, self._waiting = [], 0, None
         self._text_start = self._thinking_start = 0
@@ -84,6 +86,7 @@ class ToolFlow(QObject):
         """Begin a reply that may use ``enabled`` tools; returns what to send first."""
         self.end()
         self._model = model
+        self._work = WorkLog(self.window._active_message())
         chat, panel = self.window.reply_chat, self.window.agent_tools
         self._sees = bool(self.window.abilities["vision"])
         self.session = tool_session.ToolSession(
@@ -94,6 +97,7 @@ class ToolFlow(QObject):
     def end(self):
         """Forget the exchange. Anything still waiting is marked as not run."""
         self.window.jobs.cancel("reply_tool")
+        if self._work is not None: self._work.finish()
         if self._question is not None: self.window.question_prompt.finish()
         waiting = self._waiting is not None
         for record in self._records:
@@ -104,6 +108,7 @@ class ToolFlow(QObject):
 
     def text_break(self, message: dict, key: str) -> str:
         """What goes between the words written before a tool call and those written after it."""
+        if self._work is not None: self._work.text(key)
         attribute = "_break_thinking" if key == "thinking" else "_break_text"
         if not getattr(self, attribute): return ""
         setattr(self, attribute, False)
@@ -122,7 +127,8 @@ class ToolFlow(QObject):
         self._last_event = event
         content, thinking = message.get("content", ""), message.get("thinking", "")
         records = session.begin_round(calls, len(content))
-        message.setdefault("tools", []).extend(records)
+        self._work.calls(records)
+        self.window._request_render()
         if reason == "length":                      # the arguments were cut off part way; running them would do the wrong thing
             for record in records:
                 record.update(status="error", label="Tool request cut off by the reply limit", result="Not run: the reply limit cut this request off.")
@@ -180,6 +186,7 @@ class ToolFlow(QObject):
             self.session.calls += 1
         if outcome.status == "question":
             record["label"] = outcome.label
+            self._work.pause()
             self._question = outcome.question
             self.window.question_prompt.ask(self._question)
             self.sync_question()
@@ -194,6 +201,7 @@ class ToolFlow(QObject):
             self._apply(outcome.change)
             return
         record["label"] = outcome.label
+        self._work.pause()
         self._waiting = outcome.change
         chat = self.window.reply_chat
         self.window._render_active()
@@ -247,6 +255,7 @@ class ToolFlow(QObject):
         self._finish_question(outcome)
 
     def _finish_question(self, outcome):
+        self._work.resume()
         self._question = None
         self.window.question_prompt.finish()
         self.window._update_status()
@@ -258,6 +267,7 @@ class ToolFlow(QObject):
         if self.session is None or self._waiting is None: return
         if choice == "stop":
             self.abort(); return
+        self._work.resume()
         change, self._waiting = self._waiting, None
         record = self._records[self._next]
         if choice == "approve" and record["name"] in self._allowed():

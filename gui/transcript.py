@@ -16,10 +16,11 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QTextBrowser, QToolTip
 from . import media
+from .activity import steps_for
 from .storage import has_user_input, audio_clips
 from .markdown import (
     CODE_BODY_PAD, CODE_HEAD_PAD, COPY_SCHEME, TABLE_PAD, mark_copied, named_targets,
-    to_html as to_markdown_html
+    tool_field_html, tool_divider_html, to_html as to_markdown_html
 )
 from .library import format_size
 from .theme import COLORS as C
@@ -158,6 +159,10 @@ class Transcript(QTextBrowser):
         # they scroll up. Qt lays a redrawn document out lazily, so the scroll range changes *after* setHtml returns;
         # position is therefore decided by remembered intent (_stick) and re-applied whenever the range changes.
         self._stick, self._programmatic, self._restore = True, False, None
+        self._copied_tool = None
+        self._tool_copy_timer = QTimer(self)
+        self._tool_copy_timer.setSingleShot(True)
+        self._tool_copy_timer.timeout.connect(self._forget_tool_copy)
         self._copied = ""                  # the code that was just copied, so its Copy link can say "Copied" for a moment
         bar = self.verticalScrollBar()
         bar.valueChanged.connect(self._value_changed)
@@ -240,6 +245,9 @@ class Transcript(QTextBrowser):
     def _cost(message: dict) -> int:
         """Roughly how much there is to lay out for one message."""
         thinking = len(message.get("thinking", "")) if message.get("thinking_open") else 0
+        if message.get("work_open") and any(s.get("open") and s.get("kind") == "thinking"
+                                             for s in message.get("activity") or []):
+            thinking = len(message.get("thinking", ""))
         return 100 + len(message.get("content", "")) + min(thinking, THINK_PAGE) + 200 * len(message.get("tools") or [])
 
     def _window_start(self, messages: list, end: int) -> int:
@@ -421,6 +429,23 @@ class Transcript(QTextBrowser):
             except (ValueError, IndexError): return
             message["thinking_open"] = not self.thinking_opened(message)
             self.restyle()
+        elif url.scheme() in ("work", "step"):
+            parts = url.path().split(":")
+            if not all(part.isdigit() and len(part) < 10 for part in parts): return
+            message = self._message(int(parts[0]))
+            if not message.get("tools"): return
+            if url.scheme() == "work" and len(parts) == 1:
+                message["work_open"] = not self._work_open(message)
+            elif url.scheme() == "step" and len(parts) == 2:
+                steps = steps_for(message)
+                number = int(parts[1])
+                if number >= len(steps): return
+                step = steps[number]
+                step["open"] = not step.get("open")
+                message["activity"] = steps
+            self.restyle()
+        elif url.scheme() == "toolcopy":
+            self._copy_tool_field(url.path())
         elif url.scheme() == "tool":
             messages = getattr(self, "_last", ([],))[0]
             try:
@@ -436,6 +461,24 @@ class Transcript(QTextBrowser):
             QDesktopServices.openUrl(url)        # only when the reader clicks; nothing is ever fetched automatically
         elif url.scheme() == COPY_SCHEME.rstrip(":"):
             self.copy_code(unquote(url.toEncoded().data().decode("ascii", "replace")[len(COPY_SCHEME):]))
+
+    def _copy_tool_field(self, path):
+        match = re.fullmatch(r"([0-9]{1,9}):([0-9]{1,9}):(arguments|result)", path)
+        if not match: return
+        index, number, field = match.groups()
+        message = self._message(int(index))
+        tools = message.get("tools") or []
+        if not self._work_open(message) or int(number) >= len(tools): return
+        record = tools[int(number)]
+        if not record.get("open") or not record.get(field): return
+        QGuiApplication.clipboard().setText(str(record[field]))
+        self._copied_tool = (id(record), field)
+        self._tool_copy_timer.start(1600)
+        self.restyle()
+
+    def _forget_tool_copy(self):
+        self._copied_tool = None
+        self.restyle()
 
     def copy_code(self, code: str):
         """Put a code block on the clipboard and show "Copied" on its link for a moment."""
@@ -498,19 +541,24 @@ class Transcript(QTextBrowser):
         link = f'<a href="think:{index}" style="color:{muted};text-decoration:none">{arrow} {title}</a>'
         if not opened and not waiting:                                                              # finished and folded: only the header, with space before the answer
             return f'<p style="font-size:12px;margin-top:0px;margin-bottom:12px">{link}</p>'
-        if opened:
-            inner = self._reasoning_html(index, message, thinking)
-            head_gap = 6
-        else:                                                                                       # still thinking, folded: the last few lines written
-            room = max(40, self.viewport().width() - 2 * PAGE_SIDE - 2 * THINK_PAD - 16)
-            lines = "<br>".join(html.escape(line) for line in self._preview_lines(thinking, self._thinking_font(), room))
-            inner = (f'<p style="margin-top:0px;margin-bottom:0px;color:{muted};font-size:12px;font-style:italic;white-space:pre">{lines}</p>')
-            head_gap = 4
+        if not opened: return self._thinking_preview(link, thinking, standalone=True)
+        return self._outlined_step(link, self._reasoning_html(index, message, thinking), 6, standalone=True)
+
+    def _thinking_preview(self, link, thinking, *, standalone=False):
+        """Show the most recent wrapped lines of the active, folded thought."""
+        room = max(40, self.viewport().width() - 2 * PAGE_SIDE - 2 * THINK_PAD - 16)
+        lines = "<br>".join(html.escape(line) for line in self._preview_lines(thinking, self._thinking_font(), room))
+        inner = f'<p style="margin-top:0px;margin-bottom:0px;color:{C["text_muted"]};font-size:12px;font-style:italic;white-space:pre">{lines}</p>'
+        return self._outlined_step(link, inner, 4, standalone=standalone)
+
+    def _outlined_step(self, link, inner, head_gap=8, *, standalone=False):
+        """One rounded outline for a visible thinking block or an expanded work step."""
         self._think_width = self.viewport().width()
         # The sides' padding is the cell's. The padding above and below is two blank lines (the first carries the mark): Qt's
         # own vertical cell padding is not the same on every side, and the outline is drawn from these two lines, so they set it exactly.
         gap = f'<p style="margin-top:0px;margin-bottom:0px;font-size:{THINK_PAD_FONT}px">'
-        return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:8px;margin-bottom:14px"><tr><td style="padding-left:{THINK_PAD}px;padding-right:{THINK_PAD}px">'
+        above, below = (8, 14) if standalone else (5, 8)
+        return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:{above}px;margin-bottom:{below}px"><tr><td style="padding-left:{THINK_PAD}px;padding-right:{THINK_PAD}px">'
                 f'{gap}{THINK_MARK}&nbsp;</p><p style="font-size:12px;margin-top:0px;margin-bottom:{head_gap}px">{link}</p>{inner}{gap}&nbsp;</p></td></tr></table>')
 
     def _reasoning_html(self, index: int, message: dict, thinking: str) -> str:
@@ -540,27 +588,81 @@ class Transcript(QTextBrowser):
         if status == "pending" and record.get("label"):
             label = "Waiting for your answer" if record.get("name") == "ask_user" else f"Waiting for your approval: {label}"
         opened = bool(record.get("open"))
-        line = (f'<p style="font-size:12px;margin-top:4px;margin-bottom:{4 if opened else 8}px"><span style="color:{color}">{mark}</span>&nbsp; '
-                f'<a href="tool:{index}:{number}" style="color:{C["text_muted"]};text-decoration:none">{html.escape(label)} {"\u25be" if opened else "\u25b8"}</a></p>')
-        if not opened: return line
-        def clip(value):
-            value = self._strip(str(value or ""))
-            return value if len(value) <= 4000 else value[:4000] + "\n\u2026"
-        detail = f"{record.get('name', '')} {clip(record.get('arguments'))}\n\n{clip(record.get('result'))}".strip()
-        return line + (f'<p style="font-family:DejaVu Sans Mono;font-size:11px;color:{C["text_subtle"]};margin-top:0px;margin-bottom:10px;margin-left:18px;'
-                       f'white-space:pre-wrap">{html.escape(detail).replace(chr(10), "<br>")}</p>')
+        arrow = "▾" if opened else "▸"
+        link = (f'<a href="tool:{index}:{number}" style="color:{C["text_muted"]};text-decoration:none">{arrow} {html.escape(label)}</a>'
+                f'&nbsp; <span style="color:{color}">{mark}</span>')
+        if not opened: return self._folded_step(link)
 
-    def _reply_with_tools(self, index: int, message: dict, content: str) -> str:
-        """A reply that used tools: its words, with each call shown where it was made."""
-        parts, position = [], 0
-        for number, record in enumerate(message["tools"]):
-            at = max(position, min(len(content), record.get("at", 0)))
-            if content[position:at].strip(): parts.append(to_markdown_html(content[position:at]))
-            position = at
-            parts.append(self._tool_html(index, number, record))
-        if content[position:].strip(): parts.append(to_markdown_html(content[position:], live=message.get("status") == "generating"))
-        elif message.get("status") == "generating" and all(r.get("status") != "pending" for r in message["tools"]):
-            parts.append(f'<p style="color:{C["text_muted"]};margin-top:0px;margin-bottom:0px">Generating\u2026</p>')
+        def section(field, title, empty, name=""):
+            text = str(record.get(field) or "")
+            return tool_field_html(title, text, f"toolcopy:{index}:{number}:{field}",
+                                   self._copied_tool == (id(record), field), empty=empty, name=name)
+
+        name = str(record.get("name") or "Tool")
+        inner = (section("arguments", "Parameters", "None", name) + tool_divider_html()
+                 + section("result", "Result", "Waiting for result…" if status == "pending" else "No result"))
+        return self._outlined_step(link, self._strip(inner))
+
+    @staticmethod
+    def _folded_step(link):
+        return f'<p style="font-size:12px;margin-left:16px;margin-top:4px;margin-bottom:8px">{link}</p>'
+
+    @staticmethod
+    def _work_open(message):
+        return message.get("work_open", message.get("status") == "generating")
+
+    @staticmethod
+    def _duration(seconds):
+        if not isinstance(seconds, (float, int)): return ""
+        if seconds < 1: return " for <1 second"
+        return f" for {seconds:.0f} second{'s' if round(seconds) != 1 else ''}"
+
+    def _activity_text(self, index, number, message, step, active):
+        kind = step["kind"]
+        thinking = kind == "thinking"
+        if thinking:
+            title = "Thinking…" if active else "Thought" + self._duration(step.get("seconds"))
+        else:
+            title = "Intermediate output"
+        opened = step.get("open", False)
+        arrow = "▾" if opened else "▸"
+        link = (f'<a href="step:{index}:{number}" style="color:{C["text_muted"]};text-decoration:none">'
+                f'{arrow} {html.escape(title)}</a>')
+        if not opened and not (thinking and active): return self._folded_step(link)
+        text = self._strip(message.get(kind, "")[step["start"]:step.get("end")]).strip()
+        if not opened: return self._thinking_preview(link, text)
+        inner = self._reasoning_html(index, message, text) if thinking else to_markdown_html(text)
+        return self._outlined_step(link, inner)
+
+    def _reply_with_tools(self, index: int, message: dict) -> str:
+        """Group activity in stream order. Only the final output sits outside the disclosure."""
+        tools = message["tools"]
+        live = message.get("status") == "generating"
+        opened = self._work_open(message)
+        steps = steps_for(message)
+        end = len(steps)
+        answer = ""
+        if steps and steps[-1]["kind"] == "content":
+            end -= 1
+            answer = self._strip(message.get("content", "")[steps[-1]["start"]:])
+        title = "Working…" if live else "Worked" + self._duration(message.get("work_seconds"))
+        count = len(tools)
+        summary = f"{count} tool call{'s' if count != 1 else ''}"
+        errors = sum(r.get("status") == "error" for r in tools)
+        if errors: summary += f" · {errors} failed"
+        arrow = "▾" if opened else "▸"
+        parts = [f'<p style="font-size:12px;margin-top:0px;margin-bottom:10px">'
+                 f'<a href="work:{index}" style="color:{C["text_subtle"]};text-decoration:none">'
+                 f'<b>{arrow} {html.escape(title)}</b> &nbsp;·&nbsp; {summary}</a></p>']
+        if opened:
+            for n in range(end):
+                step = steps[n]
+                if step["kind"] == "tool":
+                    number = step["index"]
+                    parts.append(self._tool_html(index, number, tools[number]))
+                else:
+                    parts.append(self._activity_text(index, n, message, step, live and n == len(steps) - 1))
+        if answer.strip(): parts.append(to_markdown_html(answer, live=live))
         return "".join(parts)
 
     def _replace_reply(self, start, markup):
@@ -609,7 +711,8 @@ class Transcript(QTextBrowser):
                 user = m["role"] == "user"
                 role = "You" if user else (m.get("model_name") or "Trance")
                 color = C["text_subtle"] if user else C["accent"]
-                content = self._strip(m.get("content", ""))
+                content = m.get("content", "")
+                if user or not m.get("tools"): content = self._strip(content)
                 bubble = user and self._actions                                                # your messages sit in a bubble beside the replies
                 pictures = self._images_html(m) + self._files_html(m) if bubble else ""
                 if bubble and not content.strip(): text = ""                                   # pictures with no words: no empty bubble
@@ -620,7 +723,7 @@ class Transcript(QTextBrowser):
                     text = (spacer(above) + f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px;margin-left:{left}px;margin-right:{right}px">'
                             f'{BUBBLE_MARK}{html.escape(content).replace(chr(10), "<br>")}</p>' + spacer(below))
                 elif user: text = f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px">{html.escape(content).replace(chr(10), "<br>")}</p>'
-                elif m.get("tools"): text = self._reply_with_tools(index, m, content)
+                elif m.get("tools"): text = self._reply_with_tools(index, m)
                 elif content.strip(): text = to_markdown_html(content, live=m.get("status") == "generating")
                 elif m.get("status") == "generating": text = "" if m.get("thinking") else f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">{"Generating speech" if m.get("speech_mode") == "speak" else "Generating"}\u2026</p>'
                 elif m.get("audio") and self._audio is not None: text = ""                     # a spoken reply: the player below is the reply
@@ -643,7 +746,7 @@ class Transcript(QTextBrowser):
                 elif not user and self._audio is not None and m.get("speech_error"):          # the text was written but could not be spoken: say so where the player would be
                     audio_html = f'<p style="color:{C["warning"]};font-size:12px;margin-top:8px;margin-bottom:0px">Couldn\u2019t turn this reply into speech: {html.escape(str(m["speech_error"]))}</p>'
                 blocks.append(("" if bubble else f'<p style="color:{color};font-size:12px;margin-top:0px;margin-bottom:8px"><b>{html.escape(role.upper())}</b></p>')
-                              + ("" if user else self._thinking_html(index, m)) + pictures + text + audio_html + note_html + footer_html
+                              + ("" if user or m.get("tools") else self._thinking_html(index, m)) + pictures + text + audio_html + note_html + footer_html
                               + f'<p style="margin-top:0px;margin-bottom:0px;font-size:{14 if footer else 26}px">&nbsp;</p>')     # the gap between messages
                 if self._actions: blocks[-1] = re.sub(r"(<(?:p|h[1-6]|li|pre)\b[^>]*>)", "\\1" + MESSAGE_MARK, blocks[-1], count=1)
             if self._end is not None:

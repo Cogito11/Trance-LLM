@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtTest import QTest
+from PySide6.QtGui import QGuiApplication
 
 from gui import agent_tools, tool_session
 
@@ -165,6 +166,22 @@ class QuestionTests(Case):
 
 
 class SwitchTests(Case):
+    def test_default_switch_keyboard_bulk_actions_and_hidden_rows(self):
+        w = self.w
+        w.nav[10].click()
+        page = w.tools_page
+        state = page.defaults["calculate"]
+        state.setFocus()
+        QTest.keyClick(state, Qt.Key.Key_Space)
+        self.assertTrue(state.isChecked())
+        self.assertIn("calculate", w.agent_tools.enabled_keys)
+        page.shown["ask_user"].click()
+        page._all(agent_tools.UTILITIES, True)
+        self.assertFalse(page.defaults["ask_user"].isEnabled())
+        self.assertEqual(w.agent_tools.enabled_keys, set(agent_tools.UTILITIES) - {"ask_user"})
+        page._all(agent_tools.UTILITIES, False)
+        self.assertFalse(w.agent_tools.enabled_keys)
+
     def test_visibility_and_defaults_persist_but_individual_overrides_do_not(self):
         w = self.w
         w.nav[10].click()
@@ -491,12 +508,188 @@ class FlowTests(Case):
         self.answers("It is 42.")
         w.transcript.render(w.current_chat["messages"])
         shown = w.transcript.toPlainText()
+        self.assertIn("Worked for", shown)
+        self.assertIn("2 tool calls", shown)
+        self.assertIn("1 failed", shown)
+        self.assertIn("It is 42.", shown)
+        self.assertNotIn("6*7", shown)
+        w.transcript.anchorClicked.emit(QUrl("work:1"))
+        self.assertNotIn("Let me work it out.", w.transcript.toPlainText())
+        w.transcript.anchorClicked.emit(QUrl("step:1:0"))
+        shown = w.transcript.toPlainText()
         for text in ("Let me work it out.", "It is 42.", "6*7"):
             self.assertIn(text, shown)
         self.assertNotIn('"expression"', shown)
         w.transcript.anchorClicked.emit(QUrl("tool:1:1"))
-        self.assertIn('calculate {"expression": "6*7"}', w.transcript.toPlainText())
+        shown = w.transcript.toPlainText()
+        self.assertIn("Parameters · calculate", shown)
+        self.assertIn('"expression": "6*7"', shown)
+        self.assertIn("Result", shown)
+        self.assertEqual(shown.count("Copy"), 2)
+        self.assertEqual(len(w.transcript._thinks), 2)  # intermediate text and call, no outer outline
         w.transcript.anchorClicked.emit(QUrl("tool:9:9"))                 # a stale link does nothing
+
+    def test_only_the_active_folded_thought_previews_its_last_three_lines(self):
+        w = self.w
+        view = w.transcript
+        self.send()
+        w._thinking_delta("Previous thought")
+        self.asks(call("calculate", {"expression": "1+1"}))
+        w._thinking_delta("First line")
+        view.render(w.current_chat["messages"], streaming=True)
+        self.assertIn("First line", view.toPlainText())
+        self.assertNotIn("Previous thought", view.toPlainText())
+        w._thinking_delta("\nSecond line\nThird line\nFourth line")
+        view.render(w.current_chat["messages"], streaming=True)
+        self.assertEqual(len(view._thinks), 1)
+        self.assertNotIn("First line", view.toPlainText())
+        for line in ("Second line", "Third line", "Fourth line"):
+            self.assertIn(line, view.toPlainText())
+        view.anchorClicked.emit(QUrl("step:1:2"))
+        self.assertIn("First line", view.toPlainText())
+        view.anchorClicked.emit(QUrl("step:1:2"))
+        self.assertNotIn("First line", view.toPlainText())
+        self.assertIn("Fourth line", view.toPlainText())
+        view.anchorClicked.emit(QUrl("work:1"))
+        self.assertNotIn("Fourth line", view.toPlainText())
+        view.anchorClicked.emit(QUrl("work:1"))
+        self.assertIn("Fourth line", view.toPlainText())
+        w._delta("Answer")
+        view.render(w.current_chat["messages"], streaming=True)
+        self.assertNotIn("Fourth line", view.toPlainText())
+        self.assertFalse(view._thinks)
+        self.answers("!")
+
+    def test_interleaved_thinking_output_and_tools_reopen_in_order(self):
+        w = self.w
+        with patch("gui.activity.monotonic", return_value=0.) as clock:
+            self.send()
+            clock.return_value = 1
+            w._thinking_delta("First thought")
+            clock.return_value = 4
+            self.asks(call("calculate", {"expression": "1+1"}))
+            self.assertIn("Working", w.transcript.toPlainText())
+            clock.return_value = 5
+            w._thinking_delta("Second thought")
+            clock.return_value = 7
+            self.asks(call("calculate", {"expression": "2+3"}), text="An intermediate answer")
+            clock.return_value = 8
+            w._delta("Final answer")
+            clock.return_value = 24
+            self.answers("!")
+        self.assertEqual(self.reply["work_seconds"], 8)
+        self.assertEqual(self.reply["thinking_seconds"], 5)
+        w.close()
+        again = self.window()
+        view = again.transcript
+        self.assertIn("Worked for 8 seconds", view.toPlainText())
+        self.assertIn("Final answer!", view.toPlainText())
+        self.assertNotIn("First thought", view.toPlainText())
+        for link in ("work:1", "step:1:0", "step:1:2", "step:1:3"):
+            view.anchorClicked.emit(QUrl(link))
+        text = view.toPlainText()
+        order = [text.index(piece) for piece in ("First thought", "1+1", "Second thought", "An intermediate answer", "2+3", "Final answer!")]
+        self.assertEqual(order, sorted(order))
+        view.anchorClicked.emit(QUrl("step:1:2"))
+        self.assertNotIn("Second thought", view.toPlainText())
+        self.assertIn("First thought", view.toPlainText())
+        view.anchorClicked.emit(QUrl("work:1"))
+        self.assertNotIn("First thought", view.toPlainText())
+        self.assertIn("Final answer!", view.toPlainText())
+
+    def test_expanded_activity_uses_independent_outlines_and_exact_copy_actions(self):
+        view = self.w.transcript
+        args = '{"input":"<tag> & 100%","value":[1,true]}'
+        result = "start\n" + "a" * 4500 + "end\n"
+        record = dict(name="test", label="Ran test", arguments=args, result=result, status="ok", at=6)
+        view.render([dict(role="assistant", status="complete", tools=[record], thinking="Check", content="Notes.Final")])
+        def click(link): view.anchorClicked.emit(QUrl(link))
+        click("work:0")
+        self.assertFalse(view._thinks)
+        for expected, link in enumerate(("step:0:0", "step:0:1", "tool:0:0"), 1):
+            click(link)
+            self.assertEqual(len(view._thinks), expected)
+        self.assertIn("Preview shortened", view.toPlainText())
+        self.assertIn("<tag> & 100%", view.toPlainText())
+        self.assertNotIn("aend", view.toPlainText())
+        for field, value in (("arguments", args), ("result", result)):
+            click("toolcopy:0:0:" + field)
+            self.assertEqual(QGuiApplication.clipboard().text(), value)
+            self.assertEqual(view.toPlainText().count("Copied"), 1)
+        view._forget_tool_copy()
+        self.assertEqual(view.toPlainText().count("⧉ Copy"), 2)
+        click("tool:0:0")
+        self.assertEqual(len(view._thinks), 2)
+        self.assertNotIn("Parameters", view.toPlainText())
+        click("toolcopy:0:0:arguments")
+        self.assertEqual(QGuiApplication.clipboard().text(), result)
+        click("work:0")
+        self.assertFalse(view._thinks)
+        self.assertIn("Final", view.toPlainText())
+
+    def test_open_pending_tool_result_refreshes_when_the_call_finishes(self):
+        view = self.w.transcript
+        self.create()
+        view.anchorClicked.emit(QUrl("tool:1:0"))
+        self.assertIn("Waiting for result", view.toPlainText())
+        self.assertEqual(view.toPlainText().count("Copy"), 1)
+        self.w.approval_prompt.decline_button.click()
+        self.wait_for_tools()
+        self.assertNotIn("Waiting for result", view.toPlainText())
+        self.assertEqual(view.toPlainText().count("Copy"), 2)
+        self.assertEqual(len(view._thinks), 1)
+        self.answers()
+        self.assertFalse(view._thinks)
+
+    def test_work_time_skips_question_and_file_decisions(self):
+        self.switch("ask_user")
+        with patch("gui.activity.monotonic", return_value=10.) as clock:
+            self.send()
+            clock.return_value = 12
+            self.asks(call("ask_user", {"question": "Which?", "options": ["One", "Two"]}),
+                      call("create_file", {"path": "n.txt", "content": "notes"}))
+            clock.return_value = 60
+            self.w.question_prompt.decline.click()
+            self.wait_for_tools()
+            clock.return_value = 240
+            self.w.approval_prompt.decline_button.click()
+            self.wait_for_tools()
+            clock.return_value = 243
+            self.answers()
+        self.assertEqual(self.reply["work_seconds"], 5)
+        self.assertEqual([s["index"] for s in self.reply["activity"][:2]], [0, 1])
+
+    def test_thinking_without_calls_keeps_the_original_disclosure(self):
+        self.send()
+        self.w._thinking_delta("Standalone thought")
+        self.answers()
+        self.assertNotIn("activity", self.reply)
+        self.assertNotIn("Worked", self.w.transcript.toPlainText())
+        self.w.transcript.anchorClicked.emit(QUrl("think:1"))
+        self.assertIn("Standalone thought", self.w.transcript.toPlainText())
+
+    def test_legacy_chats_keep_one_thinking_block_and_the_final_answer(self):
+        view = self.w.transcript
+        view.render([dict(role="assistant", status="complete", thinking="Old reasoning", content="Before. After.",
+                          tools=[dict(name="calculate", at=7, status="ok")])])
+        self.assertIn("After.", view.toPlainText())
+        self.assertNotIn("Before.", view.toPlainText())
+        for link in ("work:0", "step:0:0", "step:0:1"):
+            view.anchorClicked.emit(QUrl(link))
+        self.assertIn("Before.", view.toPlainText())
+        self.assertIn("Old reasoning", view.toPlainText())
+
+    def test_edited_tool_answer_remains_visible_and_keeps_prior_thoughts(self):
+        self.send()
+        self.w._thinking_delta("Earlier thought")
+        self.asks(call("calculate", {"expression": "6*7"}), text="Earlier update")
+        self.answers()
+        self.w._apply_edit(self.w.current_chat["id"], 1, "Edited")
+        self.assertIn("Edited", self.w.transcript.toPlainText())
+        for link in ("work:1", "step:1:0"):
+            self.w.transcript.anchorClicked.emit(QUrl(link))
+        self.assertIn("Earlier thought", self.w.transcript.toPlainText())
+        self.assertNotIn("Earlier update", self.w.transcript.toPlainText())
 
     def test_the_next_message_replays_the_tool_use_only_while_tools_are_on(self):
         self.send()

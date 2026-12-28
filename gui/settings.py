@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFrame, QGr
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
-from .theme import DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
+from .theme import COLORS as C, DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
 from .update_card import UpdateCard
 from .home_ui import StorageCard
 from . import storage
@@ -597,57 +597,111 @@ def _scrolling_page(page: QWidget, title: str, trailing: QWidget | None = None) 
     return layout
 
 
+class _DefaultSwitch(QCheckBox):
+    """A keyboard-accessible switch with its state visible even without colour."""
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(62, 28)
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on = self.isChecked()
+        if not self.isEnabled(): painter.setOpacity(.4)
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(C["accent"]), 1))
+            painter.drawRoundedRect(QRectF(.5, .5, 61, 27), 14, 14)
+        track = ("accent", "accent_hi") if on else ("border_strong", "border_hover")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(C[track[int(self.underMouse())]]))
+        painter.drawRoundedRect(QRectF(3, 3, 56, 22), 11, 11)
+        ink = QColor(C["on_accent"] if on else C["text"])
+        painter.setBrush(ink)
+        painter.drawEllipse(QRectF(39 if on else 6, 6, 16, 16))
+        font = self.font()
+        font.setPixelSize(11)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(ink)
+        painter.drawText(QRectF(6 if on else 23, 3, 33, 22), Qt.AlignmentFlag.AlignCenter, "On" if on else "Off")
+
+
 class ToolsPage(QWidget):
     """Choose which switches appear and their initial state across chats."""
     changed = Signal(list, list)
+    SECTIONS = (
+        ("Shared context", "Include these details with each message so the model can use them without asking.", OPTIONS),
+        ("Workspace", "Let the model work with files in the chat’s workspace. File changes still follow your approval setting.", GROUPS["tool_workspace"][1]),
+        ("Utilities", "Give the model local tools for calculations, text, data and conversation tasks.", GROUPS["tool_utilities"][1]),
+    )
 
     def __init__(self, preferences):
         super().__init__()
         self.defaults, self.shown = {}, {}
         layout = _scrolling_page(self, "Tools")
-        note = QLabel("Choose which tools appear in the chat sidebar and which start on. "
-                      "Individual chat choices last until you close the app. Hiding a tool turns it off in every chat.")
-        note.setWordWrap(True)
-        note.setObjectName("aboutValue")
-        layout.addWidget(note)
+        layout.addWidget(self._label("Set the defaults for your chats. You can override them in the chat sidebar until you close the app. "
+                                    "Hiding a tool turns it off in every chat.", "aboutValue"))
         defaults, hidden = preferences.get("default_tools"), preferences.get("hidden_tools")
-        for name, tools in (("SHARED CONTEXT", OPTIONS), *GROUPS.values()):
+        for title, summary, tools in self.SECTIONS:
             card = QFrame()
             card.setObjectName("settingsCard")
-            grid = QGridLayout(card)
-            grid.setContentsMargins(18, 14, 18, 14)
+            box = QVBoxLayout(card)
+            box.setContentsMargins(18, 16, 18, 14)
+            box.setSpacing(6)
+            header = QHBoxLayout()
+            header.addWidget(self._label(title, "findHeading"), 1)
+            actions = GroupActions(title + " defaults", lambda on, keys=tools: self._all(keys, on))
+            actions.all.setText("All on")
+            actions.none.setText("All off")
+            header.addWidget(actions)
+            box.addLayout(header)
+            box.addWidget(self._label(summary, "muted"))
+            box.addSpacing(6)
+            grid = QGridLayout()
             grid.setColumnStretch(0, 1)
-            grid.setHorizontalSpacing(14)
-            grid.setVerticalSpacing(12)
-            heading = QLabel(name)
-            heading.setObjectName("eyebrow")
-            grid.addWidget(heading, 0, 0)
-            actions = GroupActions(name + " defaults", lambda on, keys=tools: self._all(keys, on))
-            grid.addWidget(actions, 0, 1, 1, 2, Qt.AlignmentFlag.AlignRight)
-            for col, text in enumerate(("Show", "Default on"), 1):
-                label = QLabel(text)
-                label.setObjectName("muted")
-                grid.addWidget(label, 1, col, Qt.AlignmentFlag.AlignCenter)
-            for row, (key, (title, hint)) in enumerate(tools.items(), 2):
-                label = QLabel(title)
-                label.setToolTip(hint)
-                label.setWordWrap(True)
-                grid.addWidget(label, row, 0)
-                for col, (group, action) in enumerate(((self.shown, "Show"), (self.defaults, "Enable by default")), 1):
-                    check = group[key] = QCheckBox()
-                    check.setObjectName("filterCheck")
+            grid.setHorizontalSpacing(18)
+            grid.setVerticalSpacing(8)
+            box.addLayout(grid)
+            for col, text in enumerate(("Tool", "Show in sidebar", "Default state")):
+                label = self._label(text, "toolColumn")
+                if col: label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                grid.addWidget(label, 0, col)
+            for row, (key, (name, hint)) in enumerate(tools.items(), 1):
+                divider = QFrame()
+                divider.setObjectName("setupDivider")
+                divider.setFixedHeight(1)
+                grid.addWidget(divider, 2 * row - 1, 0, 1, 3)
+                info = QVBoxLayout()
+                info.setSpacing(3)
+                info.addWidget(self._label(name, "rowName"))
+                info.addWidget(self._label(hint, "muted"))
+                grid.addLayout(info, 2 * row, 0)
+                show = self.shown[key] = QCheckBox()
+                show.setObjectName("filterCheck")
+                state = self.defaults[key] = _DefaultSwitch()
+                for col, (check, action) in enumerate(((show, "Show in sidebar"), (state, "Enable by default")), 1):
                     check.setCursor(Qt.CursorShape.PointingHandCursor)
-                    check.setAccessibleName(f"{action} {title.lower()}")
+                    check.setAccessibleName(f"{action} · {name}")
                     check.setToolTip(hint)
-                    grid.addWidget(check, row, col, Qt.AlignmentFlag.AlignCenter)
+                    grid.addWidget(check, 2 * row, col, Qt.AlignmentFlag.AlignCenter)
                 visible = not isinstance(hidden, list) or key not in hidden
-                self.shown[key].setChecked(visible)
-                self.defaults[key].setEnabled(visible)
-                self.defaults[key].setChecked(visible and isinstance(defaults, list) and key in defaults)
-                self.shown[key].clicked.connect(lambda on, k=key: self._visibility(k, on))
-                self.defaults[key].clicked.connect(self._save)
+                show.setChecked(visible)
+                state.setEnabled(visible)
+                state.setChecked(visible and isinstance(defaults, list) and key in defaults)
+                show.clicked.connect(lambda on, k=key: self._visibility(k, on))
+                state.clicked.connect(self._save)
             layout.addWidget(card)
         layout.addStretch()
+
+    @staticmethod
+    def _label(text, style):
+        label = QLabel(text)
+        label.setObjectName(style)
+        label.setWordWrap(True)
+        return label
 
     def _visibility(self, key, shown):
         self.defaults[key].setEnabled(shown)

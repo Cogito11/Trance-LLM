@@ -17,6 +17,7 @@ breaks are kept (small models often write poems and lists that way).
 from __future__ import annotations
 
 import html
+import json
 import re
 from functools import lru_cache
 from urllib.parse import quote
@@ -328,6 +329,49 @@ def _rule_html(style: str, *, spacing: str | None = None, color: str | None = No
     """A thin horizontal line. ``<hr>`` would run edge to edge in bright white, so it is drawn as a one-pixel table."""
     return (f'<table width="100%" cellspacing="0" cellpadding="0" style="{spacing or _gap("rule", style)}"><tr>'
             f'<td bgcolor="{color or C["border_strong"]}"><p style="margin:0;font-size:1px;line-height:1px">&nbsp;</p></td></tr></table>')
+
+
+_TOOL_PREVIEW = 4000
+
+
+@lru_cache(maxsize=64)
+def _tool_preview(text: str):
+    """Only reformat complete JSON objects and arrays. Plain results retain their spelling."""
+    if len(text) <= _TOOL_PREVIEW and text.lstrip().startswith(("{", "[")):
+        try:
+            formatted = json.dumps(json.loads(text), ensure_ascii=False, allow_nan=False, indent=2)
+            return formatted[:_TOOL_PREVIEW + 1], "json"
+        except (ValueError, RecursionError):
+            pass
+    return text, "text"
+
+
+def tool_field_html(title: str, text: str, target: str, copied: bool, *, empty: str, name: str = "") -> str:
+    """Display a bounded preview. The link identifies the field, not a copy of its contents."""
+    action = ""
+    if text:
+        color = C["success" if copied else "text_subtle"]
+        caption = "✓&nbsp;Copied" if copied else "⧉&nbsp;Copy"
+        action = (f'<a href="{target}" title="Copy full {title.lower()}" '
+                  f'style="color:{color};text-decoration:none">{caption}</a>')
+    suffix = f' <span style="color:{C["text_muted"]}"> · {html.escape(name)}</span>' if name else ""
+    above = 10 if name else 0
+    head = (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:{above}px;margin-bottom:5px"><tr>'
+            f'<td><p style="margin:0;font-size:12px;color:{C["text_subtle"]}"><b>{title}</b>{suffix}</p></td>'
+            f'<td><p align="right" style="margin:0;font-size:12px">{action}</p></td></tr></table>')
+    if not text:
+        return head + f'<p style="margin:0;font-size:12px;color:{C["text_muted"]}">{empty}</p>'
+    preview, language = _tool_preview(text[:_TOOL_PREVIEW + 1])
+    body = highlight_html(preview[:_TOOL_PREVIEW], language)
+    more = (f'<p style="margin:0;color:{C["text_muted"]};font-size:11px">Preview shortened. Copy for full text.</p>'
+            if len(preview) > _TOOL_PREVIEW else "")
+    return (head + f'<pre style="margin:0;white-space:pre-wrap;line-height:135%"><span '
+            f'style="font-family:DejaVu Sans Mono,Menlo,Consolas,monospace;font-size:12px;color:{C["text"]}">'
+            f'{body}</span></pre>' + more)
+
+
+def tool_divider_html():
+    return _rule_html("thinking", spacing="margin-top:10px;margin-bottom:10px", color=C["border"])
 
 
 def _heading_html(match: re.Match, style: str) -> str:

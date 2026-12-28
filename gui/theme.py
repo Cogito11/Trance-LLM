@@ -312,6 +312,7 @@ QLabel#aboutName {{ font-size: 19px; font-weight: 700; }}
 QLabel#aboutLabel {{ color: {text_muted}; font-size: 13px; }}
 QLabel#aboutValue {{ color: {text}; font-size: 13px; }}
 QFrame#runtimeRow {{ background: {control}; border: 1px solid {border}; border-radius: 10px; }}
+QLabel#toolColumn {{ color: {accent}; font-size: 12px; font-weight: 600; }}
 QLabel#rowName {{ font-weight: 600; }}
 QLineEdit#findSearch {{ padding: 10px 12px; font-size: 14px; border-radius: 8px; }}
 QLabel#findHeading {{ font-size: 18px; font-weight: 700; }}

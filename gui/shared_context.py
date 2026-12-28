@@ -16,13 +16,13 @@ from .widgets import CollapsibleSection
 
 
 OPTIONS = {
-    "datetime": ("Date and time", "Local date and clock time"),
-    "timezone": ("Time zone", "Zone name and UTC offset"),
-    "usage": ("Context usage", "Tokens used and window size"),
-    "model": ("Model information", "Name, format and architecture"),
-    "hardware": ("Hardware information", "CPU, RAM and GPU memory"),
-    "generation": ("Generation settings", "Sampling and reply limits"),
-    "conversation": ("Conversation information", "Message count and chat age"),
+    "datetime": ("Date and time", "Share the current date and local time"),
+    "timezone": ("Time zone", "Include the time zone name and UTC offset"),
+    "usage": ("Context usage", "Report how many tokens are in use and the context limit"),
+    "model": ("Model information", "Identify the loaded model, its format and architecture"),
+    "hardware": ("Hardware information", "Share CPU details, system RAM and GPU memory"),
+    "generation": ("Generation settings", "Include sampling settings and the reply token limit"),
+    "conversation": ("Conversation information", "Include the message count and age of this chat"),
 }
 
 
