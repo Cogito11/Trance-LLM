@@ -180,7 +180,7 @@ class SidebarTests(FooterCase):
         self.w.rename_prompt.input.setText("R&D"); self.w.rename_prompt._submit(); self.settle()
         self.drag("Bravo", self.centre("R&D"))
         self.assertTrue((self.state / "Work/R&D/Bravo.json").is_file())
-        with pick("Show in folder"), patch("gui.app.QDesktopServices.openUrl", return_value=True) as opened:
+        with pick("Show in folder"), patch("PySide6.QtGui.QDesktopServices.openUrl", return_value=True) as opened:
             self.w._show_chat_menu("bravo", QPoint(0, 0))
             self.assertEqual(Path(opened.call_args.args[0].toLocalFile()), self.state / "Work/R&D")
         with pick("Rename folder"): self.w._show_folder_menu(folder, QPoint(0, 0))

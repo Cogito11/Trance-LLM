@@ -1,5 +1,4 @@
 """Local speech controls in the Speech section of More → Runtimes."""
-from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar,

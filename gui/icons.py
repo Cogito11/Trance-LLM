@@ -125,10 +125,15 @@ class LineIconButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         on, hover = self.isEnabled(), self.underMouse() and self.isEnabled()
-        painter.setPen(QPen(QColor(C["accent"] if hover else C["border_strong"] if on else C["border"]), 1.2))
+        checked = self.isChecked() and on
+        painter.setPen(QPen(QColor(C["accent"] if hover or checked else C["border_strong"] if on else C["border"]), 1.2))
         painter.setBrush(QColor(C["hover"]) if hover else Qt.BrushStyle.NoBrush)
+        if checked:
+            wash = QColor(C["accent"])
+            wash.setAlphaF(0.18)
+            painter.setBrush(wash)
         painter.drawEllipse(QRectF(self.rect()).adjusted(1, 1, -1, -1))
-        color = C["accent"] if hover else C["text"] if on else C["text_disabled"]
+        color = C["accent"] if hover or checked else C["text"] if on else C["text_disabled"]
         center = QPointF(self.width() / 2, self.height() / 2)
         if self._kind == "stop":
             box = QRectF(center.x() - 7, center.y() - 7, 14, 14)
@@ -139,7 +144,10 @@ class LineIconButton(QPushButton):
             painter.setClipping(False)
             painter.strokePath(path, QPen(QColor(color), 1.5))
         else:
-            draw_line_icon(painter, self._kind, center, color, size=16 if self.width() >= 34 else 13, width=1.7)
+            speaker = self._kind == "speaker"
+            if speaker and on and not (hover or checked): color = C["text_muted"]
+            draw_line_icon(painter, self._kind, center, color, size=16 if self.width() >= 32 else 13,
+                           width=1.4 if speaker else 1.7)
         painter.end()
 
     def paintEvent(self, event):

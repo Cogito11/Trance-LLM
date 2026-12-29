@@ -9,7 +9,7 @@ from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTemporaryFil
 
 from ..media import wav_info
 from ..runtime import FROZEN, external_environment
-from ..speech_text import split_for_speech
+from ..speech_text import reading_chunks
 
 
 def piper_config(voice):
@@ -72,7 +72,7 @@ class LocalSpeech(QObject):
     def speak(self, executable, voice, text):
         # Piper writes one complete RIFF stream per input line. Use a single
         # process for the message so the voice stays loaded between pieces.
-        lines = [" ".join(s.splitlines()) for s in split_for_speech(text)]
+        lines = reading_chunks(text, piper=True)
         try: config = piper_config(voice)
         except (OSError, ValueError) as error:
             self._fail(f"Could not prepare the Piper voice. {error}")

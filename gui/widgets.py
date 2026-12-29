@@ -193,11 +193,14 @@ class _SectionHeader(QWidget):
         self._chevron.update()
 
 
+COMPOSER_CONTROL_SIZE = 32
+
+
 class ContextRing(QLabel):
     """A compact gauge with the full count available by hover and to screen readers."""
     def __init__(self):
         super().__init__("Context 0% Used")
-        self.setFixedSize(28, 28)
+        self.setFixedSize(COMPOSER_CONTROL_SIZE, COMPOSER_CONTROL_SIZE)
         self.fraction = 0
         self.caption = "0%"
 
@@ -224,7 +227,7 @@ class ContextRing(QLabel):
         painter.setPen(QPen(QColor(C["accent"]), 2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         painter.drawArc(ring, 90 * 16, -round(360 * 16 * self.fraction))
         font = painter.font()
-        font.setPixelSize(9)
+        font.setPixelSize(10)
         if len(self.caption) == 4: font.setStretch(82)
         font.setBold(True)
         painter.setFont(font)
@@ -293,6 +296,7 @@ class ThinkButton(QPushButton):
     def __init__(self, parent=None):
         super().__init__("Think", parent)
         self.setObjectName("thinkToggle"); self.setCheckable(True)
+        self.setFixedHeight(COMPOSER_CONTROL_SIZE)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._levels, self._level, self._can_off = (), "", False
         self.clicked.connect(self._clicked)

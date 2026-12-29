@@ -89,6 +89,102 @@ class ChatSpeechTests(WindowCase):
         combo.setCurrentIndex(combo.findData(self.paths[model]))
         self.assertEqual(self.w.preferences[key + "_model"], self.paths[model])
 
+    def highlighted(self):
+        return [mark.cursor.selectedText() for mark in self.w.transcript.extraSelections()]
+
+    def test_read_aloud_uses_only_the_output_outside_work(self):
+        self.enable("read_aloud", "tts")
+        w = self.w
+        msg = w.current_chat["messages"][1]
+        interim = "Let me check first. "
+        msg.update(content=interim + "The **answer** is five.", thinking="Check the math.",
+                   tools=[dict(name="calculate", label="Calculation", at=len(interim), status="ok")])
+        steps = [dict(kind="thinking", start=0, open=True),
+                 dict(kind="content", start=0, end=len(interim), open=True),
+                 dict(kind="tool", index=0), dict(kind="content", start=len(interim))]
+        for expanded in (False, True):
+            with self.subTest(expanded=expanded), patch.object(w.speech, "_load"):
+                if expanded: msg.update(activity=steps, work_open=True)
+                w._display_chat()
+                w.speech.read_aloud(1)
+                self.assertEqual(w.speech._input, "The answer is five.")
+                w.transcript.reading_position(0, 0, 1000)
+                self.assertEqual(self.highlighted(), ["The"])
+                w.speech.cancel()
+        msg.update(content=interim, activity=steps[:-1])
+        w._display_chat()
+        with patch.object(w.speech, "_load") as load:
+            w.speech.read_aloud(1)
+            load.assert_not_called()
+        self.assertNotIn(1, self.speakers())
+
+    def test_long_reading_reveals_first_word_and_respects_manual_scrolling(self):
+        self.enable("read_aloud", "tts")
+        w = self.w
+        view = w.transcript
+        msg = w.current_chat["messages"][1]
+        interim = "I will look that up. "
+        msg.update(content=interim + "Sunlight contains many colors.\n\n" +
+                   ("Blue light is scattered in the atmosphere.\n\n" * 120),
+                   tools=[dict(name="search", at=len(interim), status="ok")])
+        w._display_chat()
+        self.app.processEvents()
+        bar = view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        self.assertGreater(bar.value(), view.height())
+        with patch.object(w.speech, "_load"):
+            self.click(1)
+            self.app.processEvents()
+            view.reading_position(0, 0, 1000)
+            self.assertEqual(self.highlighted(), ["Sunlight"])
+            self.assertTrue(view.viewport().rect().intersects(next(view._spoken_rects()).toRect()))
+            bar.setValue(bar.maximum())
+            view.reading_position(0, 900, 1000)
+            self.assertEqual(bar.value(), bar.maximum())
+            view.reading_position(0, 0, 1000, seek=True)
+            self.assertTrue(view.viewport().rect().intersects(next(view._spoken_rects()).toRect()))
+            view.restyle()
+            self.assertEqual(self.highlighted(), ["Sunlight"])
+            w.speech.cancel()
+
+    def test_formatted_work_reply_highlights_from_the_start_after_scrolling(self):
+        self.enable("read_aloud", "tts")
+        w = self.w
+        view = w.transcript
+        msg = w.current_chat["messages"][1]
+        intro = "Sunlight contains many colors."
+        interim = intro + " I will check. "
+        answer = (intro + " A **link** to the code follows.\n\n" +
+                  "Blue light is scattered in the atmosphere.\n\n" * 90 +
+                  "Source: https://example.org/demo\n\n```python\nprint('blue')\n```")
+        msg.update(content=interim + answer, thinking=intro,
+                   tools=[dict(name="search", at=len(interim), status="ok", result=intro, open=True)],
+                   activity=[dict(kind="thinking", start=0, open=True),
+                             dict(kind="content", start=0, end=len(interim), open=True),
+                             dict(kind="tool", index=0), dict(kind="content", start=len(interim))])
+        for expanded in (False, True):
+            with self.subTest(expanded=expanded), patch.object(w.speech, "_load"):
+                msg["work_open"] = expanded
+                w._display_chat()
+                self.app.processEvents()
+                bar = view.verticalScrollBar()
+                bar.setValue(bar.maximum())
+                self.click(1)
+                self.app.processEvents()
+                self.assertTrue(w.speech._input.startswith(intro))
+                self.assertEqual(view._word_spans[0][0], view.toPlainText().rindex(intro))
+                self.assertEqual(view._word_spans.count(None), 2)  # "Code omitted" has no visible words.
+                w.speech._set_phase("reading")
+                w.speech._play(dict(part=1, total=2, data=pcm_wav(bytes(16000 * 2 * 10), 16000, 1)))
+                self.assertEqual(self.highlighted(), ["Sunlight"])
+                self.assertTrue(next(view._spoken_rects()).intersects(view.viewport().rect()))
+                for _ in range(2):  # Pause and resume both restore following.
+                    bar.setValue(bar.maximum())
+                    self.assertFalse(next(view._spoken_rects()).intersects(view.viewport().rect()))
+                    w.read_pause.click()
+                    self.assertTrue(next(view._spoken_rects()).intersects(view.viewport().rect()))
+                w.speech.cancel()
+
     def speakers(self):
         return {i: (rect, tip, enabled) for i, parts in self.w.transcript._visible_footers()
                 for name, rect, tip, enabled in parts if name == "speaker"}
@@ -268,12 +364,21 @@ class ChatSpeechTests(WindowCase):
         self.assertTrue(self.card.gpu.isChecked())
         w = self.w
         log = self.state / "requests.log"
+        words = []
+        def record_highlight():
+            for word in self.highlighted():
+                if not words or words[-1] != word: words.append(word)
+        w.audio.changed.connect(record_highlight)
         with patch.dict(os.environ, {"FAKE_SPEECH_LOG": str(log)}):
             self.click(1)
             self.assertEqual(self.speakers()[1][1], "Stop reading")
             self.assertTrue(pump(self.app, lambda: w.speech._phase == "playing" or not w.speech._phase))
             self.assertEqual(w.speech._phase, "playing", w.statusBar().currentMessage())
             self.assertTrue(pump(self.app, lambda: not w.speech._phase, 6))
+        w.audio.changed.disconnect(record_highlight)
+        self.assertEqual(words[0], "The")
+        self.assertEqual(words[-1], "blue")  # releasing the clip must not flash the first word again
+        self.assertFalse(w.transcript.extraSelections())
         self.assertEqual(self.speakers()[1][1], "Read aloud")
         self.assertEqual(json.loads(log.read_text())["input"], "The sky is blue.")
         self.assertNotIn("--no-mmproj-offload", w.speech.backend.process.arguments())
@@ -285,10 +390,53 @@ class ChatSpeechTests(WindowCase):
         self.assertTrue(pump(self.app, lambda: not w.speech.backend.busy))
         self.assertFalse(w.speech._phase)
 
+    @unittest.skipUnless(HAVE_MULTIMEDIA, "needs QtMultimedia")
+    def test_reading_pause_and_ten_second_jumps_cross_clip_boundaries(self):
+        w = self.w
+        speech = w.speech
+        speech._reading = w.current_chat["messages"][1]
+        speech._reading["content"] = "🌤 The **sky** is blue. The sun is out. Look up."
+        w._display_chat()
+        speech._set_phase("reading")
+        w.transcript.prepare_reading(["The sky is blue.", "The sun is out.", "Look up."])
+        clip = pcm_wav(bytes(16000 * 2 * 7), 16000, 1)
+        for part in range(1, 4):
+            speech._play(dict(part=part, total=3, data=clip))
+        self.assertTrue(pump(self.app, lambda: w.audio.reading_position() > 0))
+        w.read_pause.click()
+        self.assertTrue(speech._paused)
+        def skip(control):
+            QTest.mouseClick(control, Qt.MouseButton.LeftButton)
+            QTest.mouseMove(w.composer)
+            self.assertFalse(control.hasFocus())
+            self.assertFalse(control.isDown())
+        skip(w.read_back)
+        self.assertEqual(self.highlighted(), ["The"])
+        speech.seek_reading(3000)
+        self.assertEqual(self.highlighted(), ["sky"])
+        w.read_back.click()
+        skip(w.read_forward)
+        self.assertEqual(speech._clip_index, 1)
+        self.assertTrue(pump(self.app, lambda: w.audio.preview_state()[0] and w.audio._pending_ms is None))
+        self.assertAlmostEqual(w.audio.reading_position(), 3000, delta=100)
+        self.assertEqual(self.highlighted(), ["sun"])
+        w.transcript.restyle()
+        self.assertEqual(self.highlighted(), ["sun"])
+        w.read_back.click()
+        self.assertEqual(speech._clip_index, 0)
+        self.assertEqual(self.highlighted(), ["The"])
+        w.read_pause.click()
+        self.assertTrue(pump(self.app, lambda: w.audio.reading_position() > 0))
+        w.speech_cancel.click()
+        self.assertFalse(speech._clips)
+        self.assertTrue(w.read_pause.isHidden())
+        self.assertEqual(self.highlighted(), [])
+
     def test_read_aloud_starts_early_and_drains_ready_audio_in_order(self):
         self.enable("read_aloud", "tts")
         w = self.w
         w.current_chat["messages"][1]["content"] = "The sky is clear and blue today. It is a nice day for a walk."
+        w._display_chat()
         played = []
         with patch.dict(os.environ, {"FAKE_SPEECH_DELAY": "0.2"}), \
                 patch.object(w.audio, "read_aloud", side_effect=lambda data: played.append(
@@ -297,9 +445,11 @@ class ChatSpeechTests(WindowCase):
             self.assertTrue(pump(self.app, lambda: "Processing, please wait… (1 of 2)" == w.speech_status.text()))
             self.assertTrue(pump(self.app, lambda: not w.speech.backend.busy))
             self.assertEqual(played, [("Reading aloud… (1 of 2)", True)])
+            self.assertEqual(self.highlighted(), ["The"])
             w.audio.reading_ended.emit("")
             self.assertTrue(pump(self.app, lambda: len(played) == 2))
             self.assertEqual(played[1], ("Reading aloud… (2 of 2)", False))
+            self.assertEqual(self.highlighted(), ["It"])
             w.audio.reading_ended.emit("")
             self.assertFalse(w.speech._phase)
             self.assertFalse(self.media_files())

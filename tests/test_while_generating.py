@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QUrl
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSlider
+from PySide6.QtWidgets import QStyle, QStyleOptionSlider
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_message_footer import FooterCase, saved_chat, exchange  # noqa: E402

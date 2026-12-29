@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import PropertyMock, patch, sentinel
+from unittest.mock import PropertyMock, patch
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QWheelEvent
@@ -500,7 +500,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(w.max_tokens.maximum(),2047)
 
     def test_model_sizes_are_readable_at_every_scale(self):
-        from gui.app import human_size
+        from gui.ui_helpers import human_size
         self.assertEqual([human_size(n) for n in (400_000,477_984,2_500_000,45_000_000,4_600_000_000)],["400 KB","478 KB","2.5 MB","45 MB","4.6 GB"])
         w=self.window;info=self.gguf_info()
         with patch("gui.app.discover_gguf",return_value=[info]): w.refresh_models()
@@ -806,7 +806,7 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertNotIn("thinking",w._generation_settings("/m/trance.bin"))
         stamp=Path(thinker["path"]).stat().st_mtime
         with patch("gui.model_management.read_chat_template",side_effect=AssertionError("should be cached")):
-            w._thinking_support(thinker["path"])                                      # cached by file, not read again
+            w._thinking_info(thinker["path"])                                      # cached by file, not read again
         self.assertEqual(w._think_cache[thinker["path"]][0],stamp)
 
     def pick_think_level(self,label):
@@ -884,6 +884,8 @@ class ChatNavigationTests(unittest.TestCase):
         w.resize(1800, 800)
         self.app.processEvents()
         self.assertEqual(w.composer_panel.width(), 1080)
+        for control in (w.attach_button, w.think_button, w.voice_button, w.context_label):
+            self.assertEqual(control.height(), 32)
         self.assertEqual(w.context_label.size(), w.attach_button.size())
         self.assertEqual(w.chat_content.geometry().center().x(), w.composer_panel.geometry().center().x())
         self.assertAlmostEqual(w.pages.currentWidget().rect().center().x(), w.composer_panel.geometry().center().x(), delta=1)

@@ -74,3 +74,12 @@ def steps_for(message):
         start = end
     if size > start: steps.append({"kind": "content", "start": start, "end": size})
     return steps
+
+
+def final_output(message, steps=None):
+    """The text outside the work group, including for older tool-call records."""
+    content = message.get("content") or ""
+    if not message.get("tools") or message.get("role") == "user": return content
+    if steps is None: steps = steps_for(message)
+    if not steps or steps[-1]["kind"] != "content": return ""
+    return content[steps[-1]["start"]:]

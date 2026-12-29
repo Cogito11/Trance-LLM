@@ -114,7 +114,7 @@ A status card at the bottom shows whether the engine is idle, ready, generating 
 
 **Voice memos.** Choose **+ → Voice memo** with an audio-capable chat model like LFM3 Omni. Record up to six one-minute clips per message (32 MiB combined). Preview, pause or remove each inline waveform card before sending. Sent memos are saved in `Chats/media/`. The same menu offers **Image** and **File**.
 
-**Dictation and Read aloud.** Both features start off. Choose each runtime and model independently in **More → Runtimes → Speech**. The microphone adds text to your draft. The speaker beneath a message starts playback when the first part is ready. Audio stays in memory.
+**Dictation and Read aloud.** Both features start off. Choose each runtime and model independently in **More → Runtimes → Speech**. The microphone adds text to your draft. The speaker beneath a message starts playback when the first part is ready. Follow the estimated word highlight, pause, resume or jump 10 seconds in either direction within the audio generated so far. Audio stays in memory.
 
 - **llama.cpp** supports compatible GGUF models such as LFM3-Omni with its matching projector. The separate speech server uses the GPU when available and unloads after two idle minutes.
 - **Live English dictation** uses [Moonshine Streaming](https://github.com/handy-computer/transcribe.cpp/blob/v0.6.0/docs/models/moonshine-streaming.md). In **More → Runtimes → Speech**, download the shared Whisper / Moonshine runtime and a Tiny, Small or Medium model. Select **Moonshine Streaming** in **Runtimes → Speech**. Dimmed words can change while you speak. Stop to finalize your draft. Whisper and llama.cpp still transcribe after recording.
@@ -136,7 +136,7 @@ Commands run directly in the working folder with your permissions, using Bash on
 
 **Compare** runs the same prompt and settings through model A, then model B, and saves the results locally.
 
-**Models.** *My models* lists every Trance and GGUF model found in `Models/`, LM Studio's folders and the Hugging Face cache, with details and an estimate of the memory each will take when loaded; *Find models* searches Hugging Face for GGUF models by words or pasted link, filters by publisher and size, suggests the file that suits this computer, and downloads with resume and hash checking. *Downloads* keeps every model and runtime download in one list, with progress, Cancel and Resume. A download that is stopped, fails or is cut off by closing the app keeps what it fetched and can be resumed there, even after a restart, and closing the app while one is running asks first.
+**Models.** *My models* groups chat models, dictation models and voices by their main use, with search and filters for file type and capabilities. Expand **Details** to see model metadata. TranceLLM can delete models in its Models folder or configured download folder after confirmation. Use **Show folder** to manage external files, including LM Studio models and the Hugging Face cache. *Find models* searches Hugging Face for GGUF models by words or pasted link, filters by publisher and size, suggests the file that suits this computer, and downloads with resume and hash checking. *Downloads* keeps every model and runtime download in one list, with progress, Cancel and Resume. A download that is stopped, fails or is cut off by closing the app keeps what it fetched and can be resumed there, even after a restart, and closing the app while one is running asks first.
 
 **Runtimes.** GGUF models need `llama-server`. *Runtimes* lists the built-in Trance engine and every llama.cpp build this system can download, each with a version tag (the installed build, or the one a download would fetch). **Check for updates** asks GitHub for the newest numbered llama.cpp release (v1.1.1 and so on), and Download and Update install that build; a checkbox opts in to the newest development builds instead. Every file is checked against the SHA-256 GitHub lists for it before it is unpacked, and if GitHub cannot be reached the app installs the build it was tested with, whose hashes are built in. A model picked before any runtime is installed offers the download on the spot.
 
@@ -285,6 +285,10 @@ Linear layers and attention products run through cuBLAS (SGEMM and strided-batch
 ---
 
 ## Building and releasing
+
+### Project website
+
+Open [docs/index.html](docs/index.html) directly to preview the website. To publish on GitHub Pages, select **Deploy from a branch**, branch `main` and folder `/docs` in the repository’s **Settings → Pages**. The page uses relative links and local assets. It needs no build step or extra workflow. The examples in the tour use sample conversations and training data.
 
 ### Release builds on GitHub
 

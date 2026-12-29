@@ -132,12 +132,24 @@ class LocalSpeechTests(WindowCase):
         def visible():
             return {path for path, row in page._by_path.items() if not row.isHidden()}
         audio = self.paths["audio"]
+        self.assertEqual(page._group(page._by_path[audio].rec), "gguf")
         for key in ("read_aloud", "dictation", "gguf"):
-            page.filter.setCurrentIndex(page.filter.findData(key))
+            page.modality.setCurrentIndex(0)
+            page.filter.setCurrentIndex(0)
+            selector = page.filter if key == "gguf" else page.modality
+            self.assertGreaterEqual(selector.findData(key), 0)
+            selector.setCurrentIndex(selector.findData(key))
             self.assertIn(audio, visible())
             self.assertEqual(voice in visible(), key == "read_aloud")
             self.assertEqual(stt in visible(), key != "read_aloud")
+        page.filter.setCurrentIndex(page.filter.findData("piper"))
+        self.assertEqual(visible(), {voice, str(other)})
+        page.modality.setCurrentIndex(page.modality.findData("chat"))
+        self.assertFalse(visible())
         page.filter.setCurrentIndex(0)
+        self.assertIn(audio, visible())
+        self.assertNotIn(stt, visible())
+        page.modality.setCurrentIndex(0)
         page.search.setText("pIPer  onnx")
         self.assertEqual(visible(), {voice, str(other)})
         self.assertFalse(page._by_path[str(other)].load_button.isEnabled())

@@ -75,6 +75,7 @@ class DeviceProbe(QProcess):
 class AudioPlayback(QObject):
     """One player for the whole window: starting a clip stops the one that was playing."""
     reading_ended = Signal(str)       # empty on normal completion or interruption
+    reading_progress = Signal()      # excludes position resets when Qt releases the buffer
     clip_requested = Signal()
     changed = Signal()                  # the state or the position changed: the clip rows repaint
     fell_back = Signal(str)             # in-app playback is not possible, and why: the clip went to the system's player instead
@@ -164,9 +165,13 @@ class AudioPlayback(QObject):
         return int(self._player.duration()) if self.is_current(path) else 0
 
     # ---- what the person does
-    def read_aloud(self, wav: bytes):
+    def read_aloud(self, wav: bytes, *, offset=0, paused=False):
         """Play a transient reading without writing it to the chat or to a temporary file."""
+        # A seek across parts replaces the buffer without advancing the reading queue.
+        self._end_reading(notify=False)
         self.stop()
+        self._reading_paused = paused
+        self._pending_ms = offset or None
         self._reading = QBuffer(self)
         self._reading.setData(wav)
         self._reading.open(QIODevice.OpenModeFlag.ReadOnly)
@@ -178,9 +183,23 @@ class AudioPlayback(QObject):
         return paused, self._player.position() / max(1, self._player.duration())
 
     def toggle_preview(self):
-        if self._reading is not None and self._player is not None:
-            if self.preview_state()[0]: self._player.play()
-            else: self._player.pause()
+        if self._reading is None: return
+        self._reading_paused = not self._reading_paused
+        if self._player is not None:
+            if self._reading_paused: self._player.pause()
+            else: self._player.play()
+
+    def reading_position(self):
+        if self._reading is None: return 0
+        if self._pending_ms is not None: return self._pending_ms
+        return self._player.position() if self._player is not None else 0
+
+    def seek_reading(self, offset):
+        if self._reading is None: return
+        if self._player is None or not self._player.isSeekable():
+            self._pending_ms = offset
+        else:
+            self._player.setPosition(offset)
 
     def _play_reading(self):
         if self._reading is None: return
@@ -188,20 +207,22 @@ class AudioPlayback(QObject):
             self._end_reading(MISSING_PACKAGE if not self.package else NO_OUTPUT)
             return
         self._player.setSourceDevice(self._reading, QUrl("reading.wav"))
-        self._player.play()
+        if self._reading_paused: self._player.pause()
+        else: self._player.play()
 
     def _player_error(self, error, message):
         if self._reading is not None: self._end_reading(message or "Could not play the spoken message.")
 
-    def _end_reading(self, error=""):
+    def _end_reading(self, error="", *, notify=True):
         buffer, self._reading = self._reading, None
         if buffer is None: return
+        self._pending_ms = None
         self._waiting.clear()
         if self._player is not None:
             self._player.stop()
             self._player.setSource(QUrl())
         buffer.deleteLater()
-        self.reading_ended.emit(error)
+        if notify: self.reading_ended.emit(error)
 
     def toggle(self, path: str):
         """Play a clip, pause it if it is playing, or resume it if it was paused."""
@@ -241,6 +262,8 @@ class AudioPlayback(QObject):
         # Without an output device Qt's silent clock stops at duration without sending EndOfMedia.
         if self._reading is not None and self._output is None and 0 < self._player.duration() <= position:
             self._end_reading()
+        elif self._reading is not None:
+            self.reading_progress.emit()
         self.changed.emit()
 
     def _media_status(self, status):

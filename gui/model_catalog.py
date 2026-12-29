@@ -7,7 +7,7 @@ from pathlib import Path
 from . import capabilities, memory_use
 from .gguf import (default_model_folders, read_gguf_info, supports_thinking,
                    thinking_can_turn_off, thinking_levels)
-from .library import record
+from .library import ModelLocations, record
 
 
 def scan_models(models, folders, saved_paths, project, download, discover_models, discover_gguf, friendly):
@@ -31,6 +31,7 @@ def scan_models(models, folders, saved_paths, project, download, discover_models
             found = capabilities.find_projector(info.get("listed_path") or info["path"], directories=directories)
             info["projector"] = str(found) if found else ""
     records = {}
+    locations = ModelLocations(project, download, saved_paths)
     estimates = memory_use.EstimateCache()
     for info in models:
         path = info["path"]
@@ -38,8 +39,7 @@ def scan_models(models, folders, saved_paths, project, download, discover_models
             gguf = info.get("kind") == "gguf"
             if gguf:
                 estimates.estimate(info)
-            records[path] = record(info, project_models=project, download_folder=download,
-                                   saved=saved_paths, title=None if gguf else friendly(path))
+            records[path] = record(info, locations=locations, title=None if gguf else friendly(path))
         except OSError:
             continue
     return models, records, estimates

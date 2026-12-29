@@ -122,10 +122,31 @@ class MyModelsPageTests(unittest.TestCase):
         self.assertEqual(spy[0], ["/m/t.bin"])
 
     def test_details_are_hidden_until_asked_for(self):
-        page = MyModelsPage(); self.addCleanup(dispose, page); page.set_models(self.records(), ""); page.show()
-        row = page.findChildren(__import__("gui.models_pages", fromlist=["ModelRow"]).ModelRow)[0]
-        self.assertFalse(row.details.isVisible()); row.details_button.click(); self.assertTrue(row.details.isVisible())
-        row.details_button.click(); self.assertFalse(row.details.isVisible())
+        page = MyModelsPage(); self.addCleanup(dispose, page)
+        records = self.records()
+        records[0]["facts"].extend((f"Field {i}", "Longer value " * 8) for i in range(12))
+        page.set_models(records, ""); page.resize(680, 460); page.show()
+        row = page._by_path["/m/a.gguf"]
+        app.processEvents()
+        collapsed = row.height()
+        self.assertFalse(row.details.isVisible())
+        row.details_button.click()
+        self.assertTrue(wait_for(lambda: row.height() > collapsed + 220))
+        self.assertTrue(row.details.isVisible())
+        self.assertGreaterEqual(row.details.height(), row.details.layout().heightForWidth(row.details.width()))
+        row.details_button.click()
+        self.assertTrue(wait_for(lambda: row.height() == collapsed))
+        self.assertFalse(row.details.isVisible())
+
+    def test_closing_immediately_after_expanding_cancels_the_scroll(self):
+        page = MyModelsPage()
+        page.set_models(self.records(), "")
+        row = page._by_path["/m/a.gguf"]
+        with patch.object(row, "_reveal_details") as scroll:
+            row.details_button.click()
+            dispose(page)
+            app.processEvents()
+            scroll.assert_not_called()
 
     def test_an_empty_library_says_where_to_get_models(self):
         page = MyModelsPage(); self.addCleanup(dispose, page); page.set_models([], "")
@@ -702,7 +723,6 @@ class DownloadsIntegrationTests(unittest.TestCase):
         w = self.window(); w.close(); self.assertFalse(w.isVisible()); self.assertFalse(w.close_prompt.isVisible())
 
     def test_a_runtime_download_is_listed_and_settled_when_it_ends(self):
-        from PySide6.QtCore import QObject
         from unittest.mock import PropertyMock
         w = self.window(); runtimes = type(w.runtimes)
         flavor = w.runtimes.flavors[0]
@@ -797,14 +817,15 @@ class DeletionTests(unittest.TestCase):
         self.assertTrue(model.parent.is_dir())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
-    def test_a_hugging_face_cache_model_removes_the_link_and_the_blob(self):
-        repo = self.root / "hub/models--acme--Tiny"; blob = repo / "blobs/abc123"; link = repo / "snapshots/rev1/tiny-Q4_K_M.gguf"
-        blob.parent.mkdir(parents=True); link.parent.mkdir(parents=True); blob.write_bytes(b"x" * 20); link.symlink_to(blob)
-        other = repo / "snapshots/rev2/tiny-Q4_K_M.gguf"; other.parent.mkdir(); other.symlink_to(blob)         # another revision of the same file
+    def test_cache_links_never_include_a_shared_blob_or_another_revision(self):
+        repo = self.root / "hub/models--acme--Tiny"
+        blob = repo / "blobs/abc123"
+        link = repo / "snapshots/rev1/tiny.gguf"
+        blob.parent.mkdir(parents=True); link.parent.mkdir(parents=True)
+        blob.write_bytes(b"x"); link.symlink_to(blob)
         plan = library.deletion_plan(self.info(blob, listed_path=str(link)))
-        self.assertEqual(plan["size"], 20); self.assertIn(blob, plan["files"]); self.assertIn(link, plan["files"]); self.assertIn(other, plan["files"])
-        self.assertEqual(library.delete_files(plan["files"]), "")
-        self.assertFalse(blob.exists() or link.is_symlink() or other.is_symlink())
+        self.assertEqual(plan["files"], [link])
+        self.assertEqual(plan["size"], 0)
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_any_other_link_is_removed_without_touching_what_it_points_to(self):
@@ -866,7 +887,7 @@ class DeletionTests(unittest.TestCase):
 
 
 class MyModelsHarness(unittest.TestCase):
-    """A window with two downloaded models, shared by the delete and remove tests (it has no tests of its own)."""
+    """A window with two downloaded models, shared by the managed and external model tests (it has no tests of its own)."""
     def setUp(self):
         from gui import app as appmod
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
@@ -914,7 +935,7 @@ class DeleteFromMyModelsTests(MyModelsHarness):
 
     def test_the_menu_has_show_folder_and_delete_and_show_folder_opens_the_folder(self):
         row = self.rows()["Doomed"]; spy = Spy(row.folder_requested)
-        with patch("gui.app.QDesktopServices.openUrl") as opened: seen = self.choose(row, "Show folder")
+        with patch("gui.models_pages.QDesktopServices.openUrl") as opened: seen = self.choose(row, "Show folder")
         opened.assert_called_once()
         self.assertEqual(list(seen), ["Show folder", "Delete\u2026"]); self.assertTrue(seen["Delete\u2026"][0])
         self.assertEqual(spy, [[str(self.model.parent)]])
@@ -964,69 +985,46 @@ class DeleteFromMyModelsTests(MyModelsHarness):
         self.assertFalse(page._has_files("acme/Tiny-GGUF"))
 
 
-class RemoveFromListTests(MyModelsHarness):
-    """A model added with "Add a model file…" can be taken off the list (the file stays) or deleted (the file goes)."""
+class ExternalModelTests(MyModelsHarness):
+    """External model files remain under the control of the owner."""
     def setUp(self):
         super().setUp()
         self.added = write(Path(self.tmp.name).resolve() / "elsewhere/Extra.gguf", *chat_model("Extra"))
         self.window.preferences["gguf_paths"].append(str(self.added)); self.window.refresh_models()
 
-    def test_only_added_models_offer_remove_from_list(self):
-        self.assertEqual(list(self.choose(self.rows()["Extra"], "nothing")), ["Show folder", "Remove from list", "Delete\u2026"])
-        self.assertEqual(self.rows()["Doomed"].rec["source"], "Downloaded in Trance LLM")      # downloads are deleted, not just forgotten
-        self.assertEqual(list(self.choose(self.rows()["Doomed"], "nothing")), ["Show folder", "Delete\u2026"])
-
-    def test_remove_from_list_keeps_the_file(self):
-        self.window.preferences["default_model"] = str(self.added)
-        self.choose(self.rows()["Extra"], "Remove from list")
-        self.assertTrue(self.added.is_file()); self.assertNotIn("Extra", self.rows())
-        self.assertNotIn(str(self.added), self.window.preferences["gguf_paths"]); self.assertEqual(self.window.preferences["default_model"], "")
-        self.assertIn("not touched", self.window.statusBar().currentMessage()); self.assertFalse(self.window.delete_prompt.isVisible())
-
-    def test_delete_still_deletes_the_added_file(self):
-        self.choose(self.rows()["Extra"], "Delete…"); self.window.delete_prompt.delete_button.click()
-        self.assertFalse(self.added.exists()); self.assertNotIn("Extra", self.rows())
-
-    def test_the_loaded_model_cannot_be_removed(self):
-        path = str(self.added)
-        with patch.object(type(self.window), "active_model", property(lambda s: path)):
-            self.window.refresh_models()
-            seen = self.choose(self.rows()["Extra"], "Remove from list")
-            self.assertFalse(seen["Remove from list"][0]); self.assertIn("Eject", seen["Remove from list"][1])
-            self.window._remove_model(path)
-            self.assertIn("Eject", self.window.statusBar().currentMessage())
-        self.assertIn(path, self.window.preferences["gguf_paths"])
-
-    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
-    def test_a_model_added_through_a_link_is_listed_by_the_link_and_delete_only_removes_the_link(self):
-        link = Path(self.tmp.name).resolve() / "links/Linked.gguf"; link.parent.mkdir()
-        link.symlink_to(self.added)
-        self.window.preferences["gguf_paths"] = [str(link)]; self.window.refresh_models()
+    def test_external_model_has_no_delete_or_hide_action_even_when_requested_directly(self):
         row = self.rows()["Extra"]
-        self.assertEqual(row.rec["source"], "Added manually"); self.assertTrue(row.rec["removable"])
-        self.choose(row, "Delete…")
-        self.assertTrue(any("link" in note for note in self.window.delete_prompt.plan["notes"]) if hasattr(self.window.delete_prompt, "plan") else True)
+        self.assertEqual(list(self.choose(row, "nothing")), ["Show folder"])
+        path = str(self.added)
+        self.window._ask_delete_model(path)
+        self.assertFalse(self.window.delete_prompt.isVisible())
+        self.window._delete_model(path, {"files": [self.added], "size": 0})
+        self.assertTrue(self.added.is_file())
+        self.assertIn(path, self.window.preferences["gguf_paths"])
+        self.assertIn("Extra", self.rows())
+
+    def test_download_folder_changed_while_confirming_keeps_the_file(self):
+        self.choose(self.rows()["Doomed"], "Delete…")
+        self.window.preferences["download_dir"] = str(self.dl.parent / "new")
         self.window.delete_prompt.delete_button.click()
-        self.assertTrue(self.added.is_file()); self.assertFalse(link.is_symlink()); self.assertEqual(self.window.preferences["gguf_paths"], [])
+        self.assertTrue(self.model.is_file())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
-    def test_removing_a_linked_model_forgets_whichever_spelling_was_saved(self):
-        link = Path(self.tmp.name).resolve() / "links/Linked.gguf"; link.parent.mkdir(); link.symlink_to(self.added)
-        self.window.preferences["gguf_paths"] = [str(link)]; self.window.refresh_models()
-        self.window._remove_model(str(self.added.resolve()))
-        self.assertEqual(self.window.preferences["gguf_paths"], []); self.assertTrue(self.added.is_file()); self.assertTrue(link.is_symlink())
+    def test_managed_folder_link_cannot_delete_an_external_file(self):
+        link = self.dl / "Link.gguf"
+        link.symlink_to(self.added)
+        self.window.preferences["gguf_paths"] = [str(link)]
+        self.window.refresh_models()
+        self.assertEqual(list(self.choose(self.rows()["Extra"], "nothing")), ["Show folder"])
+        self.window._ask_delete_model(str(self.added))
+        self.assertFalse(self.window.delete_prompt.isVisible())
+        self.assertTrue(self.added.exists())
 
     def test_adding_the_default_model_again_keeps_it_the_default(self):
         self.window.preferences["default_model"] = str(self.added)
         with patch("gui.app.QFileDialog.getOpenFileName", return_value=(str(self.added), "")), patch.object(self.window, "_load_model"):
             self.window._browse_model()
         self.assertEqual(self.window.preferences["default_model"], str(self.added)); self.assertEqual(self.window.preferences["gguf_paths"].count(str(self.added)), 1)
-
-    def test_a_model_that_is_loading_cannot_be_removed_from_the_list(self):
-        self.window._loading_model = str(self.added)
-        try: self.window._remove_model(str(self.added))
-        finally: self.window._loading_model = None
-        self.assertIn(str(self.added), self.window.preferences["gguf_paths"]); self.assertIn("finish loading", self.window.statusBar().currentMessage())
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_link_deleted_outside_the_app_is_not_remembered_as_the_listed_path(self):
@@ -1063,20 +1061,27 @@ class CompanionNoteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.root = Path(self.tmp.name).resolve(); self.addCleanup(self.tmp.cleanup)
 
+    def test_shared_libraries_stay_protected_inside_a_download_folder(self):
+        folders = [self.root / name for name in ("Models", "studio", "legacy", "hub")]
+        with patch("gui.library.default_model_folders", return_value=folders):
+            locations = library.ModelLocations(folders[0], self.root)
+        for folder, source in zip(folders[1:], ("LM Studio", "LM Studio", "Hugging Face cache")):
+            with self.subTest(folder=folder):
+                self.assertEqual(locations.classify(folder / "model.gguf"), (source, False))
+        self.assertTrue(locations.classify(self.root / "own.gguf")[1])
+
     def test_deleting_a_model_says_which_helper_files_stay(self):
         model = write(self.root / "m/Model-Q4_K_M.gguf", *chat_model("Model"))
+        info = {"kind": "gguf", "path": str(model)}
+        self.assertFalse(any("Companion" in note for note in library.deletion_plan(info)["notes"]))
         write(self.root / "m/mmproj-Model-f16.gguf", *chat_model("Projector"))
-        plan = library.deletion_plan({"kind": "gguf", "path": str(model)})
+        plan = library.deletion_plan(info)
         self.assertEqual(plan["files"], [model])                                       # still only the model itself
         self.assertTrue(any("mmproj-Model-f16.gguf" in note and "kept" in note for note in plan["notes"]), plan["notes"])
 
-    def test_no_note_without_helper_files(self):
-        model = write(self.root / "m/Model-Q4_K_M.gguf", *chat_model("Model"))
-        self.assertFalse(any("Companion" in note for note in library.deletion_plan({"kind": "gguf", "path": str(model)})["notes"]))
-
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
-    def test_source_of_recognises_a_saved_link(self):
+    def test_classification_recognises_a_saved_link(self):
         real = write(self.root / "elsewhere/m.gguf", *chat_model("M")); link = self.root / "l/m.gguf"; link.parent.mkdir(); link.symlink_to(real)
         kw = dict(project_models=self.root / "p", download_folder=self.root / "d")
-        self.assertEqual(library.source_of({"path": str(real), "listed_path": str(link)}, saved=[str(link)], **kw), "Other folder" if False else "Added manually")
-        self.assertEqual(library.source_of({"path": str(real)}, saved=[], **kw), "Other folder")
+        self.assertEqual(library.ModelLocations(saved=[str(link)], **kw).classify(link), ("Added manually", False))
+        self.assertEqual(library.ModelLocations(**kw).classify(real), ("Other folder", False))

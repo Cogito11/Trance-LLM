@@ -12,6 +12,7 @@ No Qt in here. Two jobs:
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 import re
 
 CHUNK_CHARS = 300                  # about 20 seconds of speech: comfortably inside a 512-frame limit
@@ -20,9 +21,14 @@ _FENCE = re.compile(r"(?ms)^[ \t]*(```|~~~).*?^[ \t]*\1[ \t]*$|^[ \t]*(```|~~~).
 _SENTENCE_END = re.compile(r"(?<=[.!?\u2026\u3002\uff01\uff1f])[\"')\]\u201d\u2019]*\s+")
 
 
-def plain_speech_text(markdown: str) -> str:
+def plain_speech_text(markdown: str, *, assistant=False) -> str:
     """What a Markdown reply sounds like when read aloud: formatting marks removed, code and links summarised."""
     text = markdown.replace("\r\n", "\n")
+    # Some backends leave a leading reasoning block in the assistant's text.
+    # Do not apply this rule to user messages or to quoted examples in code.
+    if assistant:
+        text = re.sub(r"^\s*(?:<(think|thinking|analysis)>.*?(?:</\1>|\Z)\s*)+", "", text,
+                      flags=re.IGNORECASE | re.DOTALL)
     text = _FENCE.sub("\nCode omitted.\n", text)
     text = re.sub(r"(?m)^[ \t]*\$\$.*?\$\$[ \t]*$", " ", text, flags=re.S)
     text = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", text)                            # an image: its description
@@ -121,3 +127,90 @@ def split_sentences(text: str, limit: int = CHUNK_CHARS) -> list[str]:
                     current = part
         if current: pieces.append(current)
     return _carry_speaker_tags(pieces)
+
+
+def reading_chunks(text: str, *, piper: bool) -> list[str]:
+    """Keep the reader and the speech engine on the same clip boundaries."""
+    if piper:
+        return [" ".join(s.splitlines()) for s in split_for_speech(text)]
+    return split_sentences(text, limit=100)
+
+
+# Keep contractions together. Treat unspaced Chinese and Japanese text as individual characters.
+_WORD = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]|[^\W_\u3040-\u30ff\u3400-\u9fff]+(?:['’][^\W_]+)*")
+_VISIBLE_WORD = re.compile(r"(?P<url>https?://\S+)|" + _WORD.pattern)
+
+
+class ReadingGuide:
+    """Approximate word timing within each WAV. Each new clip resets any drift."""
+    def __init__(self, chunks):
+        self.words = []
+        self.parts = []
+        for chunk in chunks:
+            matches = list(_WORD.finditer(chunk))
+            ends = []
+            elapsed = 0
+            self.parts.append((len(self.words), ends))
+            for i, match in enumerate(matches):
+                self.words.append(match[0].casefold())
+                elapsed += 3 + min(14, len(match[0]))
+                if i + 1 < len(matches):
+                    gap = chunk[match.end():matches[i+1].start()]
+                    if re.search(r"[.!?…。！？]", gap): elapsed += 6
+                    elif re.search(r"[,;:，、]", gap): elapsed += 3
+                ends.append(elapsed)
+
+    def word_at(self, part, position_ms, duration_ms):
+        if not 0 <= part < len(self.parts) or duration_ms <= 0: return None
+        start, ends = self.parts[part]
+        if not ends: return None
+        relative = max(0, position_ms) / duration_ms
+        return start + min(len(ends) - 1, bisect_right(ends, relative * ends[-1]))
+
+    def locations(self, blocks):
+        """Align spoken words with their rendered UTF-16 spans, allowing for Markdown substitutions."""
+        found, visible, tokens = {}, [], []
+        for base, text in blocks:
+            offset = prev = 0
+            for match in _VISIBLE_WORD.finditer(text):
+                # A supplementary character such as an emoji occupies two cursor positions.
+                offset += len(text[prev:match.end()].encode("utf-16-le")) // 2
+                end = base + offset
+                start = end - len(match[0].encode("utf-16-le")) // 2
+                word = "link" if match.lastgroup == "url" else match[0].casefold()
+                found.setdefault(word, []).append(len(visible))
+                tokens.append(word)
+                visible.append((start, end))
+                prev = match.end()
+
+        # Reserve the matching opening words. A later substitution must never
+        # take a position needed by the start of the reply.
+        prefix = 0
+        for printed, spoken in zip(tokens, self.words):
+            if printed != spoken: break
+            prefix += 1
+        if prefix == len(tokens) == len(self.words): return visible
+
+        # Consume the positions backwards so repeated words stay in order. Every
+        # position is discarded at most once, including in highly repetitive replies.
+        limit = len(visible)
+        def previous(word):
+            candidates = found.get(word)
+            while candidates and candidates[-1] >= limit: candidates.pop()
+            return candidates[-1] if candidates else -1
+
+        spans = [None] * len(self.words)
+        for i in reversed(range(len(self.words))):
+            pos = previous(self.words[i])
+            if pos < 0 or (pos < prefix and pos < i): continue
+            # A synthetic phrase like "Code omitted" can otherwise jump back to
+            # "code" in the introduction and discard every intervening paragraph.
+            # Prefer a closer match for a preceding word when crossing a gap.
+            if pos + 1 < limit and i >= prefix:
+                if any(previous(w) > pos for w in self.words[max(0, i - 5):i]): continue
+                # A single common word or number in a formula is not enough
+                # evidence to skip a large stretch of otherwise readable text.
+                if limit - pos > 8 and pos and i and tokens[pos - 1] != self.words[i - 1]: continue
+            spans[i] = visible[pos]
+            limit = pos
+        return spans

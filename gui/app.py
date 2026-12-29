@@ -11,7 +11,7 @@ import time
 import uuid
 import tempfile
 from PySide6.QtCore import Qt, QTimer, QLockFile, QEventLoop
-from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame, QComboBox, QStackedWidget,
     QFileDialog, QProgressBar, QSplitter, QMessageBox, QMenu, QLineEdit, QListWidget, QSizePolicy, QPushButton
@@ -53,7 +53,7 @@ from .conversation_list import ConversationList
 from .icons import LineIconButton, sidebar_icon
 from .transcript import Transcript
 from .widgets import (
-    ContextRing, DropdownButton, NoWheelComboBox, PageStack, PaneToggle, ReflowRow, SendStopButton, ShrinkableLabel,
+    COMPOSER_CONTROL_SIZE, ContextRing, DropdownButton, NoWheelComboBox, PageStack, PaneToggle, ReflowRow, SendStopButton, ShrinkableLabel,
     ThinkButton, round_popup, style_combo_popup, STYLE
 )
 from .modal import ModalOverlay
@@ -61,7 +61,7 @@ from .model_picker import ModelPicker
 from .loading_prompt import LoadingPrompt
 from . import theme
 from .theme import COLORS as C
-from .ui_helpers import fit_combo, label, human_size, button, segmented_bar, friendly
+from .ui_helpers import fit_combo, label, button, segmented_bar, friendly
 from .secondary_pages import GENERATION_PAGES, SecondaryPagesMixin
 from .workspace_management import WorkspaceManagementMixin
 from .training_ui import TrainingMixin
@@ -443,6 +443,20 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.speech_cancel.setAccessibleName("Cancel speech")
         speech_row = QHBoxLayout()
         speech_row.addWidget(self.speech_status, 1)
+        self.read_back = QPushButton("−10 s")
+        self.read_pause = LineIconButton("pause", 28, circle=True)
+        self.read_forward = QPushButton("+10 s")
+        for control, tip in ((self.read_back, "Go back 10 seconds"), (self.read_pause, "Pause reading"),
+                              (self.read_forward, "Go forward 10 seconds")):
+            if control is not self.read_pause:
+                control.setObjectName("readingSkip")
+                control.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+                control.setFixedSize(62, 28)
+            control.setAccessibleName(tip)
+            control.setToolTip(tip)
+            control.setCursor(Qt.CursorShape.PointingHandCursor)
+            control.hide()
+            speech_row.addWidget(control)
         self.memo_finish = QPushButton("Finish recording")
         self.memo_finish.setProperty("compact", True)
         self.memo_finish.hide()
@@ -466,10 +480,12 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self._engine_context = {}
         self._live_prompt = self._live_generated = None
         self._live_offset = self._prompt_estimate = 0
-        self.attach_button = LineIconButton("plus", 28, circle=True)
+        self.attach_button = LineIconButton("plus", COMPOSER_CONTROL_SIZE, circle=True)
         self.attach_button.setAccessibleName("Add attachment")
         self.attach_button.clicked.connect(self._attachment_menu)
-        self.voice_button = LineIconButton("speaker", 28); self.voice_button.setCheckable(True); self.voice_button.setAccessibleName("Read replies out loud")
+        self.voice_button = LineIconButton("speaker", COMPOSER_CONTROL_SIZE, circle=True)
+        self.voice_button.setCheckable(True)
+        self.voice_button.setAccessibleName("Read replies out loud")
         self.voice_button.toggled.connect(self._voice_toggled)
         self.mic_button = LineIconButton("microphone", 36, circle=True)
         for widget in (self.mic_button, self.speech_status, self.speech_cancel): widget.hide()
@@ -548,7 +564,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         row = QHBoxLayout(); self.compare_a = NoWheelComboBox(); self.compare_b = NoWheelComboBox()
         for combo in (self.compare_a, self.compare_b): fit_combo(combo)
         row.addWidget(label("Model A")); row.addWidget(self.compare_a,1); row.addWidget(label("Model B")); row.addWidget(self.compare_b,1); box.addLayout(row)
-        self.compare_hint = label("Trance 1.2 will appear here once it has been trained.","muted"); self.compare_hint.setWordWrap(True); box.addWidget(self.compare_hint)
+        self.compare_hint = label("Both models answer the same prompt, one at a time, using the same generation settings.","muted"); self.compare_hint.setWordWrap(True); box.addWidget(self.compare_hint)
         self.compare_prompt = Composer(); self.compare_prompt.setMaximumHeight(105); self.compare_prompt.setPlaceholderText("Enter a prompt to compare both models…"); self.compare_prompt.submitted.connect(self._start_compare); box.addWidget(self.compare_prompt)
         split = QSplitter(); self.compare_views = []
         for name in ("A", "B"):

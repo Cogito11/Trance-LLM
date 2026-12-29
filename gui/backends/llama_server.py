@@ -22,7 +22,7 @@ from .. import capabilities, media
 from ..load_options import LoadOptions
 from ..gguf import read_gguf_info
 from ..runtime import external_environment
-from ..speech_text import plain_speech_text, split_for_speech, split_sentences
+from ..speech_text import plain_speech_text, reading_chunks, split_for_speech, split_sentences
 from .openai_stream import ChatStream, build_payload
 from .speech import SpeechRequest, TranscriptionRequest, build_speech_payload
 
@@ -365,7 +365,7 @@ class LlamaServerBackend(QObject):
         """Say ``text``. A model's written reply (``written``) is first made plain, because Markdown marks are noise when
         spoken; text typed for a speech model is said as typed. Long text goes out in pieces, because a speech model stops
         after a fixed number of audio frames. Only saved chat audio needs to be joined into a single file."""
-        prepared = plain_speech_text(text) if written else text.strip()
+        prepared = plain_speech_text(text, assistant=True) if written else text.strip()
         # A model with no predefined voices and no reference clip invents a voice for every request, and may change it from one
         # sentence to the next. For such a model each sentence is its own request and the first one's audio is the voice for the
         # rest (see _speak_next). A model that turns out to refuse references is remembered and spoken to in the ordinary way.
@@ -373,7 +373,7 @@ class LlamaServerBackend(QObject):
         self._lock_voice = not plan.get("speaker_ref_b64") and not plan.get("voice") and not self._caps.get("voices") and model not in self._no_reference_models
         self._locked_reference, self._request_has_lock = None, False
         if plan.get("read_aloud"):
-            chunks = split_sentences(prepared, limit=100)
+            chunks = reading_chunks(prepared, piper=False)
         else:
             chunks = split_sentences(prepared) if self._lock_voice else split_for_speech(prepared)
         self._speech_index = 0

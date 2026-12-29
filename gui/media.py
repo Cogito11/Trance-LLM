@@ -117,7 +117,7 @@ def parse_wav(data: bytes) -> dict | None:
 
 def wav_info(data: bytes) -> dict | None:
     """Length and format of a WAV file: ``seconds``, ``sample_rate``, ``channels``, ``bits``; None if it is not readable."""
-    parsed = parse_wav(data)
+    parsed = parse_wav(memoryview(data))  # Measure without copying the entire PCM payload.
     if parsed is None: return None
     return {"seconds": len(parsed["data"]) / parsed["byte_rate"], "sample_rate": parsed["sample_rate"], "channels": parsed["channels"], "bits": parsed["bits"]}
 

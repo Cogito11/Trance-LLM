@@ -15,7 +15,7 @@ from .model_catalog import scan_templates, thinking_info
 from .backends.llama_server import NO_RUNTIME
 from .backends.router import backend_kind
 from .gguf import default_context, default_model_folders, read_chat_template, read_gguf_info
-from .library import delete_files, deletion_plan, format_size, record as library_record
+from .library import ModelLocations, delete_files, deletion_plan, format_size, record as library_record
 from . import storage
 from .storage import read_json, model_info
 from .widgets import ThinkButton
@@ -129,6 +129,7 @@ class ModelManagementMixin:
     def _refresh_library(self):
         """Rebuild the My models page from the models found (and mark the one that is loaded)."""
         records = []
+        locations = ModelLocations(self.speech_packages.root / "Models", self.download_folder)
         self._speech_files = {info["path"]: info for info in self.speech_packages.voices()}
         known = {m["path"] for m in self.models}
         # A new download can be ready before the asynchronous GGUF scan completes.
@@ -143,8 +144,7 @@ class ModelManagementMixin:
             try:
                 if base is None:
                     if info["path"] not in self._speech_files: continue
-                    base = library_record(info, project_models=self.speech_packages.root / "Models",
-                                          download_folder=self.download_folder, saved=[])
+                    base = library_record(info, locations=locations)
                 entry = {**base, "facts": list(base["facts"])}
                 if info.get("kind") == "piper":
                     entry.update(engine="piper", speech=("read_aloud",))
@@ -154,6 +154,8 @@ class ModelManagementMixin:
                     entry.update(engine=engine, speech=("dictation",), summary=[label, "transcribe.cpp"])
                 elif info.get("kind") == "gguf":
                     caps = self.speech.abilities(info)
+                    entry["vision"] = bool(caps.get("vision"))
+                    entry["chat"] = caps.get("text_out", True)
                     roles = tuple(k for k in ("dictation", "read_aloud") if capabilities.supports_speech(caps, k))
                     if roles: entry.update(engine="llama", speech=roles)
                 if entry.get("speech"):
@@ -358,16 +360,16 @@ class ModelManagementMixin:
         self.preferences["gguf_paths"] = [p for p in self.preferences.get("gguf_paths", []) if not same(p)]
         if not keep_default and self.preferences.get("default_model") == path: self.preferences["default_model"] = ""
 
-    def _remove_model(self, path):
-        """Take an added model off the list. The file is not touched."""
-        info = next((m for m in self.models if m["path"] == path), None)
-        if info is None: return
-        if path == self.active_model: self.statusBar().showMessage("Eject this model before removing it from the list"); return
-        if self._loading_model and str(Path(self._loading_model).resolve()) == path:
-            self.statusBar().showMessage("Wait for this model to finish loading, or cancel it, before removing it from the list"); return
-        self._forget_added(path, info.get("listed_path")); self._save_preferences()
-        self.models.remove(info); self.refresh_models()
-        self.statusBar().showMessage(f"Removed {self._model_name(path)} from the list. The file was not touched.")
+    def _managed_files(self, info, files=()):
+        """Recheck disk paths independently of the cached row and of any earlier confirmation."""
+        try:
+            locations = ModelLocations(self.speech_packages.root / "Models", self.download_folder)
+            paths = [info["path"], info.get("listed_path") or info["path"], *files]
+            if all(locations.classify(path)[1] for path in set(paths)): return True
+        except (ValueError, OSError, RuntimeError):
+            pass
+        self.statusBar().showMessage("External models are managed in their original folder. Use Show folder to find them.")
+        return False
 
     def _delete_blocked(self, info, plan):
         """Why this model cannot be deleted right now, or "" when it can."""
@@ -381,7 +383,7 @@ class ModelManagementMixin:
 
     def _ask_delete_model(self, path):
         info = self._library_info(path)
-        if info is None: return
+        if info is None or not self._managed_files(info): return
         try: plan = deletion_plan(info)
         except OSError as error:
             self.statusBar().showMessage(f"Could not read the model's files: {error}"); return
@@ -390,11 +392,7 @@ class ModelManagementMixin:
             self.refresh_models(); return
         blocked = self._delete_blocked(info, plan)
         if blocked: self.statusBar().showMessage(blocked); return
-        source = library_record(info, project_models=storage.ROOT / "Models", download_folder=self.download_folder,
-                                saved=self.preferences.get("gguf_paths", []))["source"]
-        if source in ("LM Studio", "Hugging Face cache"):
-            owner = "LM Studio" if source == "LM Studio" else "the Hugging Face cache"
-            plan["notes"].insert(0, f"These files belong to {owner}, so other programs that use them will lose this model too.")
+        if not self._managed_files(info, plan["files"]): return
         if info.get("kind") not in ("gguf", "piper") and self._is_resume_checkpoint(path):
             plan["notes"].insert(0, "This is the saved checkpoint from your last stopped training run. If you delete it, that run can no longer be resumed.")
         for feature in ("dictation", "read_aloud"):
@@ -411,7 +409,7 @@ class ModelManagementMixin:
 
     def _delete_model(self, path, plan):
         info = self._library_info(path)
-        if info is None: return
+        if info is None or not self._managed_files(info, plan["files"]): return
         blocked = self._delete_blocked(info, plan)   # things may have changed while the question was open
         if blocked: self.statusBar().showMessage(blocked); return
         if path == self.speech.model: self.speech.release()
@@ -516,10 +514,6 @@ class ModelManagementMixin:
         if cached is None or cached[0] != stamp:
             cached = self._think_cache[model] = (stamp, *thinking_info(model, read_chat_template))
         return cached[1:]
-
-    def _thinking_support(self, model):
-        """Whether a GGUF model's chat template has a thinking mode."""
-        return self._thinking_info(model)[0]
 
     def _chosen_thinking_level(self, levels, can_off):
         """The level to use with a model that has these levels: the one picked on the button, or the remembered one."""

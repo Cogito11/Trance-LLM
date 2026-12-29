@@ -21,7 +21,7 @@ import fake_openai  # noqa: E402
 from test_backends import FAKE_SERVER, Recorder, pump  # noqa: E402
 
 from gui import capabilities, media  # noqa: E402
-from gui.speech_text import CHUNK_CHARS, plain_speech_text, split_for_speech, split_sentences  # noqa: E402
+from gui.speech_text import CHUNK_CHARS, ReadingGuide, plain_speech_text, split_for_speech, split_sentences  # noqa: E402
 from gui.backends.llama_server import LlamaServerBackend  # noqa: E402
 from gui.backends.router import BackendRouter  # noqa: E402
 from gui.backends.speech import build_speech_payload  # noqa: E402
@@ -144,6 +144,32 @@ class PromptTests(unittest.TestCase):
 
 
 class SpeechTextTests(unittest.TestCase):
+    def test_only_assistant_speech_skips_leading_reasoning_tags(self):
+        text = "<think>Draft\nnotes.</think>\n\nThe **answer**."
+        self.assertEqual(plain_speech_text(text, assistant=True), "The answer.")
+        self.assertEqual(plain_speech_text("<think>Unfinished", assistant=True), "")
+        self.assertIn("Draft", plain_speech_text(text))
+
+    def test_reading_guide_tracks_repeated_words_and_skips_unspoken_formatting(self):
+        guide = ReadingGuide(["Hello, hello.", "Code omitted.", "你好"])
+        # The first occurrence is in reasoning. The emoji uses two UTF-16 positions in Qt.
+        blocks = [(0, "Hello"), (10, "🌍 Hello, hello."), (30, "print(42)"), (50, "你好")]
+        self.assertEqual(guide.locations(blocks),
+                         [(13, 18), (20, 25), None, None, (50, 51), (51, 52)])
+        self.assertEqual(guide.word_at(0, 500, 1000), 0)  # pause after the comma
+        self.assertEqual(guide.word_at(0, 900, 1000), 1)
+        self.assertEqual(guide.word_at(2, 0, 1000), 4)
+        self.assertIsNone(guide.word_at(3, 0, 1000))
+
+    def test_late_speech_substitutions_cannot_take_the_opening_words(self):
+        opening = "Code and a link to examples. " + "The first sentence is followed by another. " * 25
+        guide = ReadingGuide([opening, "Code omitted.", "See link."])
+        url = "https://example.org/demo"
+        spans = guide.locations([(0, opening), (2000, "print(42)"), (2050, "See " + url)])
+        self.assertEqual(spans[0], (0, 4))
+        self.assertTrue(all(spans[:-4]))
+        self.assertEqual(spans[-4:], [None, None, (2050, 2053), (2054, 2054 + len(url))])
+
     def test_a_markdown_reply_is_made_plain_for_the_voice(self):
         md = "# Robot jokes\n\nHere is **one** that is *quite* good, see [the source](https://example.com/x) or https://foo.bar/baz.\n\n- first item\n- second `item` here\n\n```python\nprint('hi')\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n> quoted snake_case_name and 5*3 = 15"
         out = plain_speech_text(md)

@@ -1,7 +1,6 @@
 """Real in-memory formats, workspace containment, source previews and prompt copies."""
 from io import BytesIO
 import json
-from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch

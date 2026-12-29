@@ -1,20 +1,20 @@
 """On-demand speech for the chat window, independent of chat generation and history."""
 from __future__ import annotations
 
-from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtGui import QTextCursor
 
 from . import capabilities
+from .activity import final_output
 from .backends.llama_server import LlamaServerBackend, NO_RUNTIME
 from .backends.local_speech import LocalSpeech
 from .speech_packages import engine_for, model_key
 from .load_options import LoadOptions
-from .media import clock
+from .media import clock, wav_info
 from .microphone import MAX_SECONDS, Microphone
-from .speech_text import plain_speech_text
+from .speech_text import plain_speech_text, reading_chunks
 
 
 class SpeechController(QObject):
@@ -53,10 +53,16 @@ class SpeechController(QObject):
         self.mic.recorded.connect(self._recorded)
         window.audio.reading_ended.connect(self._ended)
         window.audio.clip_requested.connect(self._interrupt_reading)
-        self._clips = deque()
+        self._clips = []
+        self._clip_index = -1
+        self._paused = False
+        window.read_pause.clicked.connect(self.toggle_reading)
+        window.read_back.clicked.connect(lambda: self.seek_reading(-10000))
+        window.read_forward.clicked.connect(lambda: self.seek_reading(10000))
         self._next_clip = QTimer(self)
         self._next_clip.setSingleShot(True)
         self._next_clip.timeout.connect(self._play_next)
+        window.audio.reading_progress.connect(self._follow_reading)
         self._generation_status = ""
         window.mic_button.clicked.connect(self.dictate)
         window.memo_finish.clicked.connect(lambda: self.mic.finish())
@@ -142,6 +148,8 @@ class SpeechController(QObject):
         w.memo_finish.setVisible(self._phase == "memo_recording")
         w.speech_status.setVisible(bool(self._phase) and not previewing)
         w.speech_cancel.setVisible(bool(self._phase) and not previewing)
+        for button in (w.read_pause, w.read_back, w.read_forward):
+            button.setVisible(self._phase == "playing")
         cancel = "Discard voice memo" if self.recording_memo else "Cancel speech"
         w.speech_cancel.setAccessibleName(cancel)
         w.speech_cancel.setToolTip(cancel)
@@ -298,13 +306,14 @@ class SpeechController(QObject):
         if self.dictating or self.recording_memo:
             self.window.statusBar().showMessage("Finish or cancel recording before reading a message.")
             return
-        text = plain_speech_text(message.get("content") or "")
+        text = plain_speech_text(final_output(message), assistant=message.get("role") == "assistant")
         if not text:
             self.window.statusBar().showMessage("This message has no text to read.", 3000)
             return
         if not self._prepare("read_aloud"): return
         self._reading, self._input = message, text
         self._set_phase("reading", "Loading read aloud model…")
+        self.window.transcript.prepare_reading(reading_chunks(text, piper=bool(self._program)))
         self._load()
 
     def _load(self):
@@ -343,15 +352,59 @@ class SpeechController(QObject):
 
     def _play(self, result):
         if self._reading is None: return
-        self._clips.append(result)
+        duration = (wav_info(result["data"]) or {}).get("seconds", 0)
+        self._clips.append({**result, "ms": max(1, round(duration * 1000))})
         if self._phase == "reading": self._play_next()
 
     def _play_next(self):
-        result = self._clips.popleft()
-        label = "Reading aloud…"
+        self._start_clip(self._clip_index + 1)
+
+    def _reading_label(self):
+        result = self._clips[self._clip_index]
+        label = "Reading paused" if self._paused else "Reading aloud…"
         if result["total"] > 1: label += f" ({result['part']} of {result['total']})"
-        self._set_phase("playing", label)
-        self.window.audio.read_aloud(result["data"])
+        button = self.window.read_pause
+        button.set_kind("play" if self._paused else "pause")
+        button.setToolTip("Resume reading" if self._paused else "Pause reading")
+        button.setAccessibleName(button.toolTip())
+        return label
+
+    def _start_clip(self, index, offset=0, *, seek=False):
+        self._clip_index = index
+        self._set_phase("playing", self._reading_label())
+        data = self._clips[index]["data"]
+        if offset or self._paused: self.window.audio.read_aloud(data, offset=offset, paused=self._paused)
+        else: self.window.audio.read_aloud(data)
+        self._follow_reading(seek=seek)
+
+    def _follow_reading(self, *, seek=False):
+        if self._phase != "playing" or self._next_clip.isActive(): return
+        clip = self._clips[self._clip_index]
+        self.window.transcript.reading_position(self._clip_index, self.window.audio.reading_position(), clip["ms"], seek=seek)
+
+    def toggle_reading(self):
+        if self._phase != "playing": return
+        self._paused = not self._paused
+        self.window.audio.toggle_preview()
+        self.window.speech_status.setText(self._reading_label())
+        self._follow_reading(seek=True)
+
+    def seek_reading(self, delta):
+        """Seek through the generated portion, keeping the current pause state."""
+        if self._phase != "playing" or self._next_clip.isActive(): return
+        index = self._clip_index
+        offset = self.window.audio.reading_position() + delta
+        while offset < 0 and index:
+            index -= 1
+            offset += self._clips[index]["ms"]
+        while offset >= self._clips[index]["ms"] and index + 1 < len(self._clips):
+            offset -= self._clips[index]["ms"]
+            index += 1
+        offset = max(0, min(offset, self._clips[index]["ms"] - 1))
+        if index == self._clip_index:
+            self.window.audio.seek_reading(offset)
+            self._follow_reading(seek=True)
+        else: self._start_clip(index, offset, seek=True)
 
     def _interrupt_reading(self):
         if self._reading is not None or self._phase == "memo_preview": self.cancel()
@@ -365,7 +418,7 @@ class SpeechController(QObject):
             self._reset(error)
             self.backend.cancel()
             self.local.cancel()
-        elif self._clips:
+        elif self._clip_index + 1 < len(self._clips):
             # Let Qt finish releasing this buffer before setting the next source.
             self._next_clip.start(0)
         elif self.backend.busy or self.local.process:
@@ -409,6 +462,8 @@ class SpeechController(QObject):
             self.local.cancel()
         self._next_clip.stop()
         self._clips.clear()
+        self._clip_index = -1
+        self._paused = False
         self._generation_status = ""
         self._reading = self._input = None
         if self._program:

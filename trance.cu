@@ -1167,6 +1167,11 @@ static void run_tests(void){
     CHECK(parameter_count(&m)>0,"initialization parameter count");
     printf("[PASS] Model initialization\n");
     unsigned char fullmask[4]={1,1,1,1}; float fullnorm[4]={.25f,.25f,.25f,.25f}; /* uniform "no masking" for these toy in/target arrays, matching pre-masking test semantics */
+    // Finite differences measure tiny changes to the weights. TF32 rounds the
+    // perturbed operands before multiplying, which can swamp that difference.
+    cublasMath_t previous_math;
+    CUBLAS_CHECK(cublasGetMathMode(g_blas,&previous_math));
+    CUBLAS_CHECK(cublasSetMathMode(g_blas,CUBLAS_PEDANTIC_MATH));
     forward(&m,&c,&z,in,1);
     for(i=0;i<c.ctx;i++)CHECK(finite(dget(z.logits,(size_t)i*c.vocab)),"forward finite");
     for(i=0;i<c.ctx;i++)CHECK(dget(z.prob,(size_t)i*c.ctx+(c.ctx-1))==0.f || i==c.ctx-1,"causal attention mask");
@@ -1195,6 +1200,7 @@ static void run_tests(void){
     dset(P(&m,0,2)->w,0,old); numeric=(lp-lm)/.002f;
     CHECK(fabsf(analytic-numeric)<5e-3f,"attention Q-weight gradient check failed: analytical %g numerical %g",analytic,numeric);
     printf("[PASS] Backprop: attention Q-weight gradient (finite-difference: analytical %.5f, numerical %.5f)\n",analytic,numeric);
+    CUBLAS_CHECK(cublasSetMathMode(g_blas,previous_math));
     /* Batch consistency: running two sequences together (B=2, exercising the
      * cuBLAS strided-batched attention path) must give the same total loss
      * and weight gradients as running them one at a time (B=1 twice) and

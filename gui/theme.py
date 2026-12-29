@@ -207,6 +207,10 @@ QSlider::handle:horizontal:disabled {{ background: {text_disabled}; }}
 QPushButton#linkButton {{ background: transparent; border: none; color: {accent}; padding: 2px 4px; font-size: 12px; }}
 QPushButton#linkButton:hover {{ color: {accent_hi}; }}
 QPushButton#linkButton:disabled {{ color: {text_disabled}; }}
+QPushButton#readingSkip {{ background: {raised}; border: 1px solid {border_strong}; border-radius: 14px; padding: 0; font-size: 12px; font-weight: 600; color: {text}; }}
+QPushButton#readingSkip:focus {{ border-color: {border_hover}; }}
+QPushButton#readingSkip:hover {{ background: {accent_wash}; border-color: {accent}; color: {accent}; }}
+QPushButton#readingSkip:pressed {{ background: {accent}; border-color: {accent}; color: {on_accent}; }}
 QFrame#composerPanel {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
 QWidget#responseControls {{ background: transparent; }}
 QPlainTextEdit#messageInput {{ background: transparent; border: none; padding: 4px; }}
@@ -341,7 +345,7 @@ QFrame#downloadBar {{ background: {raised}; border: 1px solid {border_strong}; b
 QFrame#downloadBar QProgressBar {{ min-height: 6px; max-height: 6px; }}
 QLabel#badge {{ background: {accent_wash}; color: {accent}; border-radius: 9px; padding: 2px 9px; font-size: 11px; font-weight: 600; }}
 QLabel#versionTag {{ background: transparent; color: {text_muted}; border: 1px solid {border_strong}; border-radius: 9px; padding: 1px 8px; font-size: 11px; }}
-QPushButton#thinkToggle {{ background: transparent; border: 1px solid {border_strong}; border-radius: 13px; padding: 5px 13px; color: {text_muted}; font-size: 12px; font-weight: 600; }}
+QPushButton#thinkToggle {{ background: transparent; border: 1px solid {border_strong}; border-radius: 16px; padding: 0 14px; color: {text_muted}; font-size: 13px; font-weight: 600; }}
 QPushButton#thinkToggle:hover {{ border-color: {border_hover}; color: {text}; background: transparent; }}
 QPushButton#thinkToggle:checked {{ border-color: {accent}; color: {accent}; background: {accent_wash}; }}
 QPushButton#thinkToggle:disabled {{ border-color: {border}; color: {text_disabled}; background: transparent; }}

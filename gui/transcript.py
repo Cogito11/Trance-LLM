@@ -14,15 +14,16 @@ from PySide6.QtGui import (
     QGuiApplication, QImage, QImageReader, QPainter, QPainterPath, QPen, QTextCursor, QTextDocument,
     QTextTable, QTextOption
 )
-from PySide6.QtWidgets import QTextBrowser, QToolTip
+from PySide6.QtWidgets import QTextBrowser, QTextEdit, QToolTip
 from . import media
-from .activity import steps_for
+from .activity import final_output, steps_for
 from .storage import has_user_input, audio_clips
 from .markdown import (
     CODE_BODY_PAD, CODE_HEAD_PAD, COPY_SCHEME, TABLE_PAD, mark_copied, named_targets,
     tool_field_html, tool_divider_html, to_html as to_markdown_html
 )
 from .library import format_size
+from .speech_text import ReadingGuide
 from .theme import COLORS as C
 from .icons import draw_line_icon
 from .composer import rounded_thumbnail
@@ -44,7 +45,9 @@ PLAYER_HEIGHT, PLAYER_WIDTH, PLAYER_BUTTON = 44, 440, 30     # the audio player'
 IMAGE_HEIGHT = 120                           # a picture in your message, in pixels tall
 MORE_MARK = "\u2061"                       # an invisible character: it marks the line under reasoning that is only partly shown
 MESSAGE_MARK = "\u206a"                     # an invisible character: it sits where each message starts, so the chat can jump to one
-MARKS = (FOOTER_MARK, BUBBLE_MARK, THINK_MARK, AUDIO_MARK, MORE_MARK, MESSAGE_MARK)
+ANSWER_MARK = "\u206b"                      # last paragraph of the thinking or work section, just before the answer
+MARKS = (FOOTER_MARK, BUBBLE_MARK, THINK_MARK, AUDIO_MARK, MORE_MARK, MESSAGE_MARK, ANSWER_MARK)
+_FIRST_BLOCK = re.compile(r"(<(?:p|h[1-6]|li|pre)\b[^>]*>)")
 # A long conversation is not laid out whole: redrawing it takes time in proportion to what is shown.
 WINDOW_CHARS, WINDOW_MESSAGES = 40_000, 40          # how much of a chat is drawn at first, and added each time you scroll back
 THINK_PAGE = 16_000                                 # characters of reasoning shown at a time
@@ -121,6 +124,9 @@ class Transcript(QTextBrowser):
         super().__init__(parent)
         self._actions, self._locked = actions, False
         self._read_aloud, self._reading = False, None
+        self._guide = self._spoken_word = None
+        self._word_spans = []
+        self._follow_words = False
         self._generation_blocked = ""              # why Regenerate and Generate response cannot be used right now (the engine is busy), or ""
         self._footers = []                         # (message index, document position of its footer line), in order
         self._bubbles = []                         # document positions of the paragraphs drawn in a bubble
@@ -231,6 +237,8 @@ class Transcript(QTextBrowser):
 
     def _value_changed(self, value):
         if self._programmatic: return
+        # The playback controls can resize the viewport while the first clip is loading.
+        if self._spoken_word is not None: self._follow_words = False
         self._restore = None                                   # the reader moved: forget any position we were holding for them
         self._stick = self._end is None and value >= self.verticalScrollBar().maximum() - 6
         if not self._rendering: self._load_what_is_in_sight(value)
@@ -636,17 +644,16 @@ class Transcript(QTextBrowser):
         inner = self._reasoning_html(index, message, text) if thinking else to_markdown_html(text)
         return self._outlined_step(link, inner)
 
-    def _reply_with_tools(self, index: int, message: dict) -> str:
+    def _reply_with_tools(self, index: int, message: dict) -> tuple[str, str]:
         """Group activity in stream order. Only the final output sits outside the disclosure."""
         tools = message["tools"]
         live = message.get("status") == "generating"
         opened = self._work_open(message)
         steps = steps_for(message)
         end = len(steps)
-        answer = ""
+        answer = self._strip(final_output(message, steps))
         if steps and steps[-1]["kind"] == "content":
             end -= 1
-            answer = self._strip(message.get("content", "")[steps[-1]["start"]:])
         title = "Working…" if live else "Worked" + self._duration(message.get("work_seconds"))
         count = len(tools)
         summary = f"{count} tool call{'s' if count != 1 else ''}"
@@ -664,8 +671,7 @@ class Transcript(QTextBrowser):
                     parts.append(self._tool_html(index, number, tools[number]))
                 else:
                     parts.append(self._activity_text(index, n, message, step, live and n == len(steps) - 1))
-        if answer.strip(): parts.append(to_markdown_html(answer, live=live))
-        return "".join(parts)
+        return "".join(parts), to_markdown_html(answer, live=live) if answer.strip() else ""
 
     def _replace_reply(self, start, markup):
         """Replace only the final assistant block. Markdown can reinterpret earlier lines of this reply."""
@@ -717,6 +723,7 @@ class Transcript(QTextBrowser):
                 if user or not m.get("tools"): content = self._strip(content)
                 bubble = user and self._actions                                                # your messages sit in a bubble beside the replies
                 pictures = self._images_html(m) + self._files_html(m) if bubble else ""
+                activity = "" if user or m.get("tools") else self._thinking_html(index, m)
                 if bubble and not content.strip(): text = ""                                   # pictures with no words: no empty bubble
                 elif bubble:
                     left, right = self._bubble_margins(content)
@@ -725,13 +732,17 @@ class Transcript(QTextBrowser):
                     text = (spacer(above) + f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px;margin-left:{left}px;margin-right:{right}px">'
                             f'{BUBBLE_MARK}{html.escape(content).replace(chr(10), "<br>")}</p>' + spacer(below))
                 elif user: text = f'<p style="color:{C["text"]};line-height:150%;margin-top:0px;margin-bottom:0px">{html.escape(content).replace(chr(10), "<br>")}</p>'
-                elif m.get("tools"): text = self._reply_with_tools(index, m)
+                elif m.get("tools"): activity, text = self._reply_with_tools(index, m)
                 elif content.strip(): text = to_markdown_html(content, live=m.get("status") == "generating")
                 elif m.get("status") == "generating": text = "" if m.get("thinking") else f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">{"Generating speech" if m.get("speech_mode") == "speak" else "Generating"}\u2026</p>'
                 elif m.get("audio") and self._audio is not None: text = ""                     # a spoken reply: the player below is the reply
                 else: text = f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">No response text.</p>'
                 answering = user and index + 1 < len(messages) and messages[index + 1].get("status") == "generating"      # its reply is still being written
                 footer = self._actions and m.get("status") != "generating" and not answering
+                if footer and activity:
+                    # Keep the boundary out of the answer itself, including its headings and links.
+                    before, closing, after = activity.rpartition("</p>")
+                    activity = before + ANSWER_MARK + closing + after
                 # A footer shows the speed itself; a reply without numbers (an error, an older chat) keeps its note as text.
                 note = "" if footer and isinstance(m.get("metrics"), dict) and m.get("status") != "failed" else html.escape(m.get("note", ""))
                 note_html = f'<p style="color:{muted};font-size:11px;margin-top:2px;margin-bottom:0px">{note}</p>' if note else ""
@@ -748,9 +759,9 @@ class Transcript(QTextBrowser):
                 elif not user and self._audio is not None and m.get("speech_error"):          # the text was written but could not be spoken: say so where the player would be
                     audio_html = f'<p style="color:{C["warning"]};font-size:12px;margin-top:8px;margin-bottom:0px">Couldn\u2019t turn this reply into speech: {html.escape(str(m["speech_error"]))}</p>'
                 blocks.append(("" if bubble else f'<p style="color:{color};font-size:12px;margin-top:0px;margin-bottom:8px"><b>{html.escape(role.upper())}</b></p>')
-                              + ("" if user or m.get("tools") else self._thinking_html(index, m)) + pictures + text + audio_html + note_html + footer_html
+                              + activity + pictures + text + audio_html + note_html + footer_html
                               + f'<p style="margin-top:0px;margin-bottom:0px;font-size:{14 if footer else 26}px">&nbsp;</p>')     # the gap between messages
-                if self._actions: blocks[-1] = re.sub(r"(<(?:p|h[1-6]|li|pre)\b[^>]*>)", "\\1" + MESSAGE_MARK, blocks[-1], count=1)
+                if self._actions: blocks[-1] = _FIRST_BLOCK.sub(r"\1" + MESSAGE_MARK, blocks[-1], count=1)
             if self._end is not None:
                 blocks.append(f'<p align="center" style="font-size:12px;margin-top:0px;margin-bottom:12px"><a href="later:" style="color:{muted}">'
                               f'Show later messages ({len(messages) - stop})</a></p>')
@@ -798,6 +809,7 @@ class Transcript(QTextBrowser):
             self._programmatic = self._rendering = False
             if pinned: self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)     # it goes away now only if the new text really fits
             viewport.setUpdatesEnabled(True)
+        if self._guide and not incremental: self._map_reading()
         self._queue_reflow()                                   # only if the scroll bar came or went and so changed the width the bubbles were sized for
         self.view_changed.emit()
 
@@ -821,8 +833,92 @@ class Transcript(QTextBrowser):
         self.viewport().update()
 
     def set_read_aloud(self, enabled, reading=None):
+        if reading is not self._reading and self._guide:
+            self._guide = self._spoken_word = None
+            self._word_spans = []
+            self.setExtraSelections([])
         self._read_aloud, self._reading = enabled, reading
         self.viewport().update()
+
+    def prepare_reading(self, chunks):
+        self._guide = ReadingGuide(chunks)
+        self._follow_words = True
+        self._map_reading()
+
+    def _map_reading(self):
+        """Index the final answer only, even when the work or thinking section is expanded."""
+        def blocks():
+            for index, start in self._places.items():
+                if self._message(index) is not self._reading: continue
+                doc = self.document()
+                stop = self._places.get(index + 1, doc.characterCount())
+                user = self._reading["role"] == "user"
+                if user or self._reading.get("thinking") or self._reading.get("tools"):
+                    answer = doc.find(BUBBLE_MARK if user else ANSWER_MARK, start)
+                    if answer.isNull() or answer.selectionStart() >= stop: return
+                    block = answer.block() if user else answer.block().next()
+                else:
+                    block = doc.findBlock(start).next()  # Ordinary replies start immediately after the role.
+                while block.isValid() and block.position() < stop:
+                    text = block.text()
+                    if FOOTER_MARK in text: break
+                    yield block.position(), text
+                    block = block.next()
+                return
+        self._word_spans = self._guide.locations(blocks())
+        self._paint_spoken_word()
+
+    def reading_position(self, part, position_ms, duration_ms, *, seek=False):
+        if not self._guide: return
+        if seek: self._follow_words = True
+        word = self._guide.word_at(part, position_ms, duration_ms)
+        if seek or word != self._spoken_word:
+            self._spoken_word = word
+            self._paint_spoken_word()
+
+    def _paint_spoken_word(self):
+        # A foreground-only selection lets the painter round the background independently.
+        span = self._word_spans[self._spoken_word] if self._spoken_word is not None else None
+        if not span:
+            self.setExtraSelections([])
+            return
+        mark = QTextEdit.ExtraSelection()
+        mark.cursor = QTextCursor(self.document())
+        mark.cursor.setPosition(span[0])
+        if self._follow_words and not self._rendering:
+            rect = self.cursorRect(mark.cursor)
+            height = self.viewport().height()
+            if rect.top() < 0 or rect.bottom() >= height:
+                bar = self.verticalScrollBar()
+                self._stick, self._restore = False, None
+                self._programmatic = True
+                try: bar.setValue(bar.value() + rect.top() - height // 4)
+                finally: self._programmatic = False
+        mark.cursor.setPosition(span[1], QTextCursor.MoveMode.KeepAnchor)
+        mark.format.setForeground(QColor(C["on_accent"]))
+        self.setExtraSelections([mark])
+
+    def _spoken_rects(self):
+        """Resolve the word's current viewport coordinates, including wrapped lines."""
+        if self._spoken_word is None: return
+        span = self._word_spans[self._spoken_word]
+        if not span: return
+        start, stop = span
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(start)
+        block = cursor.block()
+        layout = block.layout()
+        while start < stop:
+            offset = start - block.position()
+            line = layout.lineForTextPosition(offset)
+            if not line.isValid(): return
+            end = min(stop - block.position(), line.textStart() + line.textLength())
+            if end <= offset: return
+            rect = QRectF(self.cursorRect(cursor))
+            rect.setWidth(line.cursorToX(end)[0] - line.cursorToX(offset)[0])
+            yield rect.normalized().adjusted(-2, -1, 2, 1)
+            start = block.position() + end
+            cursor.setPosition(start)
 
     def set_actions_locked(self, locked: bool):
         """While a reply is being written, Edit, Branch and Delete wait (Copy keeps working)."""
@@ -1205,7 +1301,8 @@ class Transcript(QTextBrowser):
         regenerate = not yours and newest and self._follows_user(index)
         buttons = []
         for name, title in FOOTER_ACTIONS:
-            if name == "speaker" and not self._read_aloud: continue
+            if name == "speaker" and (not self._read_aloud or
+                                      (message.get("tools") and not final_output(message).strip())): continue
             if name == "regenerate" and not regenerate: continue
             enabled = has_text or name in ("branch", "delete", "regenerate") or (name == "edit" and yours and has_user_input(message))
             tip = title
@@ -1277,7 +1374,7 @@ class Transcript(QTextBrowser):
         return self._player_hit(point)
 
     def paintEvent(self, event):
-        if self._bubbles or self._thinks or self._codes or self._tables:               # behind the text, which Qt draws next
+        if self._bubbles or self._thinks or self._codes or self._tables or self._spoken_word is not None:
             back = QPainter(self.viewport()); back.setRenderHint(QPainter.RenderHint.Antialiasing); back.setClipRegion(event.region())
             if self._bubbles:
                 back.setPen(QPen(QColor(C["bubble_border"]), 1)); back.setBrush(QColor(C["bubble"]))
@@ -1287,6 +1384,10 @@ class Transcript(QTextBrowser):
                 for rect in self._think_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), THINK_RADIUS, THINK_RADIUS)
             if self._codes: self._paint_codes(back)
             if self._tables: self._paint_tables(back)
+            if self._spoken_word is not None:
+                back.setPen(Qt.PenStyle.NoPen)
+                back.setBrush(QColor(C["accent"]))
+                for rect in self._spoken_rects(): back.drawRoundedRect(rect, 5, 5)
             back.end()
         super().paintEvent(event)
         if not self._footers and not self._players: return

@@ -37,34 +37,21 @@ def shard_paths(path: Path) -> list[Path]:
 def deletion_plan(info: dict) -> dict:
     """What deleting a model would remove: ``files`` (in the order to remove them), ``size`` in bytes and ``notes``.
 
-    A model is every part of a split GGUF, or a Trance checkpoint with its ``.tok`` file. In the Hugging Face cache a
-    model is a link to a stored blob, so both go. Any other link is removed by itself and its target is kept.
+    Links never authorize deleting their targets. The UI separately checks ownership of every file.
     """
     listed = Path(info.get("listed_path") or info["path"])
     if info.get("kind") == "gguf": entries = [p for p in shard_paths(listed) if p.exists() or p.is_symlink()]
     else:
         companion = ".json" if info.get("kind") == "piper" else ".tok"
         entries = [p for p in (listed, Path(str(listed) + companion)) if p.exists() or p.is_symlink()]
-    real, links, notes = [], [], []
-    for entry in entries:
-        if not entry.is_symlink():
-            real.append(entry); continue
-        target = entry.resolve()
-        repo = target.parent.parent                                            # <cache>/models--owner--name
-        if info.get("kind") != "piper" and target.parent.name == "blobs" and entry.parent.resolve().is_relative_to(repo / "snapshots"):
-            real.append(target)
-            links += [p for p in sorted((repo / "snapshots").rglob("*")) if p.is_symlink() and p.resolve() == target]
-            links.append(entry)
-        else:
-            links.append(entry)
-            notes.append(f"{entry.name} is a link. Only the link is removed; the file it points to is kept.")
+    notes = [f"{entry.name} is a link. Its target is kept." for entry in entries if entry.is_symlink()]
     if info.get("kind") == "gguf":
         try: companions = sorted(p.name for p in listed.parent.iterdir() if p.suffix.lower() == ".gguf" and helper_kind(p) and p not in entries)
         except OSError: companions = []
         if companions:
             shown = ", ".join(companions[:3]) + (f" and {len(companions) - 3} more" if len(companions) > 3 else "")
             notes.append(f"Companion files in this folder ({shown}) are kept, since other models may use them.")
-    files = list(dict.fromkeys([*real, *links]))
+    files = entries
     if listed in files: files.append(files.pop(files.index(listed)))          # the file the model is listed by goes last (see delete_files)
     size = sum(p.stat().st_size for p in files if p.is_file() and not p.is_symlink())
     return {"files": files, "size": size, "notes": notes}
@@ -100,31 +87,38 @@ def _resolved(path: str) -> str:
     except OSError: return str(path)
 
 
-def source_of(info: dict, *, project_models: Path, download_folder: Path, saved: list[str]) -> str:
-    """Where a model came from, in words a person would use."""
-    where = Path(info.get("listed_path") or info["path"])
-    home = Path.home()
-    def inside(folder: Path) -> bool:
-        try: where.resolve().relative_to(folder.resolve()); return True
-        except (ValueError, OSError): return False
-    if inside(download_folder) and download_folder != project_models: return "Downloaded in Trance LLM"
-    if inside(project_models): return "Project models folder"
-    if inside(home / ".lmstudio" / "models") or inside(home / ".cache" / "lm-studio" / "models"): return "LM Studio"
-    if any("huggingface" in str(f) and inside(f) for f in default_model_folders()): return "Hugging Face cache"
-    if info["path"] in {_resolved(s) for s in saved}: return "Added manually"
-    return "Other folder"
+class ModelLocations:
+    """Resolve search roots and manual entries once per scan. Only managed folders support deletion."""
+    def __init__(self, project_models, download_folder, saved=()):
+        self.project = Path(project_models).resolve()
+        self.download = Path(download_folder).resolve()
+        *lm_studio, hub = default_model_folders()[1:]
+        self.external = [(folder.resolve(), "LM Studio") for folder in lm_studio]
+        self.external.append((hub.resolve(), "Hugging Face cache"))
+        self.saved = {_resolved(path) for path in saved}
+
+    def classify(self, path):
+        listed = Path(path)
+        resolved = listed.resolve()
+        for folder, label in self.external:
+            if resolved.is_relative_to(folder) or listed.is_relative_to(folder): return label, False
+        for folder, label in ((self.project, "Project models folder"), (self.download, "Downloaded in Trance LLM")):
+            if resolved.is_relative_to(folder) and listed.is_relative_to(folder):
+                return label, listed == resolved and not listed.is_symlink()
+        return ("Added manually" if str(resolved) in self.saved else "Other folder"), False
 
 
-def record(info: dict, *, project_models: Path, download_folder: Path, saved: list[str], title: str | None = None) -> dict:
-    """The display record for one model (the dict ``discover_models`` or ``discover_gguf`` produced)."""
+def record(info: dict, *, project_models=None, download_folder=None, saved=(), title: str | None = None, locations=None) -> dict:
+    """The display record for one model (the dict discover_models or discover_gguf produced)."""
     path = Path(info["path"])
     listed = Path(info.get("listed_path") or info["path"])
-    source = source_of(info, project_models=project_models, download_folder=download_folder, saved=saved)
+    locations = locations or ModelLocations(project_models, download_folder, saved)
+    source, managed = locations.classify(listed)
     if info.get("kind") == "piper":
         config = Path(str(listed) + ".json")
         size = listed.stat().st_size + (config.stat().st_size if config.is_file() else 0)
         return {"kind": "piper", "path": info["path"], "title": info["title"], "format": "Piper",
-                "location": str(listed), "folder": str(listed.parent), "source": source, "size": size,
+                "location": str(listed), "folder": str(listed.parent), "source": source, "managed": managed, "size": size,
                 "summary": ["Missing voice configuration" if info["incomplete"] else "ONNX voice"],
                 "incomplete": info["incomplete"], "facts": [("Runtime", "Piper"), ("Voice", listed.name),
                 ("Configuration", config.name if config.is_file() else "Missing")]}
@@ -146,7 +140,7 @@ def record(info: dict, *, project_models: Path, download_folder: Path, saved: li
         if info.get("projector"): facts.append(("Multimodal projector", Path(info["projector"]).name))
         if abilities: facts.append(("Abilities", ", ".join(abilities)))
         return {"kind": "gguf", "path": info["path"], "title": title or info["title"], "format": "GGUF" + (f" {quant}" if quant else ""),
-                "size": size, "location": str(listed), "folder": str(listed.parent), "source": source, "removable": source == "Added manually",
+                "size": size, "location": str(listed), "folder": str(listed.parent), "source": source, "managed": managed,
                 "summary": [p for p in (info.get("size_label"), f"{info['context_length']:,} token context" if info["context_length"] else "", *abilities) if p], "facts": facts}
     tok = Path(str(path) + ".tok")
     size = path.stat().st_size + (tok.stat().st_size if tok.is_file() else 0)
@@ -156,5 +150,5 @@ def record(info: dict, *, project_models: Path, download_folder: Path, saved: li
              ("Feed-forward width", f"{info['feed_forward_dim']:,}"), ("Vocabulary", f"{info['vocab_size']:,} tokens"),
              ("Training step", f"{info['step']:,}"), ("Contents", contents), ("Tokenizer file", tok.name if tok.is_file() else "Missing")]
     return {"kind": "trance", "path": info["path"], "title": title or path.stem, "format": "Trance", "size": size, "location": str(path),
-            "folder": str(path.parent), "source": source, "removable": False, "summary": [f"{format_count(info['parameters'])} parameters", f"{info['context_length']:,} token context"],
+            "folder": str(path.parent), "source": source, "managed": managed, "summary": [f"{format_count(info['parameters'])} parameters", f"{info['context_length']:,} token context"],
             "facts": facts}

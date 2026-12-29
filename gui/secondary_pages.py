@@ -108,13 +108,11 @@ class SecondaryPagesMixin:
         self.my_models_page = MyModelsPage()
         self.my_models_page.load_requested.connect(self._load_model)
         self.my_models_page.speech_requested.connect(self._select_speech_model)
-        self.my_models_page.speech_settings.connect(self._show_speech_card)
         self.speech_packages.changed.connect(self._refresh_library)
         self.my_models_page.add_requested.connect(lambda: self._browse_model(load=False))
         self.my_models_page.refresh_requested.connect(self.refresh_models)
         self.my_models_page.find_requested.connect(lambda: self._show_page(8))
         self.my_models_page.delete_requested.connect(self._ask_delete_model)
-        self.my_models_page.remove_requested.connect(self._remove_model)
         self._refresh_library()
         return self.my_models_page
 
