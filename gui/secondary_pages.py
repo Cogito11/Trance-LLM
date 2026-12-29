@@ -131,10 +131,19 @@ class SecondaryPagesMixin:
     def _build_tools_page(self):
         self.tools_page = ToolsPage(self.preferences)
         self.tools_page.changed.connect(self._save_tool_preferences)
+        self.tools_page.confirm_terminal.connect(self.terminal_consent.ask)
+        self.tools_page.behavior_changed.connect(self._save_tool_behavior)
+        self.tools_page.limit_spin.setValue(self.agent_tools.limit)
+        self.tools_page.limit_spin.valueChanged.connect(self.agent_tools.limit_spin.setValue)
         return self.tools_page
 
+    def _save_tool_behavior(self, behavior):
+        self.preferences.update(behavior)
+        self.agent_tools.apply_behavior(self.preferences)
+        self._save_preferences()
+
     def _save_tool_preferences(self, defaults, hidden):
-        self.preferences.update(default_tools=defaults, hidden_tools=hidden)
+        self.preferences.update(default_tools=defaults, hidden_tools=hidden, terminal_confirmed="terminal_command" in defaults)
         self._apply_tool_preferences()
         self._save_preferences()
 

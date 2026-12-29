@@ -26,6 +26,7 @@ def call(name, arguments, call_id=""):
 class Case(WindowCase):
     def setUp(self):
         super().setUp()
+        self.enterContext(patch("gui.terminal.unavailable", return_value=""))
         self.w = self.window()
         self.generate = self.enterContext(patch.object(self.w.engine, "generate"))
         self.load(self.gguf[0])
@@ -35,7 +36,11 @@ class Case(WindowCase):
         self.w._active_model_changed()
 
     def switch(self, *names, w=None):
-        for name in names: (w or self.w).agent_tools.switches[name].click()
+        window = w or self.w
+        for name in names:
+            window.agent_tools.switches[name].click()
+            if name == "terminal_command" and not window.terminal_consent.isHidden():
+                window.terminal_consent.confirm_button.click()
 
     def send(self, text="go"):
         self.w.composer.setPlainText(text)
@@ -182,6 +187,77 @@ class SwitchTests(Case):
         page._all(agent_tools.UTILITIES, False)
         self.assertFalse(w.agent_tools.enabled_keys)
 
+    def test_command_requires_opt_in_for_sidebar_default_and_group(self):
+        w = self.w
+        switch = w.agent_tools.switches["terminal_command"]
+        consent = w.terminal_consent
+        switch.click()
+        self.assertFalse(consent.isHidden())
+        self.assertFalse(switch.isChecked())
+        consent.cancel_button.click()
+        self.assertFalse(switch.isChecked())
+        switch.click()
+        consent.confirm_button.click()
+        self.assertTrue(switch.isChecked())
+        switch.click()
+        self.assertTrue(consent.isHidden())
+        page = w.tools_page
+        page.defaults["terminal_command"].click()
+        self.assertFalse(page.defaults["terminal_command"].isChecked())
+        consent.dismiss()
+        self.assertNotIn("terminal_command", w.preferences.get("default_tools", []))
+        page._all(agent_tools.WORKSPACE, True)
+        self.assertNotIn("terminal_command", w.preferences.get("default_tools", []))
+        self.assertTrue(page.defaults["read_file"].isChecked())
+        consent.confirm_button.click()
+        self.assertIn("terminal_command", w.preferences["default_tools"])
+        w._new_chat()
+        self.assertIn("terminal_command", w.agent_tools.enabled_keys)
+        page.shown["terminal_command"].click()
+        self.assertNotIn("terminal_command", w.agent_tools.enabled_keys)
+
+    def test_legacy_isolated_or_unspecified_default_requires_confirmation_again(self):
+        self.w.close()
+        for old in ({}, {"terminal_mode": "isolated"}):
+            w = self.window(preferences=dict(old, default_tools=["terminal_command", "calculate"]))
+            self.assertEqual(w.agent_tools.enabled_keys, {"calculate"})
+            self.assertFalse(w.tools_page.defaults["terminal_command"].isChecked())
+            w.close()
+        w = self.window(preferences=dict(terminal_mode="standard", default_tools=["terminal_command"]))
+        self.assertTrue(w.tools_page.defaults["terminal_command"].isChecked())
+        w.close()
+        self.assertTrue(self.window().tools_page.defaults["terminal_command"].isChecked())
+
+    def test_tool_defaults_safeguards_and_session_overrides(self):
+        w = self.w
+        page, panel = w.tools_page, w.agent_tools
+        self.assertTrue(all(s.isChecked() for s in page.protections.values()))
+        page.protections["network"].click()
+        self.assertNotIn("network", panel.options.protections)
+        page.timeout.setValue(42)
+        page.output.setValue(25000)
+        page.approval.setCurrentIndex(1)
+        self.assertEqual(panel.approval.currentIndex(), 1)
+        panel.approval.setCurrentIndex(0)
+        page.limit_spin.setValue(25)
+        self.assertEqual(panel.limit, 25)
+        panel.limit_spin.setValue(26)
+        self.assertEqual(page.limit_spin.value(), 26)
+        self.assertFalse(panel.auto_approves(w.current_chat["id"]))
+        w._new_chat()
+        self.assertTrue(panel.auto_approves(w.current_chat["id"]))
+        panel.reset_approval(w.current_chat["id"])
+        self.assertFalse(panel.auto_approves(w.current_chat["id"]))
+        w.close()
+        again = self.window()
+        controls = again.tools_page
+        self.assertFalse(controls.protections["network"].isChecked())
+        controls.restore_protections.click()
+        self.assertTrue(all(s.isChecked() for s in controls.protections.values()))
+        self.assertEqual((controls.timeout.value(), controls.output.value()), (42, 25000))
+        self.assertEqual((controls.limit_spin.value(), controls.approval.currentIndex()), (26, 1))
+        self.assertTrue(again.agent_tools.auto_approves(again.current_chat["id"]))
+
     def test_visibility_and_defaults_persist_but_individual_overrides_do_not(self):
         w = self.w
         w.nav[10].click()
@@ -208,6 +284,8 @@ class SwitchTests(Case):
         w.tools.actions.all.click()
         self.assertEqual(w.tools.enabled_keys, set(w.tools.switches) - {"hardware"})
         for actions in w.agent_tools.actions.values(): actions.all.click()
+        self.assertNotIn("terminal_command", w.agent_tools.enabled_keys)
+        w.terminal_consent.confirm_button.click()
         self.assertEqual(w.agent_tools.enabled_keys, set(w.agent_tools.switches) - {"read_file", "calculate"})
         self.assertFalse(w.agent_tools.auto_approves(w.current_chat["id"]))
         w.agent_tools.actions["tool_utilities"].none.click()
@@ -219,7 +297,7 @@ class SwitchTests(Case):
         w = self.w
         w.panel_tabs[1].click()
         self.assertEqual(set(w.agent_tools.switches), set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES))
-        self.assertEqual(len(w.agent_tools.switches), 17)
+        self.assertEqual(len(w.agent_tools.switches), 19)
         self.assertFalse(any(s.isChecked() for s in w.agent_tools.switches.values()))
         self.send()
         self.assertNotIn("tools", self.sent()[1])
@@ -280,6 +358,125 @@ class FlowTests(Case):
     def create(self, path="notes.md", content="# Notes\n", **extra):
         self.send()
         self.asks(call("create_file", {"path": path, "content": content}, "c1"), **extra)
+
+    @patch("gui.terminal.unavailable", return_value="")
+    @patch("gui.terminal.run", return_value=(True, "Exit code 0\n42"))
+    def test_command_requires_approval_for_each_call_even_on_auto_approve(self, run, available):
+        w = self.w
+        self.switch("terminal_command")
+        w.agent_tools.approval.setCurrentIndex(1)
+        self.send()
+        command = call("terminal_command", {"action": "Show the result", "reason": "Check the output", "command": "echo 42"})
+        self.asks(command, command)
+        prompt = w.approval_prompt
+        self.assertEqual(prompt.preview.toPlainText(), "echo 42")
+        self.assertTrue(w.flow.waiting)
+        run.assert_not_called()
+        prompt.approve_button.click()
+        self.wait_for_tools()
+        self.assertTrue(w.flow.waiting)
+        prompt.decline_button.click()
+        self.answers()
+        run.assert_called_once()
+        one, two = self.reply["tools"]
+        self.assertIn("42", one["result"])
+        self.assertEqual(two["status"], "declined")
+
+    @patch("gui.terminal.unavailable", return_value="")
+    @patch("gui.terminal.run")
+    def test_turning_off_command_before_deciding_blocks_execution(self, run, available):
+        self.switch("terminal_command")
+        self.send()
+        self.asks(call("terminal_command", {"action": "Show the result", "reason": "Check the output", "command": "echo 1"}))
+        self.switch("terminal_command")
+        self.w.approval_prompt.approve_button.click()
+        self.answers()
+        run.assert_not_called()
+
+    def test_turning_off_running_command_cancels_worker_and_drops_late_output(self):
+        entered, stopped = threading.Event(), threading.Event()
+        def slow(request, workspace, cancelled):
+            entered.set()
+            if cancelled.wait(3): stopped.set()
+            return True, "late output"
+        self.switch("terminal_command")
+        with patch("gui.terminal.run", side_effect=slow):
+            self.send()
+            self.asks(call("terminal_command", {"action": "Show the result", "reason": "Check the output", "command": "sleep 2"}))
+            self.w.approval_prompt.approve_button.click()
+            self.assertTrue(entered.wait(1))
+            self.switch("terminal_command")
+            self.assertTrue(stopped.wait(1))
+            self.answers()
+        self.assertEqual(self.reply["tools"][0]["status"], "cancelled")
+        self.assertNotIn("late output", str(self.reply))
+
+    def test_edited_command_is_validated_used_and_recorded(self):
+        w = self.w
+        self.switch("terminal_command")
+        self.send()
+        with patch("gui.terminal.run", return_value=(True, "Exit code 0\nok")) as run:
+            self.asks(call("terminal_command", {"command": "echo draft", "action": "Show the draft", "reason": "Check output"}))
+            prompt = w.approval_prompt
+            self.assertFalse(prompt.preview.isReadOnly())
+            self.assertIn("Check output", prompt.summary.text())
+            self.assertIn("outside", prompt.note.text())
+            prompt.preview.setPlainText("sudo echo unsafe")
+            prompt.approve_button.click()
+            self.assertFalse(prompt.invalid.isHidden())
+            run.assert_not_called()
+            prompt.preview.setPlainText("echo approved")
+            prompt.approve_button.click()
+            self.wait_for_tools()
+            self.assertEqual(run.call_args.args[0].command, "echo approved")
+            record = self.reply["tools"][0]
+            self.assertEqual(json.loads(record["arguments"])["command"], "echo approved")
+            self.assertEqual(record["proposed_command"], "echo draft")
+            self.answers()
+
+    def test_live_warnings_and_script_preview_remain_local(self):
+        w = self.w
+        w.tools_page.protections["network"].click()
+        self.switch("terminal_command")
+        self.send()
+        self.asks(call("terminal_command", {"command": "python report.py", "action": "Read report data",
+                                            "reason": "Count the rows"}))
+        prompt = w.approval_prompt
+        self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / "report.py").write_text("print('local-only')")
+        self.assertFalse(prompt.view_button.isHidden())
+        prompt.view_button.click()
+        self.assertTrue(pump(self.app, lambda: not w.jobs.pending("terminal-preview")))
+        self.assertIn("local-only", prompt.script.toPlainText())
+        self.assertFalse(prompt.approve_button.isEnabled())
+        prompt.view_button.click()
+        self.assertTrue(prompt.reviewed)
+        prompt.preview.setPlainText("curl example.org")
+        self.assertIn("network", prompt.invalid.text())
+        self.assertTrue(prompt.view_button.isHidden())
+        self.assertFalse(prompt.reviewed)
+        prompt.decline_button.click()
+        self.answers()
+        self.assertNotIn("local-only", str(self.reply))
+
+    def test_command_without_explanation_is_not_offered_for_execution(self):
+        self.switch("terminal_command")
+        self.send()
+        self.asks(call("terminal_command", {"command": "pwd"}))
+        self.assertEqual(self.reply["tools"][0]["status"], "error")
+        self.assertTrue(self.w.approval_prompt.isHidden())
+        self.answers()
+
+    def test_document_approval_shows_source_and_writes_binary(self):
+        self.switch("create_document")
+        self.send()
+        self.asks(call("create_document", {"path": "agenda.docx", "content": "# Agenda"}))
+        prompt = self.w.approval_prompt
+        self.assertEqual(prompt.preview.toPlainText(), "# Agenda")
+        self.assertFalse((self.folder / "agenda.docx").exists())
+        prompt.approve_button.click()
+        self.answers()
+        self.assertTrue((self.folder / "agenda.docx").read_bytes().startswith(b"PK"))
 
     def test_slow_read_leaves_ui_responsive_and_stop_discards_late_results(self):
         gate, entered, finished = threading.Event(), threading.Event(), threading.Event()

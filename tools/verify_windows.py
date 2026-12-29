@@ -76,8 +76,12 @@ def write_mock_engine(project: Path) -> Path:
 def main():
     env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
     assert APP.is_file(), f"{APP} was not built: run tools/build_windows.py first"
+    # Exercise real Windows permissions in temporary workspaces during the existing build check.
+    if sys.platform == "win32":
+        subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_windows_terminal.py"],
+                       cwd=ROOT, env=env, check=True, timeout=90)
     command = [str(APP)]
-    metadata = run_json([*command, "--project", str(ROOT), "--diagnostics"], env)
+    metadata = run_json([*command, "--project", str(ROOT), "--diagnostics", "--verify-documents"], env)
     assert metadata["frozen"] and metadata["engine_exists"], metadata
     assert metadata["project"] == str(ROOT)
     assert metadata["documentation_articles"] >= 19

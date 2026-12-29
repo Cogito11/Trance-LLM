@@ -56,7 +56,9 @@ def message_files(message: dict) -> set[str]:
     """The media names one message refers to."""
     names = set()
     for item in [*(message.get("images") or []), *(message.get("files") or [])]:
-        if isinstance(item, dict) and isinstance(item.get("file"), str): names.add(item["file"])
+        if not isinstance(item, dict): continue
+        for key in ("file", "text_file"):
+            if isinstance(item.get(key), str): names.add(item[key])
     for audio in audio_clips(message):
         if isinstance(audio.get("file"), str): names.add(audio["file"])
     return names

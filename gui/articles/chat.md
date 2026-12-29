@@ -42,10 +42,11 @@ Some models have several levels (a template that takes `reasoning_effort`, as gp
 
 Click the round **+** beside **Think** and choose **Image** or **File** to attach files to your next message. You can also paste them (**Ctrl+V**) or drop them into the message box. They wait above the box, each with a button to remove it, and a message can be sent with files and no text.
 
-- **Text files** work with any model that writes: plain text, Markdown, code, CSV, JSON, logs and any other file that is really text, up to 4 MB and ten per message. PDFs, Word documents and other binary files are refused.
+- **Text files** work with any model that writes: plain text, Markdown, code, CSV, JSON, logs and any other file that is really text, up to 4 MB and ten per message.
+- **PDF, Word (.docx), PowerPoint (.pptx) and Excel (.xlsx)** work through the same **File** picker. TranceLLM reads their text locally while you continue typing. Each can be up to 20 MB and two million extracted characters. Wait for **Reading…** to change to a token estimate before sending. Pages, slides, sheets and cells are labeled. Pictures, layout and charts are not included. Scanned pages need OCR first. Remove any password before attaching a document.
 - **Pictures** need a vision model (see below).
-- **A copy goes into the chat's workspace**, in its `attachments/` folder, and the model is told it is there. With the workspace tools on, the model can read, edit and rename these copies and add files beside them, asking first unless that chat is set to Always approve. Your own files where you attached them from are never touched, and what the chat shows stays as you sent it. A temporary chat only writes them when a workspace tool is on, or when you save the chat.
-- **Small text files also go straight into the model's context**, so no tool is needed. "Small" depends on the context window: one file up to about 30% of it, all files together about 40%, newest first (at the usual 8192 tokens, roughly 7,000 characters per file). Larger files are only named to the model, which opens them with **Read files**; if that is off, the status bar says the model did not see the file. To name files only and never paste them in, turn off **Settings → Add text documents directly to model context if small enough**.
+- **A copy goes into the chat's workspace**, in its `attachments/` folder, and the model is told it is there. With the workspace tools on, the model can read and rename copies, edit plain text and add files beside them, asking first unless that chat is set to Always approve. Your own files where you attached them from are never touched, and what the chat shows stays as you sent it. A temporary chat only writes them when a workspace tool is on, or when you save the chat.
+- **Small files also send their text straight into the model's context**, so no tool is needed. "Small" depends on the context window: one file up to about 30% of it, all files together about 40%, newest first (at the usual 8192 tokens, roughly 7,000 characters per file). Larger files are only named to the model, which opens them with **Read files**; if that is off, the status bar says the model did not see the file. To name files only and never paste them in, turn off **Settings → Add text documents directly to model context if small enough**.
 
 Files stay part of the conversation for later questions. The figure beside a waiting file is a rough estimate of the tokens it would take.
 
@@ -123,19 +124,38 @@ Tools need a **GGUF model**, and one trained to call them: the panel says so whe
 
 File operations and utilities run in the background, one call at a time. **Stop** discards unfinished reads and cancels pending calls. If the app has already started an approved file change, it finishes that change before stopping.
 
-**Tool call limit per turn** is the most calls the reply to one message can make, from 1 to 64 (20 at first). After the last one the model has to answer in words. This setting is shared by all chats and is remembered.
+**Tool call limit per turn** is the most calls the reply to one message can make, from 1 to 64 (20 at first). After the last one the model has to answer in words. Set it in **More → Tools** or the chat sidebar. Both controls update the same saved limit for all chats.
 
-**Workspace** gives the model one folder and no way out of it: at first `Workspace/<chat>/` in your home folder, or one you choose (see below). Absolute paths, `..` and links are refused.
+The **Workspace** file tools work in one folder, initially `Workspace/<chat>/` in your home folder, or one you choose (see below). Absolute paths, `..` and links are refused.
 
-- **List files**, **Search files** and **Read files** work without asking. Search looks through file names and the text of files. Files must be UTF-8 text of at most 4 MB; long ones are read in parts. A vision model can also use **Read files** to look at a picture in the folder again.
-- **Create folders**, **Create files**, **Edit files** and **Rename files** change the folder. Rename moves one file to a new name or subfolder; it does not rename folders. Nothing replaces an existing file. A file can be at most 256 KB, and a chat's folder can grow to 200 files and 100 folders.
+- **List files**, **Search files** and **Read files** work without asking. Search looks through file names and the text of files. These tools read UTF-8 files up to 4 MB and the PDF and Office formats listed above. Long files are read in parts. A vision model can also use **Read files** to look at a picture in the folder again.
+- **Create folders**, **Create files**, **Edit files** and **Rename files** change the folder. Rename moves one file to a new name or subfolder; it does not rename folders. Nothing replaces an existing file. The model can write up to 256 KB of text at once. A chat's folder can grow to 200 files and 100 folders.
+- **Create documents** saves a new PDF, Word document, slide deck or Excel workbook. Ask for headings and bullets, slides with a title and short points, or a table with a header row. Approval shows the proposed text. To revise a document, enable **Read files** and ask for a new copy. Existing documents keep their original formatting and contents.
 
-**File changes**, under those switches, says what happens before a change:
+### Terminal commands
+
+**Terminal command** is off at first. Confirm when enabling it for this chat or as a default, including through **All**. If you previously used Isolated mode, enable the tool again to use it with your account permissions.
+
+Commands run directly in the real workspace through Bash on Linux or Windows PowerShell on Windows. They can read, change or delete files outside the workspace and use the network. The app refuses to run commands when started with administrator or root privileges.
+
+Each request shows the command, what the model expects it to do, why it needs it and the working directory. You can edit the command. The explanation still describes the original proposal. Choose **Run once**, **Decline** or **Stop reply**. File auto-approval never approves a command. Commands and output go to the model and saved chats retain them. Check for sensitive information first.
+
+When TranceLLM recognizes a script such as `python report.py`, use **View script** to inspect the workspace file, then **Back to command**. Preview supports visible UTF-8 scripts up to 256 KB in total. Previewing alone does not send the contents to the model. If the previewed script has changed when the app checks it before launch, the command needs another approval.
+
+Under **More → Tools → Terminal settings**, expand **Command safeguards**. Ten checks start on. Nine look for destructive commands, privilege escalation, system changes, chaining, redirection, inline code, nested shells, network utilities and package installation. Turning off a check allows matching commands with a warning. The tenth limits environment variables passed to programs. Turning it off can expose credentials. **Restore recommended defaults** turns all ten back on.
+
+These checks only recognize common patterns. A program can still access files, use the network or run other programs. Review scripts and build files carefully.
+
+Commands stop after 30 seconds or 16,000 characters of output by default. Change these limits to 1–300 seconds and 1,000–64,000 characters in **Terminal settings**. **Stop** cancels a running command. Changes already made can persist.
+
+### File approvals
+
+Set the **File changes** default under **More → Tools**. Override it for this chat in the sidebar.
 
 - **Always ask for approval** (the choice for every chat at first) shows you the whole new file, the lines an edit removes and adds, or the old and new name. Choose **Approve**, **Decline** (also Escape) or **Stop reply**. An edit is refused if the file changed while you were deciding.
-- **Always approve** makes each change as soon as the model asks. It applies from your next message; switching back to asking applies at once. Like the switches, it belongs to one chat and resets when the app closes.
+- **Always approve** makes each change as soon as the model asks. It applies from your next message; switching back to asking applies at once. When you close the app, each chat returns to the saved default.
 
-There is no tool to delete or run a file. There is also **no undo**: an edit replaces the old text, so copy anything you cannot lose, especially before choosing Always approve. Editing a file in `attachments/` changes the workspace copy, not the file you attached.
+There is **no undo** for text edits. Copy anything you cannot lose, especially before choosing Always approve. Editing a file in `attachments/` changes the workspace copy, not the file you attached.
 
 ### Choosing a chat's workspace
 
@@ -143,7 +163,7 @@ The button under **Workspace folder** names the folder the chat works in. Click 
 
 - **Pick an existing workspace**, for example to carry on with the files of a chat you deleted. Two chats can share one.
 - **Create a new workspace** with a name of your own.
-- **Choose a folder** anywhere on your computer, such as a project. Hidden files and folders (names starting with a dot, like `.git` or `.env`) stay out of the model's reach, `node_modules`, `venv` and `__pycache__` are left out of listings and searches, and listings stop at 2,000 files. Your home folder itself, whole drives, system folders, hidden folders and the app's own folders cannot be chosen. Remember that the model can then read your files there, and change them with your approval.
+- **Choose a folder** anywhere on your computer, such as a project. Hidden files and folders (names starting with a dot, like `.git` or `.env`) are excluded from file tools, `node_modules`, `venv` and `__pycache__` are left out of listings and searches, and listings stop at 2,000 files. Your home folder itself, whole drives, system folders, hidden folders and the app's own folders cannot be chosen. Remember that the model can then read your files there, and change them with your approval.
 - **Open folder** to see the files. You can put your own there for the model to read.
 
 Switching moves no files, and the chat goes back to asking before every change. You cannot switch while a reply is being written.
@@ -152,7 +172,7 @@ Switching moves no files, and the chat goes back to asking before every change. 
 
 Branching or duplicating a chat gives the copy its own copy of the files, except that a workspace you picked or a folder you chose stays shared. Deleting a chat whose workspace has files asks whether to keep them or delete them too; a workspace another chat uses is kept, and a folder you chose elsewhere is never deleted. **Settings → Workspaces → View and manage** lists every folder in `Workspace/`, with the chats using it, and can open, export (as a zip) or delete them. A temporary chat's files stay on disk after the chat is gone.
 
-**Utilities** are exact and offline: **Calculator**, **Unit converter** (volumes are US measures), **Date arithmetic**, **Random numbers**, **Word and character counter**, **JSON formatter**, **Text search** and **CSV analysis**. The last four work on text the model passes to them, and also on workspace files while **Read files** is on.
+**Utilities** are exact and offline: **Calculator**, **Unit converter** (volumes are US measures), **Date arithmetic**, **Random numbers**, **Word and character counter**, **JSON formatter**, **Text search** and **CSV and Excel analysis**. The last four work on text the model passes to them, and also on workspace files while **Read files** is on. For an Excel workbook, ask for a sheet by name or use the first sheet. Analysis uses saved values and does not recalculate formulas.
 
 **Ask a question** lets the model pause and offer two to four choices above the message box. The first choice is the model's recommendation. Select one or type your own answer, then press **Answer**. Your regular draft stays separate. **Decline** tells the model to continue without an answer. **Stop** ends the reply. Submitted answers are stored with the tool call in saved chats. File approval settings never answer questions for you.
 

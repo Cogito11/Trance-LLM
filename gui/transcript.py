@@ -585,7 +585,7 @@ class Transcript(QTextBrowser):
         mark, color = {"ok": ("\u2713", C["success"]), "error": ("\u2715", C["danger"]), "declined": ("\u2715", C["warning"]),
                        "cancelled": ("\u25a0", C["text_muted"])}.get(status, ("\u2026", C["text_muted"]))
         label = self._strip(str(record.get("label") or record.get("name") or "Tool"))
-        if status == "pending" and record.get("label"):
+        if status == "pending" and record.get("label") and not record.get("running"):
             label = "Waiting for your answer" if record.get("name") == "ask_user" else f"Waiting for your approval: {label}"
         opened = bool(record.get("open"))
         arrow = "▾" if opened else "▸"
@@ -599,6 +599,8 @@ class Transcript(QTextBrowser):
                                    self._copied_tool == (id(record), field), empty=empty, name=name)
 
         name = str(record.get("name") or "Tool")
+        if name == "terminal_command":
+            if record.get("proposed_command"): name += " · Edited by you"
         inner = (section("arguments", "Parameters", "None", name) + tool_divider_html()
                  + section("result", "Result", "Waiting for result…" if status == "pending" else "No result"))
         return self._outlined_step(link, self._strip(inner))

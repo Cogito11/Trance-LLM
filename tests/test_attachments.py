@@ -34,7 +34,7 @@ class DocumentTests(unittest.TestCase):
             loaded = self.load(name, data)
             self.assertEqual((loaded["data"].decode("utf-8-sig"), loaded["chars"], loaded["name"]), (text, len(text), name))
 
-    def test_binary_files_and_pdfs_are_refused_in_words(self):
+    def test_binary_files_and_invalid_pdfs_are_refused_in_words(self):
         for name, data, word in (("a.zip", b"PK\x03\x04\x00\x00", "not a text file"), ("a.pdf", b"%PDF-1.7\nhello", "PDF"),
                                  ("a.bin", bytes(range(1, 32)) * 20, "not a text file")):
             with self.assertRaises(ValueError) as caught: self.load(name, data)
@@ -145,6 +145,50 @@ class AttachmentWindowTests(WindowCase):
         self.send("and again?")
         self.assertIn("heron", self.sent[-1][1][0]["content"])                      # it stays part of the history
         self.assertIn("notes.txt", w.transcript.toPlainText())
+
+    def test_office_attachment_keeps_original_and_cached_text_across_turns(self):
+        from gui.document_writer import create
+        w = self.w
+        self.load("plain")
+        path = self.pics / "agenda.docx"
+        data = create(path.name, "# Agenda\nCoffee at four")
+        path.write_bytes(data)
+        w._attach([str(path)])
+        self.assertTrue(w.pending_files[0]["loading"])
+        w._send_chat()
+        self.assertFalse(self.sent)
+        self.assertTrue(pump(self.app, lambda: not w.pending_files[0].get("loading")))
+        item = w.pending_files[0]
+        w._collect_media()
+        self.assertEqual(media.path_of(w.chat_dir, item["file"]).read_bytes(), data)
+        self.assertIn("Coffee at four", w._read_document(item))
+        messages = self.send("When?")
+        self.assertEqual((self.folder() / "attachments" / "agenda.docx").read_bytes(), data)
+        self.assertIn("Coffee at four", self.sent[-1][1][-1]["content"])
+        self.assertEqual(media.message_files(messages[0]), {item["file"], item["text_file"]})
+        w._collect_media()
+        self.send("again")
+        self.assertIn("Coffee at four", self.sent[-1][1][0]["content"])
+
+    def test_background_document_follows_its_draft_and_can_be_removed(self):
+        from gui.document_writer import create
+        w = self.w
+        self.load("plain")
+        path = self.pics / "agenda.docx"
+        path.write_bytes(create(path.name, "# Agenda"))
+        self.send("first")
+        original = w.current_chat
+        w._attach([str(path)])
+        w._new_chat()
+        self.assertTrue(pump(self.app, lambda: not w._draft_files[original["id"]][0].get("loading")))
+        self.assertFalse(w.pending_files)
+        w._collect_media()
+        w.current_chat = original
+        w._display_chat()
+        self.assertEqual(w._read_document(w.pending_files[0]), "Agenda")
+        w._attach([str(path)])
+        w._remove_attachment(1)
+        self.assertEqual(len(w.pending_files), 1)
 
     def test_with_the_setting_off_the_file_is_only_named(self):
         w = self.w; self.load("plain")

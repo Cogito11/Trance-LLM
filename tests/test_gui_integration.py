@@ -33,6 +33,8 @@ class GuiIntegrationTests(unittest.TestCase):
         with patch("gui.app.discover_models", return_value=[model_info(fixture)] if fixture.exists() else []):
             self.window=MainWindow(state_dir=self.state,binary=Path(os.environ.get("TRANCE_TEST_BINARY",ROOT/"trance")))
         self.window.max_tokens.setValue(8);self.window.show()
+        # Discovery can outlast the startup grace period on a busy machine.
+        self.wait_for(lambda: not self.window.jobs.pending("models"))
 
     def tearDown(self):
         self.window.close();self.app.processEvents();self.temp.cleanup()

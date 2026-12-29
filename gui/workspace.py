@@ -1,4 +1,4 @@
-"""A chat's workspace folder: the only files a model can reach. No Qt here.
+"""A chat's workspace folder and the boundaries for its file tools. No Qt here.
 
 It is a folder inside the home's Workspace folder, the chat's own unless the person picked another one there, or a
 folder elsewhere on the computer that they chose. Every path a model names is relative to it. Absolute paths, "..", links, and names that Windows would
@@ -17,8 +17,10 @@ import tempfile
 import unicodedata
 import zipfile
 
-MAX_READ_BYTES = 4 << 20            # the largest file a model (or a utility) can open, and the largest that can be attached
-MAX_WRITE_BYTES = 256 * 1024        # the largest file a model can create or leave behind
+from . import document_formats
+
+MAX_READ_BYTES = 4 << 20            # maximum plain text file size
+MAX_WRITE_BYTES = 256 * 1024        # maximum text supplied for a new file or document
 MAX_FILES = 200                     # a chat's folder stops growing here
 MAX_FOLDERS = 100
 MAX_SEARCH_BYTES = 20 << 20         # how much one search reads before it gives up
@@ -286,12 +288,15 @@ class Change:
     after: bytes
     new_path: str = ""          # where "rename" puts the file
 
+    preview: str | None = None
+
     @property
     def before_text(self) -> str:
         return "" if self.before is None else self.before.decode("utf-8-sig").replace("\r\n", "\n")
 
     @property
     def after_text(self) -> str:
+        if self.preview is not None: return self.preview
         return self.after.decode("utf-8-sig").replace("\r\n", "\n")
 
 
@@ -317,6 +322,14 @@ class Workspace:
     @property
     def max_files(self) -> int:
         return EXTERNAL_FILES if self.external else MAX_FILES
+
+    def check_root(self):
+        if _is_link(self.root) or self.root.resolve() != self.root:
+            raise WorkspaceError("This chat's workspace folder is a link, so it cannot be used.")
+        if self.external and not self.root.is_dir():
+            raise WorkspaceError("The chosen workspace folder is no longer there.")
+        if self.root.exists() and not self.root.is_dir():
+            raise WorkspaceError(f"'{self.root.name}' is a file, not a folder.")
 
     def _locate(self, relative) -> tuple[Path, str]:
         parts = _parts(relative, EXTERNAL_DEPTH if self.external else MAX_DEPTH)
@@ -388,20 +401,22 @@ class Workspace:
         if info.st_size > MAX_PICTURE_BYTES: raise WorkspaceError(f"'{shown}' is larger than {MAX_PICTURE_BYTES >> 20} MB.")
         return path, shown
 
-    def _read_bytes(self, path: Path, shown: str) -> bytes:
+    def _read_bytes(self, path: Path, shown: str, *, binary=False, limit=None) -> bytes:
+        if limit is None: limit = MAX_READ_BYTES
         try:
             info = os.lstat(path)
             if not stat.S_ISREG(info.st_mode): raise WorkspaceError(f"'{shown}' is not a file.")
             if info.st_nlink > 1: raise WorkspaceError("Linked files cannot be opened from the workspace.")
-            if info.st_size > MAX_READ_BYTES: raise WorkspaceError(f"'{shown}' is larger than {MAX_READ_BYTES >> 20} MB.")
+            if info.st_size > limit: raise WorkspaceError(f"'{shown}' is larger than {limit >> 20} MB.")
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
             with os.fdopen(os.open(path, flags), "rb") as source:
-                data = source.read(MAX_READ_BYTES + 1)
+                data = source.read(limit + 1)
         except FileNotFoundError:
             raise WorkspaceError(f"There is no file named '{shown}' in the workspace.") from None
         except OSError as error:
             raise WorkspaceError(f"Could not read '{shown}': {error.strerror or error}") from error
-        if len(data) > MAX_READ_BYTES: raise WorkspaceError(f"'{shown}' is larger than {MAX_READ_BYTES >> 20} MB.")
+        if len(data) > limit: raise WorkspaceError(f"'{shown}' is larger than {limit >> 20} MB.")
+        if binary: return data
         if b"\0" in data: raise WorkspaceError(f"'{shown}' is not a text file.")
         try: data.decode("utf-8-sig")
         except UnicodeDecodeError: raise WorkspaceError(f"'{shown}' is not UTF-8 text.") from None
@@ -409,7 +424,7 @@ class Workspace:
 
     def scan(self) -> tuple[list[tuple[str, int]], list[str], bool]:
         """(files as (relative path, bytes), folders, whether there was more than the limit of either). Links are left out."""
-        if _is_link(self.root): raise WorkspaceError("This chat's workspace folder is a link, so it cannot be used.")
+        self.check_root()
         files, folders, truncated, pending = [], [], False, [(self.root, "")]
         while pending:
             directory, prefix = pending.pop(0)
@@ -443,10 +458,10 @@ class Workspace:
         files, truncated = self.list_files()
         for relative, size in files:
             if needle in fold(relative): found.append(f"{relative} (file name)")
-            if size <= MAX_READ_BYTES:
+            if size <= (document_formats.MAX_BYTES if document_formats.supported(relative) else MAX_READ_BYTES):
                 read += size
                 if read > MAX_SEARCH_BYTES: return found[:MAX_SEARCH_MATCHES], True
-                try: text = self._read_bytes(self.root / relative, relative).decode("utf-8-sig")
+                try: text = self.read(relative)
                 except WorkspaceError: continue
                 for number, line in enumerate(text.split("\n"), 1):
                     at = fold(line).find(needle)
@@ -457,8 +472,12 @@ class Workspace:
             if len(found) > MAX_SEARCH_MATCHES: return found[:MAX_SEARCH_MATCHES], True
         return found, truncated
 
-    def read(self, relative) -> str:
+    def read(self, relative, *, csv_sheet=None) -> str:
         path, shown = self._locate(relative)
+        if document_formats.supported(shown):
+            data = self._read_bytes(path, shown, binary=True, limit=document_formats.MAX_BYTES)
+            try: return document_formats.extract(shown, data, csv_sheet=csv_sheet)
+            except ValueError as error: raise WorkspaceError(f"Cannot read '{shown}': {error}") from error
         return self._read_bytes(path, shown).decode("utf-8-sig").replace("\r\n", "\n")
 
     @staticmethod
@@ -469,19 +488,36 @@ class Workspace:
         if len(data) > MAX_WRITE_BYTES: raise WorkspaceError(f"The file would be larger than {MAX_WRITE_BYTES >> 10} KB.")
         return data
 
-    def plan_create(self, relative, content) -> Change:
+    def _new_file(self, relative, content) -> str:
         if not isinstance(content, str): raise WorkspaceError("'content' must be text.")
         path, shown = self._locate_new_file(relative)
         if path.exists():
-            raise WorkspaceError(f"'{shown}' already exists. Change it with edit_file, or choose another name.")
+            raise WorkspaceError(f"'{shown}' already exists. Choose another name.")
         if not self.external and len(self.list_files()[0]) >= MAX_FILES:
             raise WorkspaceError(f"This workspace already holds {MAX_FILES} files.")
+        return shown
+
+    def plan_create(self, relative, content) -> Change:
+        shown = self._new_file(relative, content)
+        if document_formats.supported(shown):
+            raise WorkspaceError("Use create_document for PDF and Office formats.")
         return Change("create", shown, None, self._encode(content))
+
+    def plan_document(self, relative, content) -> Change:
+        from .document_writer import create
+        shown = self._new_file(relative, content)
+        self._encode(content)
+        try: data = create(shown, content)
+        except ValueError as error: raise WorkspaceError(str(error)) from error
+        if len(data) > document_formats.MAX_BYTES: raise WorkspaceError("The document exceeds 20 MB.")
+        return Change("create", shown, None, data, preview=content)
 
     def plan_edit(self, relative, old_text, new_text) -> Change:
         if not isinstance(old_text, str) or not isinstance(new_text, str) or not old_text:
             raise WorkspaceError("Give 'old_text' (copied exactly from the file) and 'new_text'.")
         path, shown = self._locate(relative)
+        if document_formats.supported(shown):
+            raise WorkspaceError("Use create_document to save a revised copy under a new name.")
         before = self._read_bytes(path, shown)
         text = before.decode("utf-8-sig")
         newline = "\r\n" if "\r\n" in text else "\n"

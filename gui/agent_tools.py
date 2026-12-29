@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from . import utilities
+from . import terminal, utilities
 from .utilities import ToolError
 from .workspace import PICTURE_SUFFIXES, Change, Workspace, WorkspaceError
 
@@ -16,11 +16,13 @@ from .workspace import PICTURE_SUFFIXES, Change, Workspace, WorkspaceError
 WORKSPACE = {
     "list_files": ("List files", "See the files and folders in this workspace"),
     "search_files": ("Search files", "Find text in file names and contents"),
-    "read_file": ("Read files", "Read text files or view images with a vision model"),
+    "read_file": ("Read files", "Read text, PDF and Office documents or view images with a vision model"),
     "create_folder": ("Create folders", "Organize workspace files in new subfolders"),
     "create_file": ("Create files", "Save a new text file without overwriting existing files"),
     "edit_file": ("Edit files", "Replace matching text in an existing file"),
     "rename_file": ("Rename files", "Rename or move files within the folder"),
+    "create_document": ("Create documents", "Save a new PDF, Word document, slide deck or spreadsheet"),
+    "terminal_command": ("Terminal command", "Review and run commands one at a time. Always asks first."),
 }
 UTILITIES = {
     "calculate": ("Calculator", "Evaluate arithmetic expressions and math functions"),
@@ -30,11 +32,11 @@ UTILITIES = {
     "count_text": ("Word and character counter", "Count words, characters, lines and sentences"),
     "format_json": ("JSON formatter", "Validate, format or minify JSON"),
     "search_text": ("Text search", "Find words and phrases, with line numbers"),
-    "analyze_csv": ("CSV analysis", "Summarize columns and group rows by value"),
+    "analyze_csv": ("CSV and Excel analysis", "Summarize columns and group rows by value"),
     "ask_user": ("Ask a question", "Offer choices and wait for your selection or written answer"),
     "rename_chat": ("Rename chat", "Let the model name this chat and its folder"),
 }
-WRITES = ("create_folder", "create_file", "edit_file", "rename_file")
+WRITES = ("create_document", "create_folder", "create_file", "edit_file", "rename_file")
 TAKES_TEXT = ("count_text", "format_json", "search_text", "analyze_csv")      # these can also open a file, when Read files is on
 READ_CHARS = 12_000                 # one read_file answer; longer files are read in parts
 RESULT_CHARS = 16_000               # any answer
@@ -58,11 +60,11 @@ def _boolean(description): return {"type": "boolean", "description": description
 _PATH = _string("File path relative to the workspace, such as notes.md or site/index.html")
 
 
-def _definition(name: str, can_read: bool, sees: bool = False) -> dict:
+def _definition(name: str, can_read: bool, sees: bool = False, options=None) -> dict:
     if name == "list_files":
         return _function(name, "List the files in this chat's workspace folder.", {}, [])
     if name == "search_files":
-        return _function(name, "Search every text file in the workspace, and the file names, for a word or phrase.",
+        return _function(name, "Search workspace text, PDF and Office documents, and file names, for a word or phrase.",
                          {"query": _string("Plain text to look for"), "case_sensitive": _boolean("Match capitals exactly")}, ["query"])
     if name == "create_folder":
         return _function(name, "Create a folder in the workspace. create_file already makes the folders it needs.",
@@ -80,8 +82,19 @@ def _definition(name: str, can_read: bool, sees: bool = False) -> dict:
     if name == "rename_chat":
         return _function(name, "Give this conversation a new name. Its workspace folder is renamed to match.",
                          {"title": _string("A short title, 2 to 6 words")}, ["title"])
+    if name == "terminal_command":
+        return _function(name, (options or terminal.Options()).description(),
+                         {"command": _string("One line, up to 2,048 characters"),
+                          "action": _string("Explain what this command does, including side effects, in up to 300 characters."),
+                          "reason": _string("Explain why it is needed for this request in up to 300 characters.")},
+                         ["command", "action", "reason"])
+    if name == "create_document":
+        return _function(name, "Create a new PDF, DOCX, PPTX or XLSX document. Never overwrites.",
+                         {"path": _PATH, "content": _string("PDF/DOCX: plain text with # headings and - bullets. "
+                          "PPTX: title on first line, one point per line, separate slides with --- on its own line. "
+                          "XLSX: CSV with header row. Formula-like strings are stored literally.")}, ["path", "content"])
     if name == "read_file":
-        return _function(name, "Read a text file from the workspace. Long files come in parts."
+        return _function(name, "Read workspace text or extract text from PDF, DOCX, PPTX or XLSX. Long files come in parts."
                                + (" For a picture file, you are shown the picture." if sees else ""),
                          {"path": _PATH, "start_line": _integer("First line to return, starting at 1")}, ["path"])
     if name == "create_file":
@@ -119,14 +132,15 @@ def _definition(name: str, can_read: bool, sees: bool = False) -> dict:
         return _function(name, "Find a word or phrase and report the matching line numbers.",
                          {"query": _string("Plain text to look for"), **source, "case_sensitive": _boolean("Match capitals exactly")}, ["query", *needed])
     if name == "analyze_csv":
+        if can_read: source["sheet"] = _string("For an XLSX path, the worksheet name. Defaults to the first sheet.")
         return _function(name, "Summarize CSV data: column types, sums, averages, and optionally totals per group.",
                          {**source, "group_by": _string("Column to total by")}, needed)
     raise KeyError(name)
 
 
-def definitions(enabled, sees: bool = False) -> list[dict]:
+def definitions(enabled, sees: bool = False, options=None) -> list[dict]:
     """The `tools` list for a request, in a fixed order. ``sees`` is whether the model can be shown pictures."""
-    return [_definition(name, "read_file" in enabled, sees) for name in (*WORKSPACE, *UTILITIES) if name in enabled]
+    return [_definition(name, "read_file" in enabled, sees, options) for name in (*WORKSPACE, *UTILITIES) if name in enabled]
 
 
 @dataclass(frozen=True)
@@ -140,7 +154,7 @@ class Outcome:
     label: str                      # one line for the conversation: what was done
     result: str = ""                # what the model is told
     status: str = "ok"              # "ok", "error", "approval" when `change` is waiting for the person, or "picture"
-    change: Change | None = None
+    change: Change | terminal.Command | None = None
     question: Question | None = None
     chat_title: str = ""            # a validated chat name for the UI to apply
     path: str = ""                  # for "picture": the workspace file the model is to be shown
@@ -192,11 +206,13 @@ def _question(arguments):
     return Outcome("Asked " + _short(text), status="question", question=Question(text, choices))
 
 
-def _source(arguments: dict, enabled, workspace) -> str:
+def _source(arguments: dict, enabled, workspace, *, analyze=False) -> str:
     """The text a utility works on: given directly, or a workspace file if the model may read files."""
     path, text = arguments.get("path"), arguments.get("text")
     if path:
         if "read_file" not in enabled: raise ToolError("Reading files is turned off. Pass the text itself as 'text'.")
+        if analyze and isinstance(path, str) and path.strip().lower().endswith(".xlsx"):
+            return workspace().read(path, csv_sheet=arguments.get("sheet") or "")
         return workspace().read(path)
     if isinstance(text, (dict, list)): text = json.dumps(text, ensure_ascii=False)         # models often send JSON as JSON
     if not isinstance(text, str): raise ToolError("Give the 'text' to work on.")
@@ -204,7 +220,7 @@ def _source(arguments: dict, enabled, workspace) -> str:
     return text
 
 
-def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = False) -> Outcome:
+def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = False, options=None) -> Outcome:
     """Run one call. ``workspace`` is a function returning this chat's Workspace, called only if a file is needed.
     For a rename, the caller applies the validated title on the UI thread.
 
@@ -249,9 +265,14 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
             body = "\n".join(taken)
             if end < len(lines): body += f"\n[Lines {start}-{end} of {len(lines)}. Read again with start_line={end + 1} for more.]"
             return Outcome(f"Read {_short(path)}", body or "(The file is empty.)")
+        if name == "terminal_command":
+            command = terminal.prepare(workspace(), _need(arguments, "command"), _need(arguments, "action"),
+                                       _need(arguments, "reason"), options)
+            return Outcome(describe(command), status="approval", change=command)
         if name in WRITES:
             path = _need(arguments, "path")
-            if name == "create_file": change = workspace().plan_create(path, arguments.get("content"))
+            if name == "create_document": change = workspace().plan_document(path, arguments.get("content"))
+            elif name == "create_file": change = workspace().plan_create(path, arguments.get("content"))
             elif name == "edit_file": change = workspace().plan_edit(path, arguments.get("old_text"), arguments.get("new_text"))
             elif name == "create_folder": change = workspace().plan_folder(path)
             else: change = workspace().plan_rename(path, _need(arguments, "new_path"))
@@ -270,7 +291,7 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
             result = utilities.random_number(arguments.get("minimum"), arguments.get("maximum"), arguments.get("count", 1),
                                              arguments.get("unique", False), arguments.get("decimals", 0))
             return Outcome(f"Drew {_short(result, 40)}", result)
-        text = _source(arguments, enabled, workspace)
+        text = _source(arguments, enabled, workspace, analyze=name == "analyze_csv")
         where = f" in {_short(arguments['path'], 40)}" if arguments.get("path") else ""
         if name == "count_text": return Outcome(f"Counted text{where}", utilities.count_text(text))
         if name == "format_json": return Outcome(f"Checked JSON{where}", _clip(utilities.format_json(text, arguments.get("indent", 2))))
@@ -278,7 +299,8 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
             query = arguments.get("query")
             return Outcome(f"Searched for \u201c{_short(query, 30)}\u201d{where}",
                            _clip(utilities.search_text(text, query, arguments.get("case_sensitive", False))))
-        return Outcome(f"Analyzed CSV{where}", _clip(utilities.analyze_csv(text, arguments.get("group_by", ""))))
+        source = "sheet" if where.lower().endswith(".xlsx") else "CSV"
+        return Outcome(f"Analyzed {source}{where}", _clip(utilities.analyze_csv(text, arguments.get("group_by", ""))))
     except (ToolError, WorkspaceError) as error:
         return Outcome(f"{title} failed", f"Error: {error}", "error")
     except Exception as error:                  # a model's odd arguments must never take the app down
@@ -290,8 +312,9 @@ def renamed(title, problem):
                    f'The chat is now called "{title}". ' + (problem + " " if problem else "") + "Now answer the user's message.")
 
 
-def describe(change: Change) -> str:
+def describe(change: Change | terminal.Command) -> str:
     """"edit notes.md", "rename a.txt to b.txt": the change in words, for labels."""
+    if change.kind == "command": return "run " + _short(change.command)
     if change.kind == "rename": return f"rename {change.path} to {change.new_path}"
     return f"{'create folder' if change.kind == 'folder' else change.kind} {change.path}"
 

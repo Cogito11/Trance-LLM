@@ -101,6 +101,7 @@ def main():
     args=[sys.executable,"-m","PyInstaller","--noconfirm","--clean","--onedir","--name",APP_SLUG,
           "--paths",str(ROOT),"--distpath",str(BUILD/"frozen"),"--workpath",str(BUILD/"pyinstaller"),
           "--specpath",str(BUILD),"--hidden-import","gui.training_worker",
+          "--collect-data", "docx", "--collect-data", "pptx",
           "--add-data",f"{ROOT/'gui/assets'}:gui/assets","--add-data",f"{staged_engine}:engine",
           "--add-data",f"{ROOT/'gui/articles'}:gui/articles",
           "--add-data",f"{cuda}:cuda","--add-data",f"{ROOT/'LICENSE'}:licenses",

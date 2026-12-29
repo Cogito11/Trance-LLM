@@ -32,11 +32,12 @@ class GenerationPanelMixin:
         self.tools = shared_context.SharedContext(self._context_preview)
         self.agent_tools = ToolSwitches(self.preferences.get("tool_call_limit", tool_session.DEFAULT_LIMIT))
         self._apply_tool_preferences()
+        if not self.home_overlay: self.agent_tools.confirm_terminal.connect(self.terminal_consent.ask)
         self.agent_tools.limit_changed.connect(self._tool_limit_changed)
         self.agent_tools.limit_row.help_changed.connect(self._show_setting_help)
         self.tools.count_changed.connect(self._tool_count_changed)
         self.agent_tools.count_changed.connect(self._tool_count_changed)
-        if not self.home_overlay: self.agent_tools.count_changed.connect(self.flow.sync_question)
+        if not self.home_overlay: self.agent_tools.count_changed.connect(self.flow.sync_permissions)
         self.agent_tools.workspace_requested.connect(self._choose_workspace)
         tools_page = QWidget(); tools_page.setObjectName("generationContent")
         tools_box = QVBoxLayout(tools_page); tools_box.setContentsMargins(0,0,0,0); tools_box.setSpacing(0)
@@ -156,6 +157,7 @@ class GenerationPanelMixin:
             keys = self.preferences.get(name)
             return {k for k in keys if isinstance(k, str)} if isinstance(keys, list) else set()
         defaults, hidden = read_keys("default_tools"), read_keys("hidden_tools")
+        self.agent_tools.apply_behavior(self.preferences)
         for panel in (self.tools, self.agent_tools):
             panel.configure(defaults, hidden)
 
@@ -166,7 +168,7 @@ class GenerationPanelMixin:
     def _show_setting_help(self, text):
         if self.panel_stack.currentIndex() == 1 and not text:
             text = ("Applies to this chat, from your next message or regenerated reply. "
-                    "Set defaults and visibility in More → Tools. File approval resets on restart.")
+                    "Set defaults and visibility in More → Tools. The turn limit is shared across chats.")
         self.settings_help.setText(text or self.DEFAULT_HELP)
 
     def _sampling_widgets(self):

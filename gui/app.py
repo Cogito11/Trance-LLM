@@ -38,11 +38,11 @@ from .close_prompt import ClosePrompt
 from .delete_prompt import DeletePrompt
 from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager, discover as discover_release
-from . import APP_NAME, hardware
+from . import APP_NAME, hardware, terminal
 from . import storage
 from .storage import atomic_json, read_json, completed_context, discover_models, validate_config
 from .training import EventTail, latest_run, launch_training, run_alive
-from .approval_prompt import ApprovalPrompt
+from .approval_prompt import ApprovalPrompt, TerminalConsent
 from .question_prompt import QuestionPrompt
 from .tool_flow import ToolFlow
 from .ticks import MessageTicks
@@ -160,6 +160,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.chats, self.folders = self.history.chats, self.history.folders
         self.preferences = self._read_state(self.state_dir / "settings.json", {})
         if not isinstance(self.preferences, dict): self.preferences = {}
+        terminal.migrate_preferences(self.preferences)
         relocate_preferences(self.preferences, storage.ROOT)
         self._theme_name = self.preferences.get("theme") if self.preferences.get("theme") in theme.THEMES else theme.DEFAULT_PALETTE
         self._apply_stylesheet(self._theme_name)
@@ -528,6 +529,8 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.runtimes.install_failed.connect(self._runtime_failed)
         self.close_prompt = ClosePrompt(self); self.close_prompt.setGeometry(self.rect())
         self.close_prompt.confirmed.connect(self._close_anyway)
+        self.terminal_consent = TerminalConsent(self)
+        self.terminal_consent.setGeometry(self.rect())
         self.approval_prompt = ApprovalPrompt(self); self.approval_prompt.setGeometry(self.rect())
         self.approval_prompt.decided.connect(self.flow.decide)
         self.workspace_prompt = WorkspacePrompt(self); self.workspace_prompt.setGeometry(self.rect())
@@ -894,6 +897,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _tool_limit_changed(self, value):
         self.preferences = {**self.preferences, "tool_call_limit": value}
+        if "tools_page" in vars(self): self.tools_page.limit_spin.setValue(value)
         self._sampling_save.start(600)
 
     def _set_busy(self,busy):
@@ -937,6 +941,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             return
         text = self.composer.toPlainText().strip(); model = self.active_model
         pictures, files = list(self.pending_images), list(self.pending_files)
+        if any(item.get("loading") for item in files):
+            self.statusBar().showMessage("Wait for the documents to finish loading or remove them before sending.", 3000)
+            return
         if not text and not pictures and not files and not self.pending_memos: return
         if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
         caps = self.abilities

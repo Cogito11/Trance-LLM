@@ -5,20 +5,22 @@ each workspace change until the person decides (unless they chose to always appr
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
+import json
 
 from PySide6.QtCore import QObject
 
-from . import agent_tools, tool_session
+from . import agent_tools, terminal, tool_session
 from .activity import WorkLog
 from .attachments import MAX_PICTURES, load_picture, picture_url
 from .storage import is_unnamed
 
 
-def _run_tool(name, arguments, enabled, workspace, sees, pictures):
+def _run_tool(name, arguments, enabled, workspace, sees, pictures, options):
     """Worker code. Only detached data crosses the thread boundary."""
     try:
-        outcome = agent_tools.prepare(name, arguments, enabled, workspace, sees=sees)
+        outcome = agent_tools.prepare(name, arguments, enabled, workspace, sees=sees, options=options)
         picture = None
         if outcome.status == "picture":
             path = outcome.path
@@ -30,6 +32,15 @@ def _run_tool(name, arguments, enabled, workspace, sees, pictures):
         return outcome, picture
     except Exception as error:
         return agent_tools.Outcome(f"Could not run {name}", f"Error: {error}", "error"), None
+
+
+def _command(request, workspace, cancelled):
+    try:
+        ok, result = terminal.run(request, workspace(), cancelled)
+    except Exception as error:
+        ok, result = False, f"Error: {error}"
+    title = ("Ran " if ok else "Command failed: ") + agent_tools._short(request.command)
+    return agent_tools.Outcome(title, result, "ok" if ok else "error")
 
 
 def _write(change, workspace):
@@ -47,6 +58,7 @@ class ToolFlow(QObject):
         self._reset()
 
     def _reset(self):
+        self._command_running = False
         self._writing = self._stop_requested = self._close_after_write = False
         self._question = None
         self._work = None
@@ -88,9 +100,10 @@ class ToolFlow(QObject):
         self._model = model
         self._work = WorkLog(self.window._active_message())
         chat, panel = self.window.reply_chat, self.window.agent_tools
+        self._options = panel.options
         self._sees = bool(self.window.abilities["vision"])
         self.session = tool_session.ToolSession(
-            prompt, settings, agent_tools.definitions(enabled, self._sees), enabled, limit=panel.limit,
+            prompt, settings, agent_tools.definitions(enabled, self._sees, self._options), enabled, limit=panel.limit,
             auto_approve=panel.auto_approves(chat["id"]), naming="rename_chat" in enabled and is_unnamed(chat))
         return self.session.messages(), self.session.request_settings()
 
@@ -101,6 +114,8 @@ class ToolFlow(QObject):
         if self._question is not None: self.window.question_prompt.finish()
         waiting = self._waiting is not None
         for record in self._records:
+            if record.pop("running", False):
+                record.update(status="cancelled", result="Stopped during execution. Changes may already have been made.", label="Command stopped")
             if record["status"] == "pending": record.update(status="cancelled", result=tool_session.NOT_RUN, label=record["label"] or record["name"])
         self.session = None
         self._reset()
@@ -147,7 +162,10 @@ class ToolFlow(QObject):
 
     def _allowed(self) -> set[str]:
         """What was on when the reply began, less anything switched off since."""
-        return self.session.enabled & self.window.agent_tools.chosen(self.window.reply_chat["id"])
+        panel = self.window.agent_tools
+        enabled = self.session.enabled & panel.chosen(self.window.reply_chat["id"])
+        if self._options != panel.options: enabled.discard("terminal_command")
+        return enabled
 
     def _advance(self):
         """Run this round's calls in order; stop at a write to ask. When all have run, ask the model to go on."""
@@ -163,7 +181,7 @@ class ToolFlow(QObject):
             name, args = record["name"], record["arguments"]
             allowed = self._allowed()
             opener = self.window._workspace_opener(dict(self.window.reply_chat))
-            work = partial(_run_tool, name, args, allowed, opener, self._sees, frozenset(session.pictures))
+            work = partial(_run_tool, name, args, allowed, opener, self._sees, frozenset(session.pictures), self._options)
             self.window.statusBar().showMessage(f"Running {name.replace('_', ' ')}…")
             self.window.jobs.submit("reply_tool", work, self._prepared)
             return
@@ -197,7 +215,7 @@ class ToolFlow(QObject):
         if outcome.status != "approval":
             self._complete(outcome)
             return
-        if self._approves_itself():
+        if outcome.change.kind != "command" and self._approves_itself():
             self._apply(outcome.change)
             return
         record["label"] = outcome.label
@@ -210,6 +228,8 @@ class ToolFlow(QObject):
                                         folder=self.window._workspace_name(chat)[0], temporary=bool(chat.get("temporary")))
 
     def _complete(self, outcome):
+        self._command_running = False
+        self._records[self._next].pop("running", None)
         self._records[self._next].update(status=outcome.status, result=outcome.result, label=outcome.label)
         self._next += 1
         if self._stop_requested:
@@ -222,9 +242,25 @@ class ToolFlow(QObject):
         return self.session.auto_approve and self.window.agent_tools.auto_approves(self.window.reply_chat["id"])
 
     def _apply(self, change):
+        opener = self.window._workspace_opener(dict(self.window.reply_chat))
+        if change.kind == "command":
+            record = self._records[self._next]
+            edited = self.window.approval_prompt.approved_command
+            if edited is None:
+                self._complete(agent_tools.Outcome("Command cancelled", "No approved command.", "cancelled"))
+                return
+            if edited != change.command:
+                record["proposed_command"] = change.command
+                record["arguments"] = json.dumps({"command": edited, "action": change.action, "reason": change.reason}, ensure_ascii=False)
+            change = replace(change, command=edited, reviewed=self.window.approval_prompt.reviewed)
+            record.update(running=True, label=f"Running {agent_tools._short(edited)}")
+            self._command_running = True
+            self.window._render_active()
+            self.window.statusBar().showMessage("Running approved terminal command…")
+            self.window.jobs.submit("reply_tool", partial(_command, change, opener), self._complete, cancellable=True)
+            return
         self._writing = True
         self.window.statusBar().showMessage("Saving workspace changes…")
-        opener = self.window._workspace_opener(dict(self.window.reply_chat))
         self.window.jobs.submit("reply_tool", partial(_write, change, opener), partial(self._written, change))
 
     def _written(self, change, outcome):
@@ -235,6 +271,13 @@ class ToolFlow(QObject):
         close = self._close_after_write
         self._complete(outcome)
         if close: self.window.close()
+
+    def sync_permissions(self):
+        if self._command_running and "terminal_command" not in self._allowed():
+            self.window.jobs.cancel("reply_tool")
+            self._complete(agent_tools.Outcome("Command cancelled", "Terminal permissions or settings changed.", "cancelled"))
+            return
+        self.sync_question()
 
     def sync_question(self):
         if self._question is None: return

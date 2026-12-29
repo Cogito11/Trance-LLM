@@ -1,4 +1,4 @@
-"""Text files attached to a message: reading them, and what the model is told about them. No Qt here.
+"""Files attached to a message: reading them, and what the model is told about them. No Qt here.
 
 A message of yours may carry ``"files": [{"file": "3fa9.txt", "name": "data.csv", "chars": 1234, "bytes": 1300,
 "path": "attachments/data.csv"}]``. ``file`` names the app's own copy in ``<state>/media/`` (what the chat history
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 
 from .workspace import MAX_READ_BYTES
+from . import document_formats
 
 MAX_DOCUMENT_BYTES = MAX_READ_BYTES      # anything attached can also be opened by read_file
 MAX_DOCUMENTS = 10                       # at most this many files on one message
@@ -39,16 +40,22 @@ def decode(data: bytes) -> str | None:
 
 
 def load_document(source: str) -> dict:
-    """Read a text file to attach: ``{"data": UTF-8 bytes, "name": str, "chars": int}``. ValueError says why not."""
+    """Keep original PDF/Office bytes alongside their extracted text. Normalize plain files to UTF-8."""
     path = Path(source)
     name = path.name
+    rich = document_formats.supported(name)
+    limit = document_formats.MAX_BYTES if rich else MAX_DOCUMENT_BYTES
     try:
         if not path.is_file(): raise ValueError(f"{name} is not a file.")
-        with path.open("rb") as handle: data = handle.read(MAX_DOCUMENT_BYTES + 1)
+        with path.open("rb") as handle: data = handle.read(limit + 1)
     except OSError as error: raise ValueError(f"Could not read {name}: {error.strerror or error}") from error
-    too_large = f"{name} is larger than {MAX_DOCUMENT_BYTES >> 20} MB."
-    if len(data) > MAX_DOCUMENT_BYTES: raise ValueError(too_large)
-    if data.startswith(b"%PDF-"): raise ValueError(f"{name} is a PDF. Only plain text files and pictures can be attached.")
+    too_large = f"{name} is larger than {limit >> 20} MB."
+    if len(data) > limit: raise ValueError(too_large)
+    if rich:
+        try: text = document_formats.extract(name, data)
+        except ValueError as error: raise ValueError(f"{name}: {error}") from error
+        return {"data": data, "name": name, "chars": len(text), "text": text, "extension": path.suffix.lower()[1:]}
+    if data.startswith(b"%PDF-"): raise ValueError(f"Save {name} with a .pdf extension first.")
     text = decode(data)
     if text is None: raise ValueError(f"{name} is not a text file.")
     try: utf8 = data if data.decode("utf-8-sig") == text else text.encode("utf-8")

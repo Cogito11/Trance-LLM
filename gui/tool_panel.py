@@ -1,10 +1,10 @@
-"""Callable tools in the sidebar. File auto-approval is always per-chat and in memory."""
+"""Callable tools in the sidebar. Saved defaults and per-chat overrides."""
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
-from . import agent_tools, tool_session
+from . import agent_tools, terminal, tool_session
 from .shared_context import GroupActions, ToolSelection
 from .widgets import CollapsibleSection, LinkedSlider, NoWheelComboBox, NoWheelSpinBox, SettingRow
 
@@ -17,12 +17,15 @@ class ToolSwitches(ToolSelection):
     count_changed = Signal()
     workspace_requested = Signal()
     limit_changed = Signal(int)
+    confirm_terminal = Signal(str, object)
 
     def __init__(self, limit: int = tool_session.DEFAULT_LIMIT):
         super().__init__()
         self.setObjectName("generationContent")
-        self._auto: set = set()                   # chats whose file changes go through without asking
-        self._blocked = ""
+        self._approvals = {}
+        self._default_approval = False
+        self.options = terminal.Options()
+        self._blocked = self._terminal_problem = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 12)
         layout.setSpacing(10)
@@ -80,7 +83,7 @@ class ToolSwitches(ToolSelection):
     def select_chat(self, chat_id):
         self._chat_id = chat_id
         with QSignalBlocker(self.approval):
-            self.approval.setCurrentIndex(int(chat_id in self._auto))
+            self.approval.setCurrentIndex(int(self.auto_approves(chat_id)))
         self._describe_approval()
         self._sync()
 
@@ -89,16 +92,48 @@ class ToolSwitches(ToolSelection):
         return self.limit_spin.value()
 
     def auto_approves(self, chat_id) -> bool:
-        return chat_id in self._auto
+        return self._approvals.get(chat_id, self._default_approval)
 
     def _approval_picked(self, index):
-        (self._auto.add if index == 1 else self._auto.discard)(self._chat_id)
+        self._approvals[self._chat_id] = index == 1
         self._describe_approval()
 
     def _describe_approval(self):
-        self.approval_note.setText("New files and folders, edits and renames happen without asking. An edit cannot be undone."
+        self.approval_note.setText("Files and folders change without asking. Edits cannot be undone. Terminal commands still ask every time."
                                    if self.approval.currentIndex() == 1 else
                                    "You are shown each new file, folder, edit and rename before it happens.")
+
+    def apply_behavior(self, preferences):
+        self.options = terminal.Options.load(preferences)
+        self._default_approval = preferences.get("auto_approve_files") is True
+        self._terminal_problem = terminal.unavailable()
+        switch = self.switches["terminal_command"]
+        switch.setEnabled(not self._blocked and not self._terminal_problem)
+        hint = self._terminal_problem or f"{self.options.shell} · Runs with your permissions. Always asks first."
+        switch.detail.setText(hint)
+        switch.setAccessibleDescription(hint)
+        self.select_chat(self._chat_id)
+
+    def _toggle(self, keys, on):
+        key = "terminal_command"
+        if not on or key not in keys or key in self._hidden or key in self._selection(self._chat_id):
+            super()._toggle(keys, on)
+            return
+        # Group actions can enable the ordinary tools immediately. Never enable
+        # commands even transiently while waiting for the separate confirmation.
+        chat = self._chat_id
+        super()._toggle([k for k in keys if k != key], on)
+        if self._terminal_problem or self._blocked: return
+
+        def enable():
+            if chat == self._chat_id and not self._terminal_problem and not self._blocked:
+                super(ToolSwitches, self)._toggle((key,), True)
+        self.confirm_terminal.emit("chat", enable)
+
+    def _selection(self, chat_id):
+        selected = super()._selection(chat_id)
+        if self._terminal_problem: selected.discard("terminal_command")
+        return selected
 
     def chosen(self, chat_id) -> set[str]:
         """The tools switched on for a chat, which need not be the open one."""
@@ -130,6 +165,7 @@ class ToolSwitches(ToolSelection):
         for widget in (*self.switches.values(), *self.actions.values()):
             widget.setEnabled(not blocked)
             widget.setToolTip(blocked if widget in self.switches.values() else "")
+        if self._terminal_problem: self.switches["terminal_command"].setEnabled(False)
         self.count_changed.emit()
 
     def set_folder(self, name: str, path: str = ""):
@@ -152,7 +188,7 @@ class ToolSwitches(ToolSelection):
 
     def reset_approval(self, chat_id):
         """A chat that changes folders asks before changing files again."""
-        self._auto.discard(chat_id)
+        self._approvals[chat_id] = False
         if chat_id == self._chat_id:
             with QSignalBlocker(self.approval): self.approval.setCurrentIndex(0)
             self._describe_approval()

@@ -123,8 +123,9 @@ def has_user_input(message: dict) -> bool:
 
 
 def file_entries(message: dict) -> list[dict]:
-    """The text files a message carries (history is data from disk, so anything malformed is skipped)."""
+    """The files a message carries (history is data from disk, so anything malformed is skipped)."""
     return [{"file": f["file"], "name": str(f.get("name") or "file"), "chars": f["chars"] if isinstance(f.get("chars"), int) else 0,
+             **({"text_file": f["text_file"]} if isinstance(f.get("text_file"), str) else {}),
              "path": f["path"] if isinstance(f.get("path"), str) else ""}
             for f in message.get("files") or [] if isinstance(f, dict) and isinstance(f.get("file"), str)]
 

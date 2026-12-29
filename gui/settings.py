@@ -12,12 +12,12 @@ from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_V
 from .theme import COLORS as C, DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
 from .update_card import UpdateCard
 from .home_ui import StorageCard
-from . import storage
+from . import storage, terminal, tool_session
 from .speech_ui import SpeechCard
 from .shared_context import OPTIONS, GroupActions
-from .tool_panel import GROUPS
+from .tool_panel import APPROVAL, GROUPS
 from .version import install_format, system_description
-from .widgets import NoWheelComboBox, style_combo_popup, DropdownButton, ShrinkableLabel, discard
+from .widgets import CollapsibleSection, NoWheelSpinBox, NoWheelComboBox, style_combo_popup, DropdownButton, ShrinkableLabel, discard
 
 
 class ThemePreview(QWidget):
@@ -554,7 +554,7 @@ class AttachmentsCard(QFrame):
         row = QHBoxLayout(); row.setSpacing(4)
         row.addWidget(self.inline, 0, Qt.AlignmentFlag.AlignTop); row.addWidget(_BoxLabel(wording, self.inline), 1)
         box.addLayout(row)
-        note = QLabel("Attached files are always copied into the chat\u2019s workspace folder, under attachments. Small ones are also "
+        note = QLabel("Text, PDF and Office documents are copied into the workspace under attachments. Extracted text that fits is also "
                       "written into the prompt, so the model reads them without any tool. Larger ones, or all of them with this off, "
                       "are only named to the model, which opens them with the Read files tool.")
         note.setObjectName("muted"); note.setWordWrap(True); box.addWidget(note)
@@ -632,6 +632,8 @@ class _DefaultSwitch(QCheckBox):
 class ToolsPage(QWidget):
     """Choose which switches appear and their initial state across chats."""
     changed = Signal(list, list)
+    behavior_changed = Signal(dict)
+    confirm_terminal = Signal(str, object)
     SECTIONS = (
         ("Shared context", "Include these details with each message so the model can use them without asking.", OPTIONS),
         ("Workspace", "Let the model work with files in the chat’s workspace. File changes still follow your approval setting.", GROUPS["tool_workspace"][1]),
@@ -644,6 +646,7 @@ class ToolsPage(QWidget):
         layout = _scrolling_page(self, "Tools")
         layout.addWidget(self._label("Set the defaults for your chats. You can override them in the chat sidebar until you close the app. "
                                     "Hiding a tool turns it off in every chat.", "aboutValue"))
+        self._behavior_card(layout, preferences)
         defaults, hidden = preferences.get("default_tools"), preferences.get("hidden_tools")
         for title, summary, tools in self.SECTIONS:
             card = QFrame()
@@ -690,11 +693,130 @@ class ToolsPage(QWidget):
                 visible = not isinstance(hidden, list) or key not in hidden
                 show.setChecked(visible)
                 state.setEnabled(visible)
-                state.setChecked(visible and isinstance(defaults, list) and key in defaults)
+                state.setChecked(state.isEnabled() and isinstance(defaults, list) and key in defaults)
                 show.clicked.connect(lambda on, k=key: self._visibility(k, on))
-                state.clicked.connect(self._save)
+                state.clicked.connect(lambda on, k=key: self._default_clicked(k, on))
             layout.addWidget(card)
+        self._terminal_state()
         layout.addStretch()
+
+    def _behavior_card(self, layout, preferences):
+        card = QFrame()
+        card.setObjectName("settingsCard")
+        layout.addWidget(card)
+        box = QVBoxLayout(card)
+        box.setContentsMargins(18, 16, 18, 16)
+        box.setSpacing(10)
+
+        def field(title, widget):
+            widget.setAccessibleName(title)
+            row = QHBoxLayout()
+            row.addWidget(self._label(title, "rowName"), 1)
+            row.addWidget(widget)
+            box.addLayout(row)
+            return widget
+
+        def spin(title, bounds, value):
+            widget = field(title, NoWheelSpinBox())
+            widget.setRange(*bounds)
+            widget.setKeyboardTracking(False)
+            widget.setValue(value)
+            widget.setMinimumWidth(136)
+            return widget
+
+        def combo(title, items, index):
+            widget = field(title, NoWheelComboBox())
+            widget.addItems(items)
+            widget.setCurrentIndex(index)
+            style_combo_popup(widget)
+            return widget
+
+        box.addWidget(self._label("Tool defaults", "findHeading"))
+        limit = preferences.get("tool_call_limit", tool_session.DEFAULT_LIMIT)
+        low, high = tool_session.LIMIT_RANGE
+        self.limit_spin = spin("Tool calls per turn", tool_session.LIMIT_RANGE,
+                               limit if type(limit) is int and low <= limit <= high else tool_session.DEFAULT_LIMIT)
+        self.approval = combo("File changes", APPROVAL, int(preferences.get("auto_approve_files") is True))
+        box.addWidget(self._label("The limit is shared across chats. Override file approval for one chat in the sidebar. "
+                                  "Auto-approved file edits cannot be undone.", "muted"))
+        divider = QFrame()
+        divider.setObjectName("setupDivider")
+        divider.setFixedHeight(1)
+        box.addWidget(divider)
+        box.addWidget(self._label("Terminal settings", "findHeading"))
+        options = terminal.Options.load(preferences)
+        self.terminal_hint = self._label("", "muted")
+        box.addWidget(self.terminal_hint)
+        self.timeout = spin("Command timeout", terminal.TIME_RANGE, options.timeout)
+        self.timeout.setSuffix(" s")
+        self.output = spin("Maximum output", terminal.OUTPUT_RANGE, options.output)
+        self.output.setSingleStep(1000)
+        self.output.setGroupSeparatorShown(True)
+        self.output.setSuffix(" chars")
+        self.approval.currentIndexChanged.connect(self._save_behavior)
+        self.timeout.valueChanged.connect(self._save_behavior)
+        self.output.valueChanged.connect(self._save_behavior)
+
+        self.safety_count = self._label("", "muted")
+        self.safety_section = CollapsibleSection("COMMAND SAFEGUARDS", self.safety_count, expanded=False)
+        box.addWidget(self.safety_section)
+        controls = self.safety_section.body
+        controls.addWidget(self._label("These checks recognize common commands. They cannot restrict what a script or "
+                                        "program does. A disabled check still shows a warning when it matches.", "muted"))
+        self.protections = {}
+        for key, protection in terminal.PROTECTIONS.items():
+            row = QHBoxLayout()
+            info = QVBoxLayout()
+            info.setSpacing(2)
+            info.addWidget(self._label(protection.title, "rowName"))
+            info.addWidget(self._label(protection.detail, "muted"))
+            row.addLayout(info, 1)
+            switch = self.protections[key] = _DefaultSwitch()
+            switch.setAccessibleName(protection.title)
+            switch.setAccessibleDescription(protection.detail)
+            switch.setCursor(Qt.CursorShape.PointingHandCursor)
+            switch.setChecked(key in options.protections)
+            switch.clicked.connect(self._save_behavior)
+            row.addWidget(switch)
+            controls.addLayout(row)
+        self.restore_protections = QPushButton("Restore recommended defaults")
+        self.restore_protections.setObjectName("link")
+        self.restore_protections.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.restore_protections.clicked.connect(self._restore_protections)
+        controls.addWidget(self.restore_protections, 0, Qt.AlignmentFlag.AlignLeft)
+        self._update_count()
+
+    def _restore_protections(self):
+        for switch in self.protections.values(): switch.setChecked(True)
+        self._save_behavior()
+
+    def _update_count(self):
+        count = sum(switch.isChecked() for switch in self.protections.values())
+        self.safety_count.setText(f"{count} of {len(self.protections)} on")
+        self.restore_protections.setEnabled(count != len(self.protections))
+
+    def _terminal_state(self):
+        problem = terminal.unavailable()
+        self.terminal_hint.setText(problem or "Commands run with your permissions and can change files outside the workspace "
+                                   "or use the network. Every command requires your approval.")
+        self.defaults["terminal_command"].setEnabled(not problem and self.shown["terminal_command"].isChecked())
+
+    def _save_behavior(self):
+        self._update_count()
+        self.behavior_changed.emit(dict(terminal_protections={key: switch.isChecked() for key, switch in self.protections.items()},
+                                        terminal_timeout=self.timeout.value(), terminal_output=self.output.value(),
+                                        auto_approve_files=self.approval.currentIndex() == 1))
+
+    def _default_clicked(self, key, on):
+        if key != "terminal_command" or not on:
+            self._save()
+            return
+        self.defaults[key].setChecked(False)
+        def enable():
+            if self.defaults[key].isEnabled():
+                self.defaults[key].setChecked(True)
+                self._save()
+        self.confirm_terminal.emit("default", enable)
 
     @staticmethod
     def _label(text, style):
@@ -705,13 +827,20 @@ class ToolsPage(QWidget):
 
     def _visibility(self, key, shown):
         self.defaults[key].setEnabled(shown)
+        if key == "terminal_command": self._terminal_state()
         if not shown: self.defaults[key].setChecked(False)
         self._save()
 
     def _all(self, keys, on):
+        ask = False
         for key in keys:
-            if self.shown[key].isChecked(): self.defaults[key].setChecked(on)
+            state = self.defaults[key]
+            if key == "terminal_command" and on and not state.isChecked():
+                ask = state.isEnabled()
+            elif state.isEnabled() or not on:
+                state.setChecked(on)
         self._save()
+        if ask: self._default_clicked("terminal_command", True)
 
     def _save(self):
         self.changed.emit([k for k, box in self.defaults.items() if box.isChecked()],

@@ -92,6 +92,7 @@ def pyinstaller_command(python: str, *, entry: Path, engine_dir: Path, icon: Pat
     command = [python, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed", "--name", Path(EXE_NAME).stem,
                "--paths", str(ROOT), "--distpath", str(BUILD / "frozen"), "--workpath", str(BUILD / "pyinstaller"),
                "--specpath", str(BUILD), "--hidden-import", "gui.training_worker",
+               "--collect-data", "docx", "--collect-data", "pptx",
                *data(ROOT / "gui/assets", "gui/assets"), *data(engine_dir, "engine"), *data(ROOT / "gui/articles", "gui/articles"),
                *data(ROOT / "LICENSE", "licenses")]
     if icon is not None: command += ["--icon", str(icon)]

@@ -68,7 +68,7 @@ def run_checked(command,**kwargs):
 
 def main():
     env={**os.environ,"APPIMAGE_EXTRACT_AND_RUN":"1","QT_QPA_PLATFORM":"offscreen"}
-    diagnostics=run_checked([str(IMAGE),"--project",str(ROOT),"--diagnostics"],env=env,capture_output=True,text=True,timeout=90,check=True)
+    diagnostics=run_checked([str(IMAGE),"--project",str(ROOT),"--diagnostics", "--verify-documents"],env=env,capture_output=True,text=True,timeout=90,check=True)
     metadata=json_output(diagnostics)
     assert metadata['frozen'] and metadata['engine_exists']
     assert metadata['project']==str(ROOT)

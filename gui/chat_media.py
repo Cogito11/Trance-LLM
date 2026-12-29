@@ -1,12 +1,13 @@
 """Chat attachments and model-provided speech, including storage and playback controls."""
 from __future__ import annotations
 import base64
+from functools import partial
 import shutil
 import re
 from pathlib import Path
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import QFileDialog, QMenu
-from . import capabilities, documents, media
+from . import capabilities, document_formats, documents, media
 from .attachments import MAX_PICTURES, load_picture
 from .backends.router import backend_kind
 from .library import format_size
@@ -14,6 +15,11 @@ from .icons import sidebar_icon
 from .storage import prompt_messages, file_entries, memo_names, audio_clips
 from .workspace import PICTURE_SUFFIXES, WorkspaceError
 from .composer import IMAGE_EXTENSIONS
+
+
+def _load_attachment(source):
+    try: return documents.load_document(source)
+    except Exception as error: return str(error) or "Could not read this document."
 
 
 class ChatMediaMixin:
@@ -44,11 +50,11 @@ class ChatMediaMixin:
         reads_files = bool(model and caps["text_out"])           # a speech-only model would only read a file out loud
         sees = bool(model and caps["vision"])
         if not model: tip = "Attach files. Load a model first."
-        elif sees and reads_files: tip = "Attach pictures or text files (or paste or drop them into the message box)"
-        elif reads_files: tip = "Attach text files (or paste or drop them into the message box). This model can\u2019t read pictures."
+        elif sees and reads_files: tip = "Attach pictures or text files, PDFs and Office documents (or paste or drop them into the message box)"
+        elif reads_files: tip = "Attach text files, PDFs and Office documents (or paste or drop them into the message box). This model can\u2019t read pictures."
         elif sees: tip = "Attach pictures (or paste or drop them into the message box)"
         else: tip = "This model turns messages into speech and can\u2019t read attachments."
-        if self._can_send_memo(): tip = "Attach a picture, text file or voice memo" if sees else "Attach a text file or voice memo"
+        if self._can_send_memo(): tip = "Attach a picture, document or voice memo" if sees else "Attach a document or voice memo"
         elif self.speech.recording_memo: self.speech.cancel()
         self.attach_button.setEnabled(sees or reads_files); self.attach_button.setToolTip(tip)
         if not sees and self.pending_images: self._clear_pictures()
@@ -195,7 +201,7 @@ class ChatMediaMixin:
         if paths: self._attach_pictures(paths)
 
     def _choose_files(self):
-        filters = ["All files (*)", "Text and data (*.txt *.md *.markdown *.csv *.tsv *.json *.jsonl *.xml *.yaml *.yml *.log)"]
+        filters = ["All files (*)", "Documents (*.pdf *.docx *.pptx *.xlsx)", "Text and data (*.txt *.md *.markdown *.csv *.tsv *.json *.jsonl *.xml *.yaml *.yml *.log)"]
         paths, _ = QFileDialog.getOpenFileNames(self, "Attach files", str(Path.home()), ";;".join(filters))
         if paths: self._attach(paths)
 
@@ -227,7 +233,7 @@ class ChatMediaMixin:
         return clips[0] if len(clips) == 1 else clips
 
     def _attach(self, sources):
-        """Add what was chosen, pasted or dropped: pictures for a model that sees, anything else as a text file."""
+        """Add what was chosen, pasted or dropped: pictures for a model that sees, anything else as a document."""
         if not self.active_model: self.statusBar().showMessage("Load a model first"); return
         pictures = [s for s in sources if not isinstance(s, str) or s.lower().endswith(IMAGE_EXTENSIONS)]
         files = [s for s in sources if isinstance(s, str) and not s.lower().endswith(IMAGE_EXTENSIONS)]
@@ -253,25 +259,49 @@ class ChatMediaMixin:
         self.composer.setFocus()
 
     def _attach_files(self, sources):
-        """Add text files to the message being written. The app keeps its own copy from this moment."""
+        """Reserve each position immediately. Extract formatted documents off the UI thread."""
         if not self.abilities["text_out"]:
             self.statusBar().showMessage("This model turns messages into speech and can\u2019t read attached files"); return
         for source in sources:
             if len(self.pending_files) >= documents.MAX_DOCUMENTS:
                 self.statusBar().showMessage(f"At most {documents.MAX_DOCUMENTS} files can go with one message"); break
-            try:
-                document = documents.load_document(source)
-                name = media.store(self.chat_dir, document["data"], "txt")
-            except (ValueError, OSError) as error:
-                self.statusBar().showMessage(str(error)); continue
-            self.pending_files.append({"file": name, "name": document["name"], "chars": document["chars"], "bytes": len(document["data"])})
+            if document_formats.supported(source):
+                item = {"name": Path(source).name, "loading": True}
+                self.pending_files.append(item)
+                self.jobs.submit(("attachment", id(item)), partial(_load_attachment, source),
+                                 partial(self._document_ready, self.pending_files, item))
+            else:
+                try: self.pending_files.append(self._store_document(documents.load_document(source)))
+                except (ValueError, OSError) as error: self.statusBar().showMessage(str(error))
         self._refresh_strip()
         self.composer.setFocus()
+
+    def _store_document(self, document):
+        data = document["data"]
+        item = {"file": media.store(self.chat_dir, data, document.get("extension", "txt")),
+                "name": document["name"], "chars": document["chars"], "bytes": len(data)}
+        if "text" in document:
+            item["text_file"] = media.store(self.chat_dir, document["text"].encode("utf-8"), "txt")
+        return item
+
+    def _document_ready(self, draft, item, result):
+        if draft is not self.pending_files and not any(draft is d for d in self._draft_files.values()): return
+        index = next((i for i, entry in enumerate(draft) if entry is item), None)
+        if index is None: return
+        try:
+            if isinstance(result, str): raise ValueError(result)
+            draft[index] = self._store_document(result)
+        except (OSError, ValueError) as error:
+            draft.pop(index)
+            self.statusBar().showMessage(str(error))
+        if draft is self.pending_files: self._refresh_strip()
 
     def _remove_attachment(self, index):
         """The strip shows pictures, documents and recordings in that order."""
         if 0 <= index < len(self.pending_images): self.pending_images.pop(index)
-        elif 0 <= index - len(self.pending_images) < len(self.pending_files): self.pending_files.pop(index - len(self.pending_images))
+        elif 0 <= index - len(self.pending_images) < len(self.pending_files):
+            item = self.pending_files.pop(index - len(self.pending_images))
+            if item.get("loading"): self.jobs.cancel(("attachment", id(item)))
         elif 0 <= (memo := index - len(self.pending_images) - len(self.pending_files)) < len(self.pending_memos):
             self.speech.stop_preview()
             self.pending_memos.pop(memo)
@@ -285,7 +315,7 @@ class ChatMediaMixin:
 
     def _refresh_strip(self):
         items = [{"name": i["name"], "thumb": i["thumb"]} for i in self.pending_images]
-        items += [{"name": f["name"], "kind": "file", "detail": f"{format_size(f['bytes'])} \u00b7 {documents.tokens(f['chars'])}"} for f in self.pending_files]
+        items += [{"name": f["name"], "kind": "file", "detail": "Reading…" if f.get("loading") else f"{format_size(f['bytes'])} \u00b7 {documents.tokens(f['chars'])}"} for f in self.pending_files]
         for index, memo in enumerate(self.pending_memos):
             name = "Voice memo" if len(self.pending_memos) == 1 else f"Voice memo {index + 1}"
             items.append({"name": name, "kind": "memo", "index": index, "detail": media.clock(memo["seconds"]),
@@ -302,8 +332,8 @@ class ChatMediaMixin:
                 source = media.path_of(self.chat_dir, item.get("file"))
                 if source is None: continue
                 name = str(item.get("name") or "file")
-                if source.suffix != ".txt" and not name.lower().endswith(PICTURE_SUFFIXES): name += source.suffix
-                elif source.suffix != ".txt" and Path(name).suffix.lower() != source.suffix:
+                if source.suffix in PICTURE_SUFFIXES and not name.lower().endswith(PICTURE_SUFFIXES): name += source.suffix
+                elif source.suffix in PICTURE_SUFFIXES and Path(name).suffix.lower() != source.suffix:
                     name = str(Path(name).with_suffix(source.suffix))          # the picture may have been converted on the way in
                 try: item["path"] = self._workspace_of(chat).add_attachment(name, source.read_bytes())
                 except (WorkspaceError, OSError) as error:
@@ -318,7 +348,7 @@ class ChatMediaMixin:
                 if isinstance(item, dict) and item.get("path") == old: item["path"] = new
 
     def _read_document(self, entry: dict):
-        source = media.path_of(self.chat_dir, entry.get("file"))
+        source = media.path_of(self.chat_dir, entry.get("text_file") or entry.get("file"))
         try: return source.read_bytes().decode("utf-8-sig") if source else None
         except (OSError, UnicodeDecodeError): return None
 
@@ -398,8 +428,9 @@ class ChatMediaMixin:
         return omitted
 
     def _media_in_use(self):
-        keep = {i["file"] for i in [*self.pending_images, *self.pending_files]}
-        for waiting in [*self._draft_images.values(), *self._draft_files.values()]: keep |= {i["file"] for i in waiting}
+        keep = media.message_files({"images": self.pending_images, "files": self.pending_files})
+        for waiting in [*self._draft_images.values(), *self._draft_files.values()]:
+            keep.update(media.message_files({"files": waiting}))
         chats = list(self.chats)
         for extra in (self.current_chat, self.reply_chat):
             if extra is not None and not any(extra is c for c in chats): chats.append(extra)

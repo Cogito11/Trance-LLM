@@ -56,6 +56,7 @@ def main():
     parser.add_argument("--project",type=Path)
     parser.add_argument("--training-worker",type=Path)
     parser.add_argument("--diagnostics",action="store_true")
+    parser.add_argument("--verify-documents", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--vulkan-probe", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--audio-probe",action="store_true",help=argparse.SUPPRESS)
     parser.add_argument("--whisper-worker", nargs=2, help=argparse.SUPPRESS)
@@ -101,6 +102,16 @@ def main():
     if options.diagnostics:
         from .runtime import PROJECT,ENGINE,BUNDLE
         from .documentation import load_articles
+        if options.verify_documents:
+            # Exercise bundled Office templates and Qt PDF in the packaged executable.
+            from PySide6.QtGui import QGuiApplication
+            from . import document_formats, document_writer
+            app = QGuiApplication.instance() or QGuiApplication([])
+            for suffix in document_formats.SUFFIXES:
+                name = "check" + suffix
+                data = document_writer.create(name, "TranceLLM\nTest")
+                if "TranceLLM" not in document_formats.extract(name, data):
+                    raise SystemExit(f"Document verification failed for {suffix}")
         say(json.dumps({"frozen":frozen,"project":str(PROJECT),"engine":str(ENGINE),"engine_exists":ENGINE.is_file(),"bundle":str(BUNDLE),"documentation_articles":len(load_articles())}))
         return 0
     if options.verify_detached_worker:
