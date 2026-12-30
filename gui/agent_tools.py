@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from . import terminal, utilities
+from . import terminal, utilities, time_tools
 from .utilities import ToolError
 from .workspace import PICTURE_SUFFIXES, Change, Workspace, WorkspaceError
 
@@ -61,6 +61,28 @@ _PATH = _string("File path relative to the workspace, such as notes.md or site/i
 
 
 def _definition(name: str, can_read: bool, sees: bool = False, options=None) -> dict:
+    if name in time_tools.TOOLS:
+        label = _string("Short reminder or clock name, up to 100 characters")
+        seconds = _integer("Duration in whole seconds, e.g. 300 for five minutes")
+        at = _string("Next local HH:MM or an ISO date and time")
+        identifier = _integer("Clock ID returned when started")
+        until_close = " Closing TranceLLM cancels it."
+        if name == "set_timer":
+            return _function(name, "Start a countdown with an alert for the user." + until_close,
+                             {"seconds": seconds, "label": label}, ["seconds"])
+        if name == "set_alarm":
+            return _function(name, "Alert the user at a specific time." + until_close, {"at": at, "label": label}, ["at"])
+        if name == "schedule_follow_up":
+            return _function(name, "Request approval for one automatic reply in this chat. Supply seconds OR at." + until_close,
+                             {"prompt": _string("Exact follow-up prompt, up to 500 characters"), "seconds": seconds,
+                              "at": at, "label": label}, ["prompt"])
+        if name == "stopwatch":
+            return _function(name, "Measure elapsed time. Include id except for start." + until_close,
+                             {"action": {"type": "string", "enum": ["start", "read", "pause", "resume", "reset", "stop"]},
+                              "id": identifier, "label": label}, ["action"])
+        return _function(name, "List this chat's clocks, cancel by id, or adjust a timer or alarm by signed seconds.",
+                         {"action": {"type": "string", "enum": ["list", "cancel", "adjust"]}, "id": identifier,
+                          "seconds": _integer("Seconds to add or subtract")}, ["action"])
     if name == "list_files":
         return _function(name, "List the files in this chat's workspace folder.", {}, [])
     if name == "search_files":
@@ -140,7 +162,7 @@ def _definition(name: str, can_read: bool, sees: bool = False, options=None) -> 
 
 def definitions(enabled, sees: bool = False, options=None) -> list[dict]:
     """The `tools` list for a request, in a fixed order. ``sees`` is whether the model can be shown pictures."""
-    return [_definition(name, "read_file" in enabled, sees, options) for name in (*WORKSPACE, *UTILITIES) if name in enabled]
+    return [_definition(name, "read_file" in enabled, sees, options) for name in (*WORKSPACE, *UTILITIES, *time_tools.TOOLS) if name in enabled]
 
 
 @dataclass(frozen=True)
@@ -156,6 +178,7 @@ class Outcome:
     status: str = "ok"              # "ok", "error", "approval" when `change` is waiting for the person, or "picture"
     change: Change | terminal.Command | None = None
     question: Question | None = None
+    clock: time_tools.Request | None = None
     chat_title: str = ""            # a validated chat name for the UI to apply
     path: str = ""                  # for "picture": the workspace file the model is to be shown
 
@@ -226,13 +249,15 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
 
     Never raises: whatever goes wrong becomes an answer the model can read and react to.
     """
-    title = {**WORKSPACE, **UTILITIES}.get(name, (None,))[0]
+    title = {**WORKSPACE, **UTILITIES, **time_tools.TOOLS}.get(name, (None,))[0]
     if title is None:
         return Outcome(f"Unknown tool {_short(name, 40)}", f"Error: there is no tool named '{_short(name, 40)}'.", "error")
     if name not in enabled:
         return Outcome(f"{title} is turned off", f"Error: the user has not turned on '{name}'.", "error")
     try:
         arguments = parse_arguments(raw_arguments)
+        if name in time_tools.TOOLS:
+            return Outcome(title, status="clock", clock=time_tools.request(name, arguments))
         if name == "ask_user": return _question(arguments)
         if name == "rename_chat":
             return Outcome("Naming chat", status="name", chat_title=clean_title(arguments.get("title")))

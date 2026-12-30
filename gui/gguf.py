@@ -22,8 +22,11 @@ FILE_TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9:
               12: "Q3_K_M", 13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 32: "BF16"}
 _WANTED = {"general.architecture", "general.name", "general.file_type", "general.size_label", "general.license", "general.finetune",
            "general.quantized_by", "general.organization"}
-_ARCH_SUFFIXES = (".context_length", ".block_count", ".embedding_length", ".attention.head_count", ".expert_count",
-                  ".attention.head_count_kv", ".attention.key_length", ".attention.value_length")   # per-architecture keys
+_PER_LAYER = (".attention.head_count", ".attention.head_count_kv", ".attention.sliding_window_pattern")
+_ARCH_SUFFIXES = _PER_LAYER + (".context_length", ".block_count", ".embedding_length", ".expert_count",
+                  ".attention.key_length", ".attention.value_length", ".attention.sliding_window",
+                  ".attention.key_length_swa", ".attention.value_length_swa", ".attention.shared_kv_layers",
+                  ".full_attention_interval")
 # One part of a split model: ``<stem>-00001-of-00003.gguf``. Every module that deals with split files uses this.
 SPLIT_PART = re.compile(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<count>\d{5})(?P<ext>\.gguf)$", re.IGNORECASE)
 
@@ -42,7 +45,7 @@ def _string(f, limit: int = 1 << 20) -> str:
     return _read(f, length).decode("utf-8", "replace")
 
 
-def _value(f, kind: int):
+def _value(f, kind: int, *, per_layer=False):
     if kind in _SCALARS:
         fmt = _SCALARS[kind]
         return struct.unpack(fmt, _read(f, struct.calcsize(fmt)))[0]
@@ -51,6 +54,9 @@ def _value(f, kind: int):
     if kind == _ARRAY:
         (inner, count) = struct.unpack("<IQ", _read(f, 12))
         if inner in _SCALARS:
+            if per_layer and inner in (0, 2, 4, 5, 7) and count <= 4096:
+                fmt = _SCALARS[inner]
+                return tuple(v for v, in struct.iter_unpack(fmt, _read(f, count * struct.calcsize(fmt))))
             f.seek(count * struct.calcsize(_SCALARS[inner]), os.SEEK_CUR)
         elif inner == _STRING:
             for _ in range(count):
@@ -103,7 +109,7 @@ def read_gguf_info(path: Path) -> dict:
                 if key.startswith("tokenizer."):
                     break
                 (kind,) = struct.unpack("<I", _read(f, 4))
-                value = _value(f, kind)
+                value = _value(f, kind, per_layer=key.endswith(_PER_LAYER))
                 if key in _WANTED or key.endswith(_ARCH_SUFFIXES):
                     meta[key] = value
     except (OSError, struct.error) as error:
@@ -113,15 +119,24 @@ def read_gguf_info(path: Path) -> dict:
         raise ValueError("The GGUF file does not name an architecture")
     if architecture == "clip":
         raise ValueError("Multimodal projector files are not chat models")
+    def attention(key):
+        return meta.get(f"{architecture}.attention.{key}") or 0
+    heads, kv = attention("head_count"), attention("head_count_kv")
     return {"path": str(path), "name": path.name, "title": meta.get("general.name") or path.stem, "kind": "gguf",
             "architecture": architecture, "context_length": int(meta.get(f"{architecture}.context_length") or 0),
             "quantization": FILE_TYPES.get(meta.get("general.file_type")), "size_label": meta.get("general.size_label"),
             "size_bytes": path.stat().st_size, "parameters": 0,
             # more detail for the My models page
             "gguf_version": version, "tensor_count": tensors, "layers": int(meta.get(f"{architecture}.block_count") or 0),
-            "width": int(meta.get(f"{architecture}.embedding_length") or 0), "heads": int(meta.get(f"{architecture}.attention.head_count") or 0),
+            "width": int(meta.get(f"{architecture}.embedding_length") or 0), "heads": max(heads) if isinstance(heads, tuple) else int(heads),
+            "layer_heads": heads if isinstance(heads, tuple) else (),
             "experts": int(meta.get(f"{architecture}.expert_count") or 0),
-            "kv_heads": int(meta.get(f"{architecture}.attention.head_count_kv") or 0),        # these three size the context cache
+            "kv_heads": max(kv) if isinstance(kv, tuple) else int(kv),
+            "layer_kv_heads": kv if isinstance(kv, tuple) else (),
+            "sliding_window": int(attention("sliding_window")), "window_pattern": attention("sliding_window_pattern"),
+            "shared_kv_layers": int(attention("shared_kv_layers")),
+            "key_length_swa": int(attention("key_length_swa")), "value_length_swa": int(attention("value_length_swa")),
+            "full_attention_interval": int(meta.get(f"{architecture}.full_attention_interval") or 0),
             "key_length": int(meta.get(f"{architecture}.attention.key_length") or 0),
             "value_length": int(meta.get(f"{architecture}.attention.value_length") or 0), "license": meta.get("general.license") or "",
             "finetune": meta.get("general.finetune") or "", "quantized_by": meta.get("general.quantized_by") or "",

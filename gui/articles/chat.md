@@ -172,6 +172,20 @@ Switching moves no files, and the chat goes back to asking before every change. 
 
 Branching or duplicating a chat gives the copy its own copy of the files, except that a workspace you picked or a folder you chose stays shared. Deleting a chat whose workspace has files asks whether to keep them or delete them too; a workspace another chat uses is kept, and a folder you chose elsewhere is never deleted. **Settings → Workspaces → View and manage** lists every folder in `Workspace/`, with the chats using it, and can open, export (as a zip) or delete them. A temporary chat's files stay on disk after the chat is gone.
 
+### Time & scheduling
+
+Enable individual clocks in **Tools → Time & scheduling**. They start off. All clocks live only in the open app. Closing TranceLLM cancels them, including queued follow-ups. Deleting a chat or discarding a temporary chat removes its clocks. Reopening a chat never recreates a clock from past messages.
+
+- **Timer** starts a countdown, for example “Remind me to check the oven in 5 minutes.”
+- **Alarm** uses the next occurrence of a local time or a specific date and time. Timers and alarms alert you in the app and request a system beep.
+- **Stopwatch** measures elapsed time. You can ask the model to read, pause, resume, reset or stop it.
+- **Manage timers** lets the model list or cancel this chat’s clocks and adjust active timers and alarms.
+- **Scheduled follow-up** asks you to review the prompt and time. Choose **Schedule once** or **Decline**. Approval allows one text reply in the original chat, using the original model and only read-only tools that remain enabled. The app can reload the model when none is loaded. If a different model is loaded, eject it or switch back. A busy engine finishes its current task first. Disabling this tool cancels queued replies.
+
+Click the timer indicator in the status bar or **View active timers** in the sidebar to check all chats, pause a stopwatch, extend a countdown or cancel a schedule. The system must be awake to alert you on time.
+
+### Utilities and activity
+
 **Utilities** are exact and offline: **Calculator**, **Unit converter** (volumes are US measures), **Date arithmetic**, **Random numbers**, **Word and character counter**, **JSON formatter**, **Text search** and **CSV and Excel analysis**. The last four work on text the model passes to them, and also on workspace files while **Read files** is on. For an Excel workbook, ask for a sheet by name or use the first sheet. Analysis uses saved values and does not recalculate formulas.
 
 **Ask a question** lets the model pause and offer two to four choices above the message box. The first choice is the model's recommendation. Select one or type your own answer, then press **Answer**. Your regular draft stays separate. **Decline** tells the model to continue without an answer. **Stop** ends the reply. Submitted answers are stored with the tool call in saved chats. File approval settings never answer questions for you.
@@ -180,7 +194,7 @@ Branching or duplicating a chat gives the copy its own copy of the files, except
 
 Renaming a chat, whether you do it or the model does, also renames its own workspace folder (not one you picked or chose, or one another chat shares). The letters and numbers at the end, which identify the chat, stay the same. If the folder cannot be renamed (because it is open in another program, say), the chat takes the new name and the folder keeps the old one.
 
-When a reply uses tools, **Working…** shows the steps in order. While the model thinks, the current collapsed thinking step previews its last three lines. The preview disappears when the next step or the answer begins. Click a step to inspect a thought, an intermediate response, or a tool call. Expanded tool calls show **Parameters** and **Result**. Each **Copy** button copies the full original text, even when the preview is shortened or JSON is formatted for readability. The group folds into **Worked for … seconds** when the reply ends. The final answer stays visible. The timer excludes time waiting for your answers or file approvals and stops when the final answer begins. Older chats keep their thoughts together if the original order was never recorded. **Stop** ends the whole sequence. Exports list the tools a reply used.
+When a reply uses tools, **Working…** shows the steps in order. While the model thinks, the current collapsed thinking step previews its last three lines. The preview disappears when the next step or the answer begins. Click a step to inspect a thought, an intermediate response, or a tool call. Expanded tool calls show **Parameters** and **Result**. Each **Copy** button copies the full original text, even when the preview is shortened or JSON is formatted for readability. The group folds into **Worked for …** when the reply ends. The final answer stays visible. The timer excludes time waiting for your answers or file approvals and stops when the final answer begins. Older chats keep their thoughts together if the original order was never recorded. **Stop** ends the whole sequence. Exports list the tools a reply used.
 
 ## Reply formatting
 

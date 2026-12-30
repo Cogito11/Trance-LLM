@@ -16,8 +16,8 @@ Each row shows the format, total size, file location and source. Chat models als
 
 - **Details** shows what the file says about itself: architecture, parameter count, context length, layers, width, heads, license and tensor count for GGUF; parameters, layers, width, heads, vocabulary, training step and whether it is a finished model or a training checkpoint for Trance.
 - **Load** opens the model. **Add a model file…** adds one from another folder without loading or moving it.
-- **⋯ → Show folder** opens the file location. Manage LM Studio models, Hugging Face cache entries and other external files in their original location. TranceLLM keeps them visible while they are available.
-- **⋯ → Delete…** is available for models in TranceLLM’s Models folder or configured download folder. Eject the model first. Review the files and disk space before confirming. Deletion is permanent and includes all parts of a split model and a Trance model’s matching tokenizer. Shared helper files such as vision projectors are kept. Deleting a training checkpoint prevents resuming that run.
+- **⋯ → Show folder** opens the file location. Use it to check which copy of a model the app found.
+- **⋯ → Delete…** deletes the files on disk. Eject the model first. For external models the confirmation warns that other apps, including LM Studio, may lose access. For symbolic links only the listed link is removed, and the target file remains. Review the files and disk space before confirming. Deletion is permanent and includes all parts of a split model and a Trance model’s matching tokenizer. Shared helper files such as vision projectors are kept. Deleting a training checkpoint prevents resuming that run.
 
 Files that are not models by themselves are never listed: multimodal projectors (`mmproj-*`), MTP drafters (`mtp-*`, used to speed up a full model) and importance matrices (`imatrix*`, calibration data used to make quantized files).
 

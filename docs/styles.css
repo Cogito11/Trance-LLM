@@ -12,9 +12,10 @@ a:hover,summary:hover{color:var(--mint)}
 svg{width:1.25em;height:1.25em;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linejoin:round;stroke-linecap:round;flex-shrink:0}
 .symbols{position:absolute;width:0;height:0}
 .filled{fill:currentColor;stroke:none}
-header{border-bottom:1px solid #ffffff12}
+[hidden],.menu{display:none}
+header{position:relative;z-index:2;border-bottom:1px solid #ffffff12}
 nav,footer,.brand,.navlinks,.github,.nav-download,.button,.buttons,.inline,.choices,.choices button,.calc-head,.platforms h3{display:flex;align-items:center}
-nav{height:78px;gap:34px;font-size:14px;font-weight:550}
+nav{height:72px;gap:32px;font-size:14px;font-weight:550}
 .brand{font-size:22px;letter-spacing:-.7px;font-weight:750;line-height:1;margin-right:auto}
 .brand img{margin-right:10px}
 .brand span{color:var(--mint)}
@@ -22,42 +23,50 @@ nav{height:78px;gap:34px;font-size:14px;font-weight:550}
 .github{gap:8px}
 .nav-download{border:1px solid #354459;padding:8px 15px;border-radius:9px;background:#111b2a;gap:10px}
 .nav-download:hover,.secondary:hover{background:#17273a;border-color:#57768a;color:#fff}
-.hero{position:relative;text-align:center;padding:82px 0 58px;isolation:isolate}
+.hero{position:relative;text-align:center;padding:clamp(44px,5vw,74px) 0 44px;isolation:isolate}
 .hero:before{content:"";position:absolute;z-index:-2;inset:0 0 -290px;background:radial-gradient(ellipse at 50% 100%,#1b386782,transparent 58%),radial-gradient(ellipse at -8% 57%,#0d514653,transparent 38%),radial-gradient(ellipse at 110% 57%,#30338568,transparent 40%)}
 canvas{position:absolute;inset:0;width:100%;height:118%;pointer-events:none;z-index:-1}
-.eyebrow{font:600 12px/1.6 var(--mono);letter-spacing:.12em;text-transform:uppercase;color:var(--mint)}
-i{display:inline-block;background:var(--mint);width:7px;height:7px;border-radius:50%;margin:0 6px 1px 0;box-shadow:0 0 11px #4ee7c587}
 h1,h2,h3,p,figure{margin:0}
-h1{font-size:clamp(64px,7.5vw,108px);line-height:.99;letter-spacing:-.068em;font-weight:700;margin:24px 0 26px}
+h1{font-size:clamp(64px,6.75vw,98px);line-height:1.015;letter-spacing:-.047em;font-weight:750;margin:0 0 21px}
 h1 span{background:linear-gradient(100deg,#65efd0 5%,#52d5e7 48%,#8daaff 94%);background-clip:text;color:transparent}
 p{color:var(--muted);text-wrap:pretty}
-.hero p{font-size:clamp(17px,1.45vw,21px);max-width:565px;margin:auto;line-height:1.55;color:#bac7dd;letter-spacing:-.015em;text-wrap:balance}
-.buttons{justify-content:center;gap:14px;margin-top:32px}
+.hero p{font-size:clamp(17px,1.45vw,21px);max-width:555px;margin:auto;line-height:1.55;color:#bac7dd;letter-spacing:-.015em;text-wrap:balance}
+.buttons{justify-content:center;gap:13px;margin-top:27px}
 .button{padding:14px 22px;gap:11px;justify-content:center;border-radius:10px;font-size:15px;font-weight:650;line-height:1.4;border:1px solid transparent}
 .primary{background:var(--mint);color:#061917;box-shadow:0 4px 36px #3df6d01c}
 .primary:hover{background:#94f7e5;color:#061917}
 .secondary{background:#101927;border-color:#33435c}
 .showcase{position:relative;scroll-margin-top:20px}
-.choices{justify-content:center;gap:5px;padding:5px;width:fit-content;margin:0 auto 23px;background:#0a111ee6;border:1px solid #263751;border-radius:14px}
+.choices{justify-content:center;gap:5px;padding:5px;width:fit-content;margin:0 auto 18px;background:#0a111ee6;border:1px solid #263751;border-radius:14px}
 .choices button{justify-content:center;font-size:14px;gap:9px;padding:9px 21px;color:#b3c0d8;border-radius:9px;font-weight:600}
 .choices button:hover{color:#fff;background:#142033}
 .choices button[aria-pressed=true]{background:#163235;color:#6de9d6;box-shadow:inset 0 0 0 1px #2c5756}
 #enlarge{display:block;position:relative;border-radius:21px;padding:9px;border:1px solid transparent;background:linear-gradient(#101928,#101827) padding-box,linear-gradient(125deg,#499988,#384975 45%,#737ec5 70%,#283654) border-box;box-shadow:0 28px 95px #0006,0 0 100px #397ff412;cursor:zoom-in}
 #enlarge img{display:block;width:100%;height:auto;border-radius:13px}
-#enlarge span,dialog button{position:absolute;right:22px;bottom:22px;display:grid;place-items:center;width:38px;height:38px;border-radius:9px;background:#162336ed;border:1px solid #3e526e}
-figcaption{display:flex;justify-content:space-between;gap:16px;align-items:baseline;font-size:15px;color:#b7c5dd;padding:20px 2px 0;position:relative}
+#enlarge span{position:absolute;right:22px;bottom:22px;display:grid;place-items:center;width:38px;height:38px;border-radius:9px;background:#162336ed;border:1px solid #3e526e;transition:background .16s,color .16s}
+#enlarge:is(:hover,:focus-visible) span{color:#081820;background:var(--mint);border-color:var(--mint)}
 small{font-size:13px;line-height:1.55;color:#98aac5}
-figcaption small{white-space:nowrap}
-dialog{padding:0;border:1px solid #41536e;border-radius:12px;width:fit-content;max-width:96vw;max-height:94vh}
-dialog::backdrop{background:#03060deb}
-dialog img{display:block;width:100%;max-height:92vh;object-fit:contain}
-dialog button{top:10px;right:10px;font-size:24px;line-height:1}
-.block{padding-block:110px}
-h2{font-size:clamp(38px,4vw,58px);letter-spacing:-.052em;line-height:1.08;margin-top:14px;text-wrap:balance}
+html:has(dialog[open]){overflow:hidden}
+dialog{padding:0;border:1px solid #41536e;background:var(--surface);color:var(--text);border-radius:14px;width:min(96vw,1280px);width:min(96vw,max(276px, min(1280px, (94dvh - 58px)*1.62)));max-width:none;max-height:96dvh;overflow:hidden}
+dialog:has(.zoomed){width:min(96vw,1680px)}
+dialog::backdrop{background:#03060de8}
+.viewer-bar{display:flex;align-items:center;gap:4px;padding:7px 10px;border-bottom:1px solid var(--line)}
+.viewer-bar button,.menu{width:40px;height:40px;border-radius:8px;padding:0}
+.viewer-bar button{display:grid;place-items:center}
+.viewer-bar button:hover,.menu:hover,.menu[aria-expanded=true]{background:#213550;color:var(--mint)}
+#prev svg{transform:rotate(180deg)}
+#view-name{text-align:center;min-width:86px;font-size:15px}
+#zoom-view{margin-left:auto}
+.picture{overflow:auto;max-height:calc(94dvh - 58px);overscroll-behavior:contain}
+.picture:focus-visible{outline-offset:-3px}
+.picture img{display:block;width:100%;cursor:zoom-in}
+.picture.zoomed img{width:max(1280px,150%);max-width:none;cursor:zoom-out}
+.block{padding-block:94px}
+h2{font-size:clamp(38px,3.7vw,54px);letter-spacing:-.042em;line-height:1.1;text-wrap:balance}
 h3{font-size:21px;line-height:1.3;letter-spacing:-.025em}
-.grid{display:grid;grid-template-columns:repeat(3,1fr);column-gap:52px;row-gap:46px;margin-top:56px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);column-gap:44px;row-gap:36px;margin-top:44px}
 article{border-top:1px solid var(--line);padding-top:27px}
-article svg,.calc-head svg,.platforms svg{width:26px;height:26px;color:var(--mint);margin-bottom:17px}
+article svg,.platforms svg{width:26px;height:26px;color:var(--mint);margin-bottom:17px}
 article:nth-child(3n+2) svg{color:#73ccff}
 article:nth-child(3n) svg{color:#a5abff}
 article p{margin-top:10px}
@@ -68,13 +77,13 @@ article p{margin-top:10px}
 .inline:hover{color:#aff9ee}
 .calculator{background:#0e1829;border:1px solid #304362;border-radius:18px;padding:30px 34px;box-shadow:0 16px 44px #04091450}
 .calc-head{justify-content:space-between}
-.calc-head svg{margin:0}
-.calculator p{font-size:14px;margin:6px 0 21px}
+.calc-head button{color:var(--mint);font-weight:600;font-size:14px;border-radius:7px;padding:6px 9px}
+.calc-head button:hover{background:#21354b;color:#b7fff2}
 label{display:block;font-size:15px;margin:19px 0}
 output{float:right;font:15px var(--mono);color:var(--mint)}
 input{display:block;width:100%;accent-color:var(--mint);margin:9px 0 0;cursor:pointer}
-.result{display:flex;gap:16%;border-top:1px solid #273a55;padding:20px 0 14px;color:#bdcae0;font-size:14px}
-strong{display:block;color:var(--mint);font-size:clamp(24px,2.1vw,32px);letter-spacing:-.03em;font-variant-numeric:tabular-nums}
+.result{display:flex;justify-content:space-between;gap:10px;border-top:1px solid #273a55;padding:20px 0 14px;color:#bdcae0;font-size:14px}
+.result strong{display:block;color:var(--mint);font-size:clamp(24px,2.1vw,32px);letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .result div+div strong{color:#99b9ff}
 .calculator small{display:block}
 .faq{align-items:start}
@@ -85,9 +94,10 @@ summary:after{content:"+";color:var(--mint);font-size:22px;font-weight:400}
 details[open] summary:after{content:"−"}
 details p{margin:0 0 23px!important;font-size:16px!important}
 details a{color:var(--mint);text-decoration:underline}
-.download{text-align:center;background:radial-gradient(ellipse at 5% 110%,#0e4649,transparent 52%),radial-gradient(ellipse at 100% 0%,#1a2c54,transparent 52%),#0d1728;border:1px solid #283e58;border-radius:24px;padding:70px 20px}
-.download>p{margin-top:16px}
-.platforms{display:flex;justify-content:center;margin:35px auto;gap:55px}
+.download{text-align:center;background:radial-gradient(ellipse at 5% 110%,#0e4649,transparent 52%),radial-gradient(ellipse at 100% 0%,#1a2c54,transparent 52%),#0d1728;border:1px solid #283e58;border-radius:24px;padding:58px 20px}
+.download h2{margin:0}
+.platforms{display:flex;justify-content:center;margin:28px auto;gap:36px}
+.platforms>div+div{border-left:1px solid #354961;padding-left:36px}
 .platforms h3{justify-content:center;gap:10px}
 .platforms svg{width:20px;margin:0}
 .platforms p{font-size:14px;margin-top:8px}
@@ -95,21 +105,28 @@ details a{color:var(--mint);text-decoration:underline}
 .download .inline{font-size:14px;margin-top:15px}
 footer{gap:26px;padding:50px 0;color:#a6b6ce;font-size:14px}
 footer .brand{font-size:18px;color:white}
-@media(max-width:930px){
+@media(max-width:1000px){
  nav,.navlinks{gap:20px}
  .grid{grid-template-columns:repeat(2,1fr);column-gap:36px}
  .split{gap:5%}
  .calculator{padding:22px}
  .block{padding-block:76px}
 }
-@media(max-width:760px){
+@media(max-width:860px){
  nav{height:66px;gap:16px;font-size:13px}
  .brand{font-size:19px}.brand img{width:31px;height:31px;margin-right:6px}
+ .menu:not([hidden]){display:grid;place-items:center;font-size:18px}
  .navlinks,.nav-download svg{display:none}
+ .navlinks.open{display:grid;gap:0;position:absolute;top:calc(100% - 3px);right:5%;background:var(--surface);padding:6px;border-radius:12px;border:1px solid #364765;box-shadow:0 22px 42px #0006;min-width:210px}
+ .navlinks a{padding:11px 14px;font-size:15px;border-radius:7px}
+ .navlinks a:hover{background:#19263b}
+ .github{order:1}
+ .nav-download{order:2}
+ .menu{order:3}
  .nav-download{padding:6px 10px}
- .hero{padding:64px 0 54px}
+ .hero{padding:46px 0 36px}
  .hero p{max-width:460px}
- .hero h1{font-size:clamp(42px,12vw,74px)}
+ .hero h1{font-size:clamp(38px,12.5vw,74px)}
  .split{grid-template-columns:1fr;gap:32px}
  .choices button{padding:8px 13px}
  #enlarge{padding:4px;border-radius:12px}
@@ -125,23 +142,38 @@ footer .brand{font-size:18px;color:white}
  .grid article{display:grid;grid-template-columns:32px 1fr;column-gap:12px;padding-top:20px}
  .grid article p{grid-column:2;margin-top:6px}
  .grid article svg{margin-bottom:0}
- .eyebrow{font-size:10.5px;letter-spacing:.08em}
+ nav{gap:10px}
+ .viewer-bar{gap:0;padding:5px}
+ #view-name{min-width:72px}
  h2{font-size:37px}
  h3{font-size:19px}
  .hero p{font-size:16px}
  .buttons{flex-direction:column;gap:8px;margin-top:24px}
  .button{width:min(100%,270px);padding:13px 14px}
- .hero{padding:56px 0 41px}
+ .hero{padding:42px 0 30px}
  .choices{width:100%;gap:2px;margin-bottom:14px}
  .choices button{padding:8px 0;font-size:13px;flex:1;flex-direction:column;gap:3px}
- figcaption{font-size:14px;display:block;padding-top:14px}
- figcaption small{display:block;margin-top:5px}
- .block{padding-block:60px}
- .platforms{flex-direction:column;margin:25px auto}
+ .block{padding-block:54px}
+ .platforms{flex-direction:column;margin:24px auto;gap:18px}
+ .platforms>div+div{border:0;padding:0}
  .download{padding:48px 15px}
  .calculator{padding:20px}
- .result{gap:10%}
+ .result strong{font-size:clamp(18px,5vw,25px)}
  .github{font-size:0;gap:0}.github svg{width:22px;height:22px}
  footer{padding:30px 0;font-size:13px}
  footer .brand{width:100%}
+}
+@media(max-width:380px){
+ nav{gap:5px}
+ .github{display:none}
+ .brand{font-size:17px}
+ .calc-head h3{font-size:17px}
+ .calculator{padding:16px}
+}
+@media(prefers-reduced-motion:reduce){
+ *{transition:none!important}
+}
+@media(forced-colors:active){
+ h1 span{color:CanvasText}
+ .choices button[aria-pressed=true]{outline:2px solid Highlight}
 }

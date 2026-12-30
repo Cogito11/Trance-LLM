@@ -340,6 +340,35 @@ class LocalSpeechTests(WindowCase):
         self.assertEqual(len(errors), 1)
         self.assertEqual(done, [{}])
 
+    def test_piper_file_output_keeps_windows_line_endings_out_of_samples(self):
+        local = LocalSpeech(self.w)
+        wav = pcm_wav(b"\r\n\x00\n" * 400, 22050, 1)
+        clips, errors = [], []
+        local.audio.connect(clips.append)
+        local.failed.connect(errors.append)
+        voice = self.install("piper")
+        script = r"""
+import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    path = json.loads(line)["output_file"]
+    Path(path).write_bytes(bytes.fromhex(sys.argv[1]))
+    sys.stdout.buffer.write(path.encode() + b'\r\n')
+    sys.stdout.buffer.flush()
+"""
+        start = local._start
+        def launch(program, args, data, parts, config, directory):
+            self.assertIn("--json-input", args)
+            self.assertGreater(parts, 1)
+            start(sys.executable, ["-c", script, wav.hex()], data, parts, config, directory)
+        with patch("gui.backends.local_speech.PIPER_FILE_OUTPUT", True), patch.object(local, "_start", launch), \
+                patch("gui.backends.local_speech.piper_config", return_value=None):
+            local.speak("piper.exe", voice, "A sentence for the reader. " * 18)
+        self.assertTrue(pump(self.app, lambda: local.process is None))
+        self.assertEqual(errors, [])
+        self.assertGreater(len(clips), 1)
+        self.assertEqual(clips, [dict(data=wav, part=i+1, total=len(clips)) for i in range(len(clips))])
+
     def _moonshine(self):
         whisper = self.install("whisper")
         package = next(m for m in MODELS if m.engine == "moonshine")

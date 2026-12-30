@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_gguf import chat_model, kv_u32, write as write_gguf  # noqa: E402
+from test_gguf import chat_model, kv_u32, kv_u32_array, write as write_gguf  # noqa: E402
 from test_model_picker import WindowCase  # noqa: E402
 
 from gui import memory_use  # noqa: E402
@@ -49,6 +49,24 @@ class EstimateTests(unittest.TestCase):
     def test_the_file_is_read_for_what_sizes_the_cache(self):
         info = self.model(kv_u32("llama.attention.head_count_kv", 4), kv_u32("llama.attention.key_length", 64), kv_u32("llama.attention.value_length", 32))
         self.assertEqual((info["kv_heads"], info["key_length"], info["value_length"]), (4, 64, 32))
+
+    def test_hybrid_attention_counts_only_active_unshared_layers_and_caps_local_cache(self):
+        info = self.model(kv_u32("llama.embedding_length", 2048),
+                          kv_u32_array("llama.attention.head_count", [16] * 4),
+                          kv_u32_array("llama.attention.head_count_kv", [0, 2, 4, 4]),
+                          kv_u32("llama.attention.sliding_window", 512),
+                          kv_u32_array("llama.attention.sliding_window_pattern", [0, 1, 0, 0]),
+                          kv_u32("llama.attention.key_length_swa", 64),
+                          kv_u32("llama.attention.value_length_swa", 64),
+                          kv_u32("llama.attention.shared_kv_layers", 1))
+        self.assertEqual(memory_use._cache_bytes(info, 8192), 2 * (1024 * 2 * 128 + 8192 * 4 * 256))
+        self.assertEqual(memory_use.estimate(info, 32768) - memory_use.estimate(info, 8192),
+                         (32768 - 8192) * 4 * 256 * 2)
+
+    def test_full_attention_interval_excludes_recurrent_layers(self):
+        info = self.model(kv_u32("llama.embedding_length", 1024), kv_u32("llama.attention.head_count", 8),
+                          kv_u32("llama.full_attention_interval", 4))
+        self.assertEqual(memory_use._cache_bytes(info, 1024), 1024 * 8 * 256 * 2)
 
     def test_every_part_of_a_split_model_and_the_projector_count(self):
         first = self.model(name="big-00001-of-00002.gguf")

@@ -130,6 +130,9 @@ class LoadingPrompt(ModalOverlay):
     def _estimate(self):
         if not self._info: return
         need = self.parent().memory_estimates.estimate(self._info, self.context.value(), self.fields.values().cache_type)
+        cache = memory_use.cache_bytes(self._info, self.context.value(), self.fields.values().cache_type)
+        self.memory.setToolTip(f"Across CPU and GPU, including about {memory_use.format_size(cache)} for the context cache. "
+                               "The remaining estimate includes weights, any projector and working buffers.")
         self.memory.setText(f"Estimated total memory  ·  {memory_use.rounded(need)}")
 
     def _fill(self, context, options):

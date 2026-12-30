@@ -9,8 +9,9 @@ from urllib.parse import unquote
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QUrl
+from PySide6.QtCore import QEvent, QPoint, QUrl
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from gui import highlight, markdown
@@ -147,6 +148,29 @@ class CodeCardTests(unittest.TestCase):
 
 
 class ClickToCopyTests(unittest.TestCase):
+    def test_code_and_tool_copy_hover_follows_the_pointer_without_rewriting_the_reply(self):
+        view = Transcript()
+        view.resize(700, 560)
+        view.show()
+        try:
+            call = dict(name="calculate", arguments="{}", result="5", status="ok", at=0, open=True)
+            view.render([dict(role="assistant", content="```python\nprint(5)\n```", status="complete",
+                              tools=[call], work_open=True)])
+            app.processEvents()
+            revision = view.document().revision()
+            cursor = 0
+            for scheme in ("toolcopy:", "toolcopy:", "copy:"):
+                cursor = view.document().find("Copy", cursor)
+                point = view.cursorRect(cursor).center() - QPoint(10, 0)
+                self.assertTrue(view.anchorAt(point).startswith(scheme))
+                QTest.mouseMove(view.viewport(), point)
+                self.assertTrue(view._copy_hover.contains(point))
+            QTest.mouseMove(view.viewport(), QPoint(10, 10))
+            self.assertIsNone(view._copy_hover)
+            self.assertEqual(view.document().revision(), revision)
+        finally:
+            view.close(); view.deleteLater(); QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
     def test_clicking_copy_puts_the_code_on_the_clipboard_and_confirms_briefly(self):
         view = Transcript(); view.resize(700, 500); view.show()
         try:

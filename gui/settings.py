@@ -638,6 +638,7 @@ class ToolsPage(QWidget):
         ("Shared context", "Include these details with each message so the model can use them without asking.", OPTIONS),
         ("Workspace", "Let the model work with files in the chat’s workspace. File changes still follow your approval setting.", GROUPS["tool_workspace"][1]),
         ("Utilities", "Give the model local tools for calculations, text, data and conversation tasks.", GROUPS["tool_utilities"][1]),
+        ("Time & scheduling", "Clocks run only while TranceLLM is open. Scheduled replies always ask first.", GROUPS["tool_time"][1]),
     )
 
     def __init__(self, preferences):

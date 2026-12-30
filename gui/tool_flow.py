@@ -61,6 +61,7 @@ class ToolFlow(QObject):
         self._command_running = False
         self._writing = self._stop_requested = self._close_after_write = False
         self._question = None
+        self._schedule = None
         self._work = None
         self._model = ""
         self._records, self._next, self._waiting = [], 0, None
@@ -202,11 +203,21 @@ class ToolFlow(QObject):
             self.session.named()
         else:
             self.session.calls += 1
+        if outcome.status == "clock":
+            if outcome.clock.prompt:
+                self._schedule = outcome.clock
+                question = (f"Send this prompt to {self.window._model_name(self._model)} {self._schedule.when()}? "
+                            "The model may reload and use enabled read-only tools. Closing TranceLLM cancels it."
+                            f"\n\n{self._schedule.prompt}")
+                outcome = agent_tools.Outcome("Requested a follow-up", status="question",
+                                              question=agent_tools.Question(question, ()))
+            else:
+                outcome = self.window.clocks.apply(outcome.clock, self.window.reply_chat)
         if outcome.status == "question":
             record["label"] = outcome.label
             self._work.pause()
             self._question = outcome.question
-            self.window.question_prompt.ask(self._question)
+            self.window.question_prompt.ask(self._question, schedule=self._schedule is not None)
             self.sync_question()
             self.window._update_status()
             self.window.statusBar().showMessage(f"Waiting for your answer in “{self.window._reply_title()}”")
@@ -281,17 +292,20 @@ class ToolFlow(QObject):
 
     def sync_question(self):
         if self._question is None: return
-        if "ask_user" not in self._allowed():
-            self._finish_question(agent_tools.Outcome("Question cancelled", "The user disabled questions.", "declined"))
+        if self._records[self._next]["name"] not in self._allowed():
+            self._finish_question(agent_tools.Outcome("Request cancelled", "The user disabled this tool.", "declined"))
         else:
             self.window.question_prompt.setVisible(self.window._viewing_reply())
 
     def answer(self, text):
         if self._question is None or not self.window._viewing_reply(): return
-        if "ask_user" not in self._allowed():
+        if self._records[self._next]["name"] not in self._allowed():
             self.sync_question()
             return
-        if text:
+        if self._schedule:
+            outcome = (self.window.clocks.apply(self._schedule, self.window.reply_chat, self._model, self._allowed())
+                       if text == "schedule" else agent_tools.Outcome("Declined follow-up", tool_session.DECLINED, "declined"))
+        elif text:
             outcome = agent_tools.Outcome("Answered a question", text)
         else:
             outcome = agent_tools.Outcome("Declined a question", tool_session.DECLINED, "declined")
@@ -300,6 +314,7 @@ class ToolFlow(QObject):
     def _finish_question(self, outcome):
         self._work.resume()
         self._question = None
+        self._schedule = None
         self.window.question_prompt.finish()
         self.window._update_status()
         self.window.statusBar().clearMessage()

@@ -88,7 +88,7 @@ def _resolved(path: str) -> str:
 
 
 class ModelLocations:
-    """Resolve search roots and manual entries once per scan. Only managed folders support deletion."""
+    """Resolve search roots and manual entries once per scan. Managed folders may be tidied after deletion."""
     def __init__(self, project_models, download_folder, saved=()):
         self.project = Path(project_models).resolve()
         self.download = Path(download_folder).resolve()

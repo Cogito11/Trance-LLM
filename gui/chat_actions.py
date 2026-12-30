@@ -96,6 +96,7 @@ class ChatActionsMixin:
         self._temporary_id = self.current_chat["id"] if self.current_chat.get("temporary") else None
         self._sync_chat_selection(); self._swap_draft()
         if previous and previous != self._temporary_id:
+            self.clocks.remove_chat(previous)
             self._drafts.pop(previous, None)
             self._draft_images.pop(previous, None)
             self._draft_files.pop(previous, None)
@@ -185,6 +186,7 @@ class ChatActionsMixin:
         if not self._save_chats(deleted=chat_id):
             self.chats.insert(index,deleted)
             return
+        self.clocks.remove_chat(chat_id)
         self._refresh_chats()
         self._drafts.pop(chat_id, None); self._draft_images.pop(chat_id, None); self._draft_files.pop(chat_id, None)
         self._draft_memos.pop(chat_id, None)

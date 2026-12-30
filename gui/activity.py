@@ -2,6 +2,14 @@
 from time import monotonic
 
 
+def elapsed_text(seconds):
+    """Whole units for activity headers and scheduling prompts, with rounding before carrying."""
+    minutes, seconds = divmod(round(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    parts = [(hours, "hour"), (minutes, "minute"), (seconds, "second")]
+    return " ".join(f"{n} {unit}{'s' if n != 1 else ''}" for n, unit in parts if n) or "0 seconds"
+
+
 class WorkLog:
     """One span per change of stream, and one reference per call. Only publish on the first tool."""
     def __init__(self, message):

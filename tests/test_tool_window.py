@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, QUrl
 from PySide6.QtTest import QTest
 from PySide6.QtGui import QGuiApplication
 
-from gui import agent_tools, tool_session
+from gui import agent_tools, tool_session, time_tools
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_model_picker import WindowCase, pump  # noqa: E402
@@ -71,6 +71,99 @@ class Case(WindowCase):
     def sent(self):
         _model, prompt, settings = self.generate.call_args.args
         return prompt, settings
+
+
+class TimerTests(Case):
+    def test_timer_and_alarm_notify_once_and_stop_at_shutdown(self):
+        w = self.w
+        self.switch("set_timer", "set_alarm", "stopwatch", "manage_timers")
+        self.send()
+        self.asks(call("set_timer", {"seconds": 300, "label": "Tea"}), call("set_alarm", {"at": "14:30"}),
+                  call("stopwatch", {"action": "start"}))
+        items = w.clocks.items
+        self.assertEqual(len(items), 3)
+        self.asks(call("manage_timers", {"action": "list"}))
+        self.assertIn("Tea", self.reply["tools"][-1]["result"])
+        self.answers()
+        self.assertTrue(w.clocks.badge.isVisible())
+        w.agent_tools.clocks_button.click()
+        self.assertEqual(w.clocks.list.count(), 3)
+        old = items[1].deadline
+        w.clocks.adjust.click()
+        self.assertEqual(items[1].deadline, old + 60)
+        items[1].deadline = 0
+        with patch("gui.timer_panel.QApplication.beep") as beep:
+            w.clocks._update()
+            w.clocks._update()
+            beep.assert_called_once()
+        w.clocks.cancel.click()
+        self.assertNotIn(1, items)
+        w.clocks.dismiss()
+        w.close()
+        self.assertFalse(items)
+        self.assertFalse(w.clocks.tick.isActive())
+
+    def test_follow_up_requires_consent_and_preserves_another_chats_draft(self):
+        w = self.w
+        self.switch("schedule_follow_up", "calculate", "create_file")
+        self.send()
+        source = w.current_chat
+        request = call("schedule_follow_up", {"seconds": 60, "prompt": "Review the plan"})
+        self.asks(request)
+        w.question_prompt.decline.click()
+        self.assertFalse(w.clocks.items)
+        self.asks(request)
+        self.assertTrue(w.question_prompt.custom.isHidden())
+        w.question_prompt.submit.click()
+        item = next(iter(w.clocks.items.values()))
+        item.deadline = 0
+        w.clocks._update()
+        self.assertTrue(w.clocks.items)
+        self.answers()
+        w._new_chat()
+        w.composer.setPlainText("my draft")
+        w.clocks._update()
+        self.assertIs(w.reply_chat, source)
+        self.assertIsNot(w.current_chat, source)
+        self.assertEqual(w.composer.toPlainText(), "my draft")
+        prompt, settings = self.sent()
+        self.assertIn("Review the plan", prompt[-1]["content"])
+        self.assertEqual([t["function"]["name"] for t in settings["tools"]], ["calculate"])
+        self.assertFalse(w.clocks.items)
+        self.answers()
+
+    def test_disabled_follow_up_does_not_run(self):
+        w = self.w
+        self.switch("schedule_follow_up")
+        self.send()
+        self.asks(call("schedule_follow_up", {"seconds": 60, "prompt": "Check back"}))
+        w.question_prompt.submit.click()
+        self.answers()
+        self.switch("schedule_follow_up")
+        self.assertFalse(w.clocks.tick.isActive())
+        self.assertIn("cancelled", next(iter(w.clocks.items.values())).notice)
+
+    def test_close_cancels_a_queued_follow_up_and_does_not_restore_it(self):
+        w = self.w
+        self.switch("schedule_follow_up")
+        self.send()
+        self.asks(call("schedule_follow_up", {"seconds": 120, "prompt": "Follow up later"}))
+        w.question_prompt.submit.click()
+        self.answers()
+        self.assertTrue(w.clocks.tick.isActive())
+        w.close()
+        self.assertFalse(w.clocks.tick.isActive())
+        self.assertFalse(w.clocks.items)
+        other = self.window()
+        self.assertFalse(other.clocks.items)
+        self.assertFalse(other.clocks.tick.isActive())
+
+    def test_times_in_the_transcript(self):
+        view = self.w.transcript
+        self.assertEqual(view._duration(59.9), " for 1 minute")
+        self.assertEqual(view._duration(3610), " for 1 hour 10 seconds")
+        view.render([dict(role="assistant", status="complete", thinking="...", thinking_seconds=122, content="Done")])
+        self.assertIn("Thought for 2 minutes 2 seconds", view.toPlainText())
 
 
 class QuestionTests(Case):
@@ -289,6 +382,8 @@ class SwitchTests(Case):
         self.assertEqual(w.agent_tools.enabled_keys, set(w.agent_tools.switches) - {"read_file", "calculate"})
         self.assertFalse(w.agent_tools.auto_approves(w.current_chat["id"]))
         w.agent_tools.actions["tool_utilities"].none.click()
+        self.assertTrue(time_tools.TOOLS.keys() <= w.agent_tools.enabled_keys)
+        w.agent_tools.actions["tool_time"].none.click()
         self.assertEqual(w.agent_tools.enabled_keys, set(agent_tools.WORKSPACE) - {"read_file"})
         w.tools.actions.none.click()
         self.assertFalse(w.tools.enabled_keys)
@@ -296,8 +391,8 @@ class SwitchTests(Case):
     def test_every_tool_starts_off_and_each_is_its_own_switch(self):
         w = self.w
         w.panel_tabs[1].click()
-        self.assertEqual(set(w.agent_tools.switches), set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES))
-        self.assertEqual(len(w.agent_tools.switches), 19)
+        self.assertEqual(set(w.agent_tools.switches), set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES) | set(time_tools.TOOLS))
+        self.assertEqual(len(w.agent_tools.switches), 24)
         self.assertFalse(any(s.isChecked() for s in w.agent_tools.switches.values()))
         self.send()
         self.assertNotIn("tools", self.sent()[1])

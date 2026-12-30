@@ -360,16 +360,30 @@ class ModelManagementMixin:
         self.preferences["gguf_paths"] = [p for p in self.preferences.get("gguf_paths", []) if not same(p)]
         if not keep_default and self.preferences.get("default_model") == path: self.preferences["default_model"] = ""
 
-    def _managed_files(self, info, files=()):
-        """Recheck disk paths independently of the cached row and of any earlier confirmation."""
-        try:
-            locations = ModelLocations(self.speech_packages.root / "Models", self.download_folder)
-            paths = [info["path"], info.get("listed_path") or info["path"], *files]
-            if all(locations.classify(path)[1] for path in set(paths)): return True
-        except (ValueError, OSError, RuntimeError):
-            pass
-        self.statusBar().showMessage("External models are managed in their original folder. Use Show folder to find them.")
-        return False
+    def _deletion_plan(self, info):
+        """Bind confirmation to the listed entries, their source and their identity on disk."""
+        plan = deletion_plan(info)
+        locations = ModelLocations(self.speech_packages.root / "Models", self.download_folder,
+                                   self.preferences.get("gguf_paths", ()))
+        listed = Path(info.get("listed_path") or info["path"])
+        if listed.exists() and listed.resolve() != Path(info["path"]).resolve():
+            raise ValueError("The model location changed. Refresh My models and try again.")
+        identities = []
+        for path in plan["files"]:
+            stat = path.lstat()
+            identities.append((path, path.parent.resolve(), locations.classify(path), stat.st_dev, stat.st_ino,
+                               stat.st_size, stat.st_mtime_ns))
+        plan["identities"] = identities
+        plan["external"] = any(not location[1] for _, _, location, *_ in identities)
+        if plan["external"]:
+            source = locations.classify(listed)[0]
+            plan["links_only"] = all(path.is_symlink() for path in plan["files"])
+            if source in ("LM Studio", "Hugging Face cache"):
+                warning = f"This also removes the listed files from {source}. Other apps may need to download the model again."
+            else:
+                warning = "This deletes the listed files from their original location. Other apps using them may lose access."
+            plan["notes"].insert(0, warning)
+        return plan
 
     def _delete_blocked(self, info, plan):
         """Why this model cannot be deleted right now, or "" when it can."""
@@ -383,16 +397,15 @@ class ModelManagementMixin:
 
     def _ask_delete_model(self, path):
         info = self._library_info(path)
-        if info is None or not self._managed_files(info): return
-        try: plan = deletion_plan(info)
-        except OSError as error:
+        if info is None: return
+        try: plan = self._deletion_plan(info)
+        except (OSError, ValueError, RuntimeError) as error:
             self.statusBar().showMessage(f"Could not read the model's files: {error}"); return
         if not plan["files"]:                        # already gone: just bring the list up to date
             if info in self.models: self.models.remove(info)
             self.refresh_models(); return
         blocked = self._delete_blocked(info, plan)
         if blocked: self.statusBar().showMessage(blocked); return
-        if not self._managed_files(info, plan["files"]): return
         if info.get("kind") not in ("gguf", "piper") and self._is_resume_checkpoint(path):
             plan["notes"].insert(0, "This is the saved checkpoint from your last stopped training run. If you delete it, that run can no longer be resumed.")
         for feature in ("dictation", "read_aloud"):
@@ -409,13 +422,21 @@ class ModelManagementMixin:
 
     def _delete_model(self, path, plan):
         info = self._library_info(path)
-        if info is None or not self._managed_files(info, plan["files"]): return
+        if info is None: return
+        try: current = self._deletion_plan(info)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.statusBar().showMessage(f"Could not verify the model files. {error}"); return
+        if current["identities"] != plan.get("identities") or current["files"] != plan["files"]:
+            self.statusBar().showMessage("The model files or location changed. Review them again before deleting.")
+            self.refresh_models()
+            return
+        plan = current
         blocked = self._delete_blocked(info, plan)   # things may have changed while the question was open
         if blocked: self.statusBar().showMessage(blocked); return
         if path == self.speech.model: self.speech.release()
         name = info.get("title") or self._model_name(path)
         models_dir = self.speech_packages.root / "Models"
-        error = delete_files(plan["files"], tidy=[models_dir, self.download_folder], keep=default_model_folders())
+        error = delete_files(plan["files"], tidy=[] if plan["external"] else [models_dir, self.download_folder], keep=default_model_folders())
         if not error:
             if info in self.models: self.models.remove(info)
             if info.get("kind") != "piper": self._forget_added(path, info.get("listed_path"))

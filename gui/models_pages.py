@@ -85,15 +85,13 @@ class ModelRow(QFrame):
                 action = menu.addAction(SPEECH_ACTIONS[key])
                 action.setEnabled(key not in self.rec["selected"])
                 choices[action] = key
-        delete = None
-        if self.rec.get("managed"):
-            delete = menu.addAction("Delete…")
-            delete.setEnabled(not self.loaded)
-            delete.setToolTip("Eject this model before deleting it" if self.loaded else "Delete this model’s files from this computer")
+        delete = menu.addAction("Delete…")
+        delete.setEnabled(not self.loaded)
+        delete.setToolTip("Eject this model before deleting it" if self.loaded else "Delete this model’s files from this computer")
         action = menu.exec(self.more_button.mapToGlobal(QPoint(self.more_button.width() - menu.sizeHint().width(), self.more_button.height() + 4)))
         if action == folder: self.folder_requested.emit(self.rec["folder"])
         elif action in choices: self.speech_requested.emit(self.rec["path"], choices[action])
-        elif delete and action == delete: self.delete_requested.emit(self.rec["path"])
+        elif action == delete: self.delete_requested.emit(self.rec["path"])
 
     def _build_details(self):
         grid = QGridLayout(self.details); grid.setContentsMargins(0, 4, 0, 0); grid.setHorizontalSpacing(18); grid.setVerticalSpacing(5)

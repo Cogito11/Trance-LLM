@@ -15,7 +15,7 @@ Enable **Open Loading Settings Upon Selection** at the bottom of the model picke
 - **KV cache** stores attention keys and values. **FP16** is the default. **Q8** saves memory and **Q4** saves more, with a possible loss of quality. Both request Flash Attention. If the model or runtime cannot use it, select FP16.
 - **KV offload** on **Auto** lets the runtime place the cache with the layers. **CPU** keeps the cache in system memory, which can free GPU memory but slow down generation.
 
-The estimate covers total memory across CPU and GPU. It changes with context and cache precision. If the model fails to load, use **Defaults** in the loading popup and try again.
+The estimate covers total memory across CPU and GPU. Hover over the estimate in Loading settings to see the context cache portion. It changes with context and cache precision. The estimate uses per-layer attention, local windows and shared cache information when present. Runtime working space can vary. If the model fails to load, use **Defaults** in the loading popup and try again.
 
 ## The runtimes page
 

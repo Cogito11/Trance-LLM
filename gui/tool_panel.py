@@ -4,13 +4,14 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout
 
-from . import agent_tools, terminal, tool_session
+from . import agent_tools, terminal, tool_session, time_tools
 from .shared_context import GroupActions, ToolSelection
 from .widgets import CollapsibleSection, LinkedSlider, NoWheelComboBox, NoWheelSpinBox, SettingRow
 
 APPROVAL = ("Always ask for approval", "Always approve")
 
-GROUPS = {"tool_workspace": ("WORKSPACE", agent_tools.WORKSPACE), "tool_utilities": ("UTILITIES", agent_tools.UTILITIES)}
+GROUPS = {"tool_workspace": ("WORKSPACE", agent_tools.WORKSPACE), "tool_utilities": ("UTILITIES", agent_tools.UTILITIES),
+          "tool_time": ("TIME & SCHEDULING", time_tools.TOOLS)}
 
 
 class ToolSwitches(ToolSelection):
@@ -53,6 +54,13 @@ class ToolSwitches(ToolSelection):
             layout.addWidget(section)
             for key, (name, hint) in tools.items():
                 self._add_switch(section, key, name, hint)
+        note = QLabel("Closing TranceLLM cancels all timers, alarms, stopwatches and follow-ups.")
+        note.setObjectName("parameterDescription")
+        note.setWordWrap(True)
+        self.sections["tool_time"].body.addWidget(note)
+        self.clocks_button = QPushButton("View active timers")
+        self.clocks_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sections["tool_time"].body.addWidget(self.clocks_button)
         self.sections["tool_workspace"].body.addWidget(QLabel("File changes"))
         self.approval = NoWheelComboBox()
         self.approval.setSizeAdjustPolicy(NoWheelComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -138,6 +146,10 @@ class ToolSwitches(ToolSelection):
     def chosen(self, chat_id) -> set[str]:
         """The tools switched on for a chat, which need not be the open one."""
         return set() if self._blocked else self._selection(chat_id)
+
+    def configured(self, chat_id):
+        """Saved switches even while the model is unloaded."""
+        return self._selection(chat_id)
 
     @property
     def enabled_keys(self) -> set[str]:

@@ -5,13 +5,14 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from gui import agent_tools, tool_session, utilities
+from gui import agent_tools, tool_session, utilities, time_tools
+from unittest.mock import patch
 from gui.backends.openai_stream import build_payload
 from gui.storage import completed_context, is_unnamed, prompt_messages
 from gui.utilities import ToolError
 from gui.workspace import MAX_FOLDERS, MAX_READ_BYTES, MAX_WRITE_BYTES, Workspace, WorkspaceError, folder_for, folder_name, rename_folder
 
-EVERY = set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES)
+EVERY = set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES) | set(time_tools.TOOLS)
 
 
 class WorkspaceCase(unittest.TestCase):
@@ -324,6 +325,41 @@ class RunTests(WorkspaceCase):
                     outcome = self.run_tool(name, raw)
                     self.assertIn(outcome.status, ("ok", "error", "approval"))
                     self.assertNotIn("could not run", outcome.result)
+
+
+class ClockTests(unittest.TestCase):
+    def test_clock_ownership_and_stopwatch(self):
+        clocks = time_tools.Clocks()
+        chat = {"id": "one"}
+        other = {"id": "two"}
+        def watch(action):
+            return time_tools.request("stopwatch", {"action": action, "id": 1})
+        with patch("gui.time_tools.time.monotonic", return_value=5) as now:
+            clocks.apply(watch("start"), chat)
+            now.return_value = 13.25
+            clocks.apply(watch("pause"), chat)
+            now.return_value = 100
+            self.assertIn("8.25 seconds", clocks.apply(watch("read"), chat)[1])
+            self.assertRaises(ToolError, clocks.apply, watch("resume"), other)
+            self.assertRaises(ToolError, clocks.apply, time_tools.request("manage_timers", {"action": "cancel", "id": 1}), other)
+            clocks.apply(watch("resume"), chat)
+            now.return_value = 103
+            self.assertIn("11.25 seconds", clocks.apply(watch("read"), chat)[1])
+            clocks.apply(watch("reset"), chat)
+            self.assertEqual(clocks.items[1].seconds(), 0)
+            clocks.apply(watch("stop"), chat)
+            self.assertFalse(clocks.items)
+
+    def test_alarm_time_rolls_to_tomorrow_and_invalid_requests_are_rejected(self):
+        from datetime import datetime
+        with patch("gui.time_tools.time.time", return_value=datetime(2026, 1, 1, 15).timestamp()):
+            alarm = time_tools.request("set_alarm", {"at": "14:30"})
+            self.assertEqual(alarm.at, datetime(2026, 1, 2, 14, 30).timestamp())
+            for name, args in [("set_alarm", {"at": "2025-12-01T08:00"}), ("set_alarm", {"at": "29:00"}),
+                               ("set_timer", {"seconds": True}), ("set_timer", {"seconds": -5}),
+                               ("schedule_follow_up", {"prompt": "test", "seconds": 60, "at": "15:05"}),
+                               ("schedule_follow_up", {"seconds": 10})]:
+                with self.assertRaises(ToolError): time_tools.request(name, args)
 
 
 class UtilityTests(unittest.TestCase):

@@ -16,7 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QTextBrowser, QTextEdit, QToolTip
 from . import media
-from .activity import final_output, steps_for
+from .activity import elapsed_text, final_output, steps_for
 from .storage import has_user_input, audio_clips
 from .markdown import (
     CODE_BODY_PAD, CODE_HEAD_PAD, COPY_SCHEME, TABLE_PAD, mark_copied, named_targets,
@@ -143,6 +143,7 @@ class Transcript(QTextBrowser):
         self._thumbs: OrderedDict[str, QImage] = OrderedDict()       # pictures shown in your messages, rounded and sized, by stored name
         self._scrub = None                         # (message index, part) while the pointer drags a player's position bar
         self._hover = self._pressed = None         # (message index, part) under the pointer / being pressed
+        self._copy_hover = None                    # viewport rectangle of the hovered code or tool Copy link
         self._reply_copied = -1                    # index of the reply whose text was just copied
         self._armed = -1                           # index of the reply whose Delete button has been clicked once
         self._first, self._window_of = 0, None     # the first message drawn, and the list it is an index into
@@ -236,6 +237,7 @@ class Transcript(QTextBrowser):
         if self._end is not None: self._end, self._window_of = None, None        # draw the newest part again
 
     def _value_changed(self, value):
+        if not self._rendering: self._refresh_copy_hover()
         if self._programmatic: return
         # The playback controls can resize the viewport while the first clip is loading.
         if self._spoken_word is not None: self._follow_words = False
@@ -543,7 +545,7 @@ class Transcript(QTextBrowser):
         waiting = message.get("status") == "generating" and not message.get("content")
         opened = self.thinking_opened(message)
         seconds = message.get("thinking_seconds")
-        title = "Thinking\u2026" if waiting else (f"Thought for {seconds:.0f} s" if seconds and seconds >= 1 else "Thoughts")
+        title = "Thinking\u2026" if waiting else ("Thought" + self._duration(seconds, compact=True) if seconds and seconds >= 1 else "Thoughts")
         muted = C["text_muted"]
         arrow = "\u25be" if opened else "\u25b8"
         link = f'<a href="think:{index}" style="color:{muted};text-decoration:none">{arrow} {title}</a>'
@@ -622,10 +624,11 @@ class Transcript(QTextBrowser):
         return message.get("work_open", message.get("status") == "generating")
 
     @staticmethod
-    def _duration(seconds):
-        if not isinstance(seconds, (float, int)): return ""
+    def _duration(seconds, compact=False):
+        if not isinstance(seconds, (float, int)) or not math.isfinite(seconds): return ""
         if seconds < 1: return " for <1 second"
-        return f" for {seconds:.0f} second{'s' if round(seconds) != 1 else ''}"
+        if compact and round(seconds) < 60: return f" for {seconds:.0f} s"
+        return " for " + elapsed_text(seconds)
 
     def _activity_text(self, index, number, message, step, active):
         kind = step["kind"]
@@ -810,6 +813,7 @@ class Transcript(QTextBrowser):
             if pinned: self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)     # it goes away now only if the new text really fits
             viewport.setUpdatesEnabled(True)
         if self._guide and not incremental: self._map_reading()
+        self._refresh_copy_hover()
         self._queue_reflow()                                   # only if the scroll bar came or went and so changed the width the bubbles were sized for
         self.view_changed.emit()
 
@@ -1135,6 +1139,7 @@ class Transcript(QTextBrowser):
             delay = 60 if getattr(self, "_outer_width", width) != width else 0
             self._outer_width = width
             self._queue_reflow(delay)
+            self._refresh_copy_hover()
 
     # ---- the audio player under a spoken reply ---------------------------------------------------------------------
 
@@ -1374,7 +1379,7 @@ class Transcript(QTextBrowser):
         return self._player_hit(point)
 
     def paintEvent(self, event):
-        if self._bubbles or self._thinks or self._codes or self._tables or self._spoken_word is not None:
+        if self._bubbles or self._thinks or self._codes or self._tables or self._spoken_word is not None or self._copy_hover is not None:
             back = QPainter(self.viewport()); back.setRenderHint(QPainter.RenderHint.Antialiasing); back.setClipRegion(event.region())
             if self._bubbles:
                 back.setPen(QPen(QColor(C["bubble_border"]), 1)); back.setBrush(QColor(C["bubble"]))
@@ -1384,6 +1389,13 @@ class Transcript(QTextBrowser):
                 for rect in self._think_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), THINK_RADIUS, THINK_RADIUS)
             if self._codes: self._paint_codes(back)
             if self._tables: self._paint_tables(back)
+            if self._copy_hover is not None:
+                tint = QColor(C["accent"])
+                tint.setAlpha(32)
+                back.setBrush(tint)
+                tint.setAlpha(110)
+                back.setPen(QPen(tint, 1))
+                back.drawRoundedRect(self._copy_hover, 5, 5)
             if self._spoken_word is not None:
                 back.setPen(Qt.PenStyle.NoPen)
                 back.setBrush(QColor(C["accent"]))
@@ -1441,17 +1453,39 @@ class Transcript(QTextBrowser):
         elif QToolTip.isVisible():                              # leaving the speed (for nothing, or for a button with a tip of its own)
             QToolTip.hideText()
 
+    def _refresh_copy_hover(self):
+        if self._copy_hover is not None or ((self._codes or self._thinks) and self.viewport().underMouse()):
+            self._update_copy_hover(self.viewport().mapFromGlobal(QCursor.pos()))
+
+    def _update_copy_hover(self, point):
+        # Copy links occupy their own right-aligned paragraph. Keep the decoration
+        # out of the document so hovering never reflows a reply or disturbs selection.
+        rect = None
+        if point is not None and self.viewport().rect().contains(point) and self.anchorAt(point).startswith((COPY_SCHEME, "toolcopy:")):
+            cursor = self.cursorForPosition(point)
+            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
+            start = self.cursorRect(cursor)
+            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+            rect = QRectF(start.united(self.cursorRect(cursor))).adjusted(-5, -2, 5, 2)
+        if rect == self._copy_hover: return
+        for area in (self._copy_hover, rect):
+            if area is not None: self.viewport().update(area.toAlignedRect().adjusted(-1, -1, 1, 1))
+        self._copy_hover = rect
+
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
         if self._scrub is not None:                                                   # dragging a clip's position bar
             self._scrub_to(self._scrub[0], event.position().x()); return
         hit = self._part_at(event.position().toPoint()) if (self._footers or self._players) else None
         self._set_hover(hit)
+        if self._codes or self._thinks or self._copy_hover is not None:
+            self._update_copy_hover(event.position().toPoint())
         if hit is not None and hit[4] and hit[1] != "speed": self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
 
     def leaveEvent(self, event):
         super().leaveEvent(event)
         self._set_hover(None)
+        if self._copy_hover is not None: self._update_copy_hover(None)
 
     def mousePressEvent(self, event):
         hit = self._part_at(event.position().toPoint()) if (self._footers or self._players) and event.button() == Qt.MouseButton.LeftButton else None

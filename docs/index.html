@@ -6,6 +6,8 @@
   <meta name="theme-color" content="#070b14">
   <title>TranceLLM — Local AI for Windows and Linux</title>
   <meta name="description" content="Chat with GGUF models, compare answers, and train your own small language model from scratch. A free, open-source desktop app for Windows and Linux.">
+  <meta property="og:title" content="TranceLLM — Local AI for Windows and Linux">
+  <meta property="og:description" content="Chat with local models, compare answers side by side, and train a language model on your own text.">
   <link rel="icon" href="./assets/trance.svg">
   <link rel="stylesheet" href="./styles.css">
   <script defer src="./app.js"></script>
@@ -20,11 +22,14 @@
   <symbol id="compare" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16"/></symbol>
   <symbol id="curve" viewBox="0 0 24 24"><path d="M3 3v17h18M6 6c3 0 2 9 7 7s4 3 8 3"/></symbol>
   <symbol id="controls" viewBox="0 0 24 24"><path d="M3 8h4m5 0h9M3 16h10m5 0h3"/><circle cx="9.5" cy="8" r="2.5"/><circle cx="15.5" cy="16" r="2.5"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="zoom" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></symbol>
   <symbol id="expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></symbol>
 </svg>
 <header id="top"><nav class="wrap">
   <a class="brand" href="#top"><img src="./assets/trance.svg" width="35" height="35" alt="">Trance<span>LLM</span></a>
-  <div class="navlinks"><a href="#tour">Product tour</a><a href="#training">Training</a><a href="#faq">FAQ</a></div>
+  <button class="menu" hidden aria-label="Toggle navigation" aria-controls="links" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+  <div class="navlinks" id="links"><a href="#tour">Product tour</a><a href="#features">Features</a><a href="#training">Training</a><a href="#faq">FAQ</a></div>
   <a class="github" aria-label="GitHub" href="https://github.com/Cogito11/Trance-LLM"><svg><use href="#gh"/></svg> GitHub ↗</a>
   <a class="nav-download" href="#download">Download <svg><use href="#down"/></svg></a>
 </nav></header>
@@ -32,10 +37,9 @@
  <section class="hero">
   <canvas aria-hidden="true" id="wave"></canvas>
   <div class="wrap">
-   <div class="eyebrow"><i></i> Open source · Windows &amp; Linux</div>
-   <h1>Chat locally.<br><span>Train your own.</span></h1>
-   <p>Run local AI models, compare their answers, and train a small language model from scratch. All in one desktop app.</p>
-   <div class="buttons"><a class="button primary" href="#download"><svg><use href="#down"/></svg> Download TranceLLM</a><a class="button secondary" href="#tour">Explore the app <svg><use href="#arrow"/></svg></a></div>
+   <h1>Run local AI.<br><span>Train your own.</span></h1>
+   <p>Chat with GGUF models, compare answers side by side, or train a language model on your own text.</p>
+   <div class="buttons"><a class="button primary" href="#download"><svg><use href="#down"/></svg> Download TranceLLM</a><a class="button secondary" href="#features">Explore features <svg><use href="#arrow"/></svg></a></div>
   </div>
  </section>
  <section class="wrap showcase" aria-label="Product tour" id="tour">
@@ -46,65 +50,69 @@
     <button aria-pressed="false" data-view="tools"><svg><use href="#controls"/></svg>Tools</button>
    </div>
    <figure>
-    <a id="enlarge" href="./assets/chat.png" aria-label="Open full-size screenshot"><img id="screen" fetchpriority="high" width="1280" height="790" src="./assets/chat.png" alt="TranceLLM chat with a sample conversation about tokenization and generation controls"><span><svg><use href="#expand"/></svg></span></a>
-    <figcaption aria-live="polite"><span id="caption">Branch a conversation, send a voice memo, or adjust the model’s settings as you chat.</span> <small>Example session</small></figcaption>
+    <a id="enlarge" href="./assets/chat.png" aria-label="Enlarge Chat screenshot"><img id="screen" fetchpriority="high" width="1280" height="790" src="./assets/chat.png" alt="TranceLLM chat with a sample conversation about tokenization and generation controls"><span><svg><use href="#expand"/></svg></span></a>
    </figure>
  </section>
  <section class="wrap block features" id="features">
-   <div class="eyebrow">Inside the app</div>
-   <h2>More ways to work with a model.</h2>
+   <h2>Explore TranceLLM</h2>
    <div class="grid">
-    <article><svg viewBox="0 0 24 24"><path d="M2 10v4m4-8v12m4-15v18m4-14v10m4-12v14m4-9v4"/></svg><h3>Talk it through</h3><p>Watch words appear with Moonshine live dictation. Send voice memos to an audio model, or listen to a reply with Piper and jump back ten seconds.</p></article>
-    <article><svg viewBox="0 0 24 24"><path d="M5 21V3h9l5 5v13zM14 3v6h5M9 13h6m-6 4h4"/></svg><h3>Work with real files</h3><p>Give a chat a workspace. Ask a model to search a PDF, summarize a spreadsheet, or draft a Word document or slide deck. Review file changes before saving.</p></article>
-    <article><svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4m7 0h6"/><rect x="1" y="3" width="22" height="18" rx="4"/></svg><h3>Review each command</h3><p>Turn on terminal access when you need it. See what the model wants to run and why, inspect a script, and edit or decline the command before it runs.</p></article>
-    <article><svg><use href="#compare"/></svg><h3>Compare one prompt</h3><p>Run the same prompt and settings through two models in sequence. See both responses side by side without keeping both models loaded at once.</p></article>
-    <article><svg viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v12H3zM7 12h10m-10 4h6"/></svg><h3>Keep a library you can move</h3><p>Each chat is a JSON file. Sidebar folders are real folders on disk. Choose a home for models, chats and workspaces, or use a portable installation.</p></article>
-    <article><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg><h3>Reuse your models</h3><p>Find GGUF downloads on Hugging Face, see memory estimates, or use compatible files you already have in LM Studio and your Hugging Face cache.</p></article>
+    <article><svg><use href="#compare"/></svg><h3>Compare models side by side</h3><p>Send one prompt to two models. They run in turn, so only one needs to fit in memory at a time.</p></article>
+    <article><svg viewBox="0 0 24 24"><path d="M2 10v4m4-8v12m4-15v18m4-14v10m4-12v14m4-9v4"/></svg><h3>Speak and listen</h3><p>Dictate a message, send a voice memo, or follow along as the app highlights each word it reads aloud.</p></article>
+    <article><svg viewBox="0 0 24 24"><path d="M5 21V3h9l5 5v13zM14 3v6h5M9 13h6m-6 4h4"/></svg><h3>Work with documents</h3><p>Ask for a summary of a PDF, an analysis of a spreadsheet, or a first draft of a Word document or slide deck.</p></article>
+    <article><svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4m7 0h6"/><rect x="1" y="3" width="22" height="18" rx="4"/></svg><h3>Review commands</h3><p>See what the model wants to run and why. Edit, approve, or decline each terminal command.</p></article>
+    <article><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg><h3>Bring your models</h3><p>Find GGUF models on Hugging Face or reuse compatible files from LM Studio and your Hugging Face cache.</p></article>
+    <article><svg viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v12H3zM7 12h10m-10 4h6"/></svg><h3>Take your chats with you</h3><p>Each chat is a JSON file. The folders on disk match your sidebar, so you can back up one chat or your whole library.</p></article>
    </div>
  </section>
  <section id="training"><div class="wrap block split">
-   <div><div class="eyebrow">The Trance engine</div>
-    <h2>Build a model<br>from the first token.</h2>
-    <p>Start with your own text and a small transformer. Set the architecture, watch training and validation loss, and resume from a saved checkpoint. Then open your model in Chat.</p>
-    <p>Trance’s C and CUDA engine trains new models on an NVIDIA GPU. GGUF chat uses llama.cpp separately.</p>
+   <div>
+    <h2>Train a model from scratch</h2>
+    <p>Choose a text file, set the model size, and watch training and validation loss as it learns. Resume from a checkpoint or open your model in Chat.</p>
+    <p>Training uses the Trance engine and requires an NVIDIA GPU with CUDA.</p>
     <a class="inline" href="https://github.com/Cogito11/Trance-LLM#training-a-model">Read the training guide <svg><use href="#arrow"/></svg></a>
    </div>
    <div class="calculator">
-    <div class="calc-head"><h3>Model size calculator</h3><svg><use href="#curve"/></svg></div>
-    <p>Try the parameter formula from the app’s config builder.</p>
+    <div class="calc-head"><h3>Model size calculator</h3><button type="reset" form="config" hidden>Reset</button></div>
     <form id="config">
      <label>Layers <output id="layersValue" for="layers">8</output><input id="layers" type="range" min="1" max="24" value="8"></label>
      <label>Embedding width <output id="widthValue" for="width">512</output><input id="width" type="range" min="64" max="1024" step="64" value="512"></label>
      <label>Context length <output id="contextValue" for="context">512</output><input id="context" type="range" min="128" max="1024" step="128" value="512"></label>
      <div class="result" aria-live="polite"><div>Parameters<strong id="params">26.53M</strong></div><div>FP32 weights<strong id="size">101.2 MiB</strong></div></div>
     </form>
-    <small>Assumes a 1,024-token vocabulary and a feed-forward width of 4× the embedding width. Training needs additional memory.</small>
+    <small>Based on a 1,024-token vocabulary and a feed-forward layer four times the embedding width. Training uses additional memory.</small>
    </div>
  </div></section>
  <section class="wrap block split faq" id="faq">
-  <div><div class="eyebrow">FAQ</div><h2>Before you start.</h2></div>
+  <h2>Frequently asked questions</h2>
   <div>
    <details open><summary>Do I need a GPU?</summary><p>For GGUF chat, you can start with a CPU runtime. Compatible GPUs can accelerate generation. Training and running native Trance models require an NVIDIA GPU with CUDA support.</p></details>
    <details><summary>Can I use it offline?</summary><p>Yes. Download the runtimes and models you want first. Chat, speech and training run locally. Model search, downloads, update checks and approved commands that use the network need a connection.</p></details>
    <details><summary>How do I start my first chat?</summary><p>Choose your TranceLLM home folder at setup. Download the recommended llama.cpp runtime and a starter GGUF model. Select the model in Chat once the downloads finish.</p></details>
-   <details><summary>What can the built-in tools do offline?</summary><p>Give the model a calculator, unit conversions, date arithmetic or spreadsheet analysis. If it needs a decision, it can ask a multiple-choice question above your draft. Choose an answer, write your own or decline. Expand the activity log to see the steps in order.</p></details>
+   <details><summary>What can the built-in tools do offline?</summary><p>Models can calculate, convert units, work with dates, and analyze spreadsheets. You can also let them ask a multiple-choice question when they need your input.</p></details>
    <details><summary>Can the model access my computer?</summary><p>Workspace file tools are optional. Terminal Command is off by default and always asks for approval. Approved commands run with your permissions and can reach files outside the workspace or use the network.</p></details>
    <details><summary>What does it cost?</summary><p>TranceLLM is free under the <a href="https://github.com/Cogito11/Trance-LLM/blob/main/LICENSE">MIT license</a>. Downloaded models and runtimes have their own licenses.</p></details>
   </div>
  </section>
  <section class="wrap download" id="download">
-   <div class="eyebrow">Get TranceLLM</div>
-   <h2>Start on your computer.</h2>
-   <p>Choose the latest stable release for your operating system.</p>
+   <h2>Download TranceLLM</h2>
    <div class="platforms">
     <div><h3><svg viewBox="0 0 24 24" class="filled"><path d="M2 5l8.5-1.2v7.4H2zm10-1.4L22 2v9.2h-10zM2 12.8h8.5v7.4L2 19zm10 0h10V22l-10-1.6z"/></svg>Windows</h3><p>64-bit installer or portable ZIP</p></div>
-    <div><h3><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>Linux</h3><p>x86-64 AppImage, .deb or portable ZIP</p></div>
+    <div><h3><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>Linux</h3><p>x86-64 AppImage, .deb, or portable ZIP</p></div>
    </div>
-   <a class="button primary" href="https://github.com/Cogito11/Trance-LLM/releases"><svg><use href="#down"/></svg> Get builds on GitHub ↗</a>
+   <a class="button primary" href="https://github.com/Cogito11/Trance-LLM/releases"><svg><use href="#down"/></svg> View GitHub releases ↗</a>
    <a class="inline" href="https://github.com/Cogito11/Trance-LLM#download-and-run">Installation guide <svg><use href="#arrow"/></svg></a>
  </section>
 </main>
 <footer class="wrap"><a href="#top" class="brand"><img src="./assets/trance.svg" width="29" height="29" alt="">Trance<span>LLM</span></a><span>Built by Cole Bishop</span><a href="https://github.com/Cogito11/Trance-LLM/issues">Report an issue ↗</a><a href="https://github.com/Cogito11/Trance-LLM">GitHub ↗</a></footer>
-<dialog id="lightbox" aria-label="Full-size screenshot"><button autofocus aria-label="Close screenshot">×</button><img alt=""></dialog>
+<dialog id="lightbox" aria-labelledby="view-name">
+  <div class="viewer-bar">
+    <button id="prev" aria-label="Previous screenshot"><svg><use href="#arrow"/></svg></button>
+    <strong id="view-name" aria-live="polite"></strong>
+    <button id="next" aria-label="Next screenshot"><svg><use href="#arrow"/></svg></button>
+    <button id="zoom-view" aria-label="Zoom in"><svg><use href="#zoom"/></svg></button>
+    <button id="close-view" autofocus aria-label="Close screenshot"><svg><use href="#close"/></svg></button>
+  </div>
+  <div class="picture" tabindex="0" role="region" aria-label="Screenshot"><img alt=""></div>
+</dialog>
 </body>
 </html>

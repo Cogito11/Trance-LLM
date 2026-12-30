@@ -42,6 +42,8 @@ class DeletePrompt(ModalOverlay):
         count = len(plan["files"])
         self.title.setText(f"Delete {title}?")
         what = "1 file" if count == 1 else f"{count} files"
+        if plan.get("links_only"): what = "1 link" if count == 1 else f"{count} links"
+        self.delete_button.setText("Delete links" if plan.get("links_only") else "Delete original files" if plan.get("external") else "Delete")
         self.summary.setText(f"This permanently deletes {what} ({format_size(plan['size'])}) from this computer. It cannot be undone.")
         self.files.setPlainText("\n".join(sorted(str(f) for f in plan["files"])))
         self.note.setText(" ".join(plan["notes"])); self.note.setVisible(bool(plan["notes"]))

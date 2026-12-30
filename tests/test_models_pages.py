@@ -992,16 +992,28 @@ class ExternalModelTests(MyModelsHarness):
         self.added = write(Path(self.tmp.name).resolve() / "elsewhere/Extra.gguf", *chat_model("Extra"))
         self.window.preferences["gguf_paths"].append(str(self.added)); self.window.refresh_models()
 
-    def test_external_model_has_no_delete_or_hide_action_even_when_requested_directly(self):
-        row = self.rows()["Extra"]
-        self.assertEqual(list(self.choose(row, "nothing")), ["Show folder"])
+    def test_external_delete_warns_then_removes_the_original_only_after_confirmation(self):
+        w = self.window
         path = str(self.added)
-        self.window._ask_delete_model(path)
-        self.assertFalse(self.window.delete_prompt.isVisible())
-        self.window._delete_model(path, {"files": [self.added], "size": 0})
-        self.assertTrue(self.added.is_file())
-        self.assertIn(path, self.window.preferences["gguf_paths"])
-        self.assertIn("Extra", self.rows())
+        w._delete_model(path, {"files": [self.added], "size": 0})
+        self.assertTrue(self.added.exists())
+        with patch("gui.library.default_model_folders", return_value=[self.dl, self.added.parent, self.dl / "cache"]):
+            self.choose(self.rows()["Extra"], "Delete…")
+            self.assertIn("LM Studio", w.delete_prompt.note.text())
+            self.assertIn(path, w.delete_prompt.files.toPlainText())
+            w.delete_prompt.cancel_button.click()
+            self.assertTrue(self.added.exists())
+            w._ask_delete_model(path)
+            w.delete_prompt.delete_button.click()
+        self.assertFalse(self.added.exists())
+        self.assertTrue(self.added.parent.exists())
+        self.assertNotIn(path, w.preferences["gguf_paths"])
+
+    def test_replacing_external_file_while_confirmation_is_open_aborts(self):
+        self.window._ask_delete_model(str(self.added))
+        self.added.write_bytes(b"replacement")
+        self.window.delete_prompt.delete_button.click()
+        self.assertEqual(self.added.read_bytes(), b"replacement")
 
     def test_download_folder_changed_while_confirming_keeps_the_file(self):
         self.choose(self.rows()["Doomed"], "Delete…")
@@ -1015,9 +1027,11 @@ class ExternalModelTests(MyModelsHarness):
         link.symlink_to(self.added)
         self.window.preferences["gguf_paths"] = [str(link)]
         self.window.refresh_models()
-        self.assertEqual(list(self.choose(self.rows()["Extra"], "nothing")), ["Show folder"])
         self.window._ask_delete_model(str(self.added))
-        self.assertFalse(self.window.delete_prompt.isVisible())
+        self.assertIn(str(link), self.window.delete_prompt.files.toPlainText())
+        self.assertIn("target is kept", self.window.delete_prompt.note.text())
+        self.window.delete_prompt.delete_button.click()
+        self.assertFalse(link.is_symlink())
         self.assertTrue(self.added.exists())
 
     def test_adding_the_default_model_again_keeps_it_the_default(self):

@@ -36,7 +36,8 @@ class QuestionPrompt(QFrame):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
         header = QHBoxLayout()
-        header.addWidget(_label("QUESTION FROM THE MODEL", "eyebrow"))
+        self.heading = _label("QUESTION FROM THE MODEL", "eyebrow")
+        header.addWidget(self.heading)
         header.addStretch()
         self.decline = QPushButton("Decline")
         self.decline.setObjectName("linkButton")
@@ -62,9 +63,15 @@ class QuestionPrompt(QFrame):
         entry.addWidget(self.submit)
         layout.addLayout(entry)
         self.choices = []
+        self._schedule = False
 
-    def ask(self, question):
+    def ask(self, question, *, schedule=False):
         self.finish()
+        self._schedule = schedule
+        self.heading.setText("SCHEDULE FOLLOW-UP" if schedule else "QUESTION FROM THE MODEL")
+        self.custom.setVisible(not schedule)
+        self.submit.setText("Schedule once" if schedule else "Answer")
+        self.submit.setEnabled(schedule)
         body = QWidget()
         body.setObjectName("generationContent")
         rows = QVBoxLayout(body)
@@ -113,6 +120,9 @@ class QuestionPrompt(QFrame):
         self.submit.setEnabled(bool(text.strip()))
 
     def _submit(self):
+        if self._schedule:
+            self.answered.emit("schedule")
+            return
         answer = self.custom.text().strip()
         for i, choice in enumerate(self.choices):
             if choice.isChecked(): answer = self.options[i]
@@ -120,6 +130,7 @@ class QuestionPrompt(QFrame):
 
     def finish(self):
         self.hide()
+        self._schedule = False
         self.choices.clear()
         self.options = ()
         self.custom.clear()

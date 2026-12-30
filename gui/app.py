@@ -45,6 +45,7 @@ from .training import EventTail, latest_run, launch_training, run_alive
 from .approval_prompt import ApprovalPrompt, TerminalConsent
 from .question_prompt import QuestionPrompt
 from .tool_flow import ToolFlow
+from .timer_panel import TimerPanel
 from .ticks import MessageTicks
 from .workspace import WorkspaceError, folder_for
 from .workspace_prompt import ChatDeletePrompt, WorkspacePrompt
@@ -117,7 +118,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.resize(1300, 860)
         self.setMinimumHeight(690)          # one minimum height for every screen. The width is not fixed either: it is the sidebar plus PageStack.MIN_WIDTH on every screen
         self.statusBar().hide()
-        self.statusBar().messageChanged.connect(lambda message: self.statusBar().setVisible(bool(message) and message != "Ready"))
+        self.statusBar().messageChanged.connect(self._status_visibility)
         if setup_error is not None:
             # Show the real chat layout, with no history, services or file access until confirmation.
             self.preferences = {}
@@ -231,6 +232,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.engine.unloaded.connect(self._model_unloaded)
         self.runtimes.changed.connect(self._update_welcome)
         self._build()
+        self.clocks = TimerPanel(self)
         self._pane_shortcuts = [QShortcut(QKeySequence(keys), self, activated=lambda side=side: self._toggle_pane(side))
                                 for side, keys in (("left", "Ctrl+B"), ("right", "Ctrl+Shift+B"))]
         self.refresh_models()
@@ -750,6 +752,11 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
     def _repolish(widget):
         widget.style().unpolish(widget); widget.style().polish(widget)
 
+    def _status_visibility(self):
+        bar = self.statusBar()
+        visible = bar.currentMessage() not in ("", "Ready") or bool(getattr(self, "clocks", None) and self.clocks.items)
+        bar.setVisible(visible)
+
     def _update_status(self):
         if self.training_active: state, title = "busy", f"Training \u00b7 {self.progress.value()//10}%"
         elif self._busy and self.flow.asking: state, title = "busy", "Awaiting answer"
@@ -1064,10 +1071,27 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             # The new question and empty reply are already in history. Count the preceding turns only.
             values = self._shared_values(keys, model, settings, self.current_chat["messages"][:-2])
             prompt = shared_context.with_context(prompt, values)
-        self.operation="chat"; self.reply_chat=self.current_chat
+        self._dispatch_reply(chat, model, settings, prompt, offered)
+
+    def _scheduled_reply(self, chat, item):
+        """One approved text turn. Never send the open composer's draft or grant new tools."""
+        model = item.model
+        settings = self._generation_settings(model)
+        text = "Scheduled follow-up\n\n" + item.request.prompt
+        prompt = [{"role": turn["role"], "content": turn.get("content", "")}
+                  for turn in storage.prompt_messages(chat["messages"], text)]
+        read_only = {"list_files", "search_files", "read_file", "calculate", "convert_units", "date_math",
+                     "count_text", "search_text", "format_json", "analyze_csv"}
+        offered = read_only & item.tools & self.agent_tools.configured(chat["id"])
+        chat["model"] = model
+        chat["messages"].extend([{"role": "user", "content": text}, self._new_reply(model, settings, None)])
+        self._dispatch_reply(chat, model, settings, prompt, offered, scheduled=True)
+
+    def _dispatch_reply(self, chat, model, settings, prompt, offered, *, scheduled=False):
+        self.operation="chat"; self.reply_chat=chat
         self._live_prompt = self._live_generated = None
         self._live_offset = 0
-        self._prompt_estimate = self._context_usage()[0] + (len(chat["messages"][-2].get("content", "")) + 3) // 4
+        self._prompt_estimate = self._context_usage(chat["messages"])[0] + (len(chat["messages"][-2].get("content", "")) + 3) // 4
         prompt = tool_session.expand_history(prompt, replay=bool(offered))     # earlier tool use, as the model can take it
         if offered:
             prompt, settings = self.flow.start(model, prompt, settings, offered)
@@ -1086,6 +1110,10 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             self._refresh_chats()
         elif self._filter_active:
             self._apply_chat_filter()
+        if scheduled:
+            self._refresh_reply_marks()
+            self._render_active()
+            return
         self._show_page(0)
         self._show_chat_content()
         self.transcript.follow_end()
@@ -1407,6 +1435,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             event.ignore()
             return
         self._closing=True
+        self.clocks.shutdown()
         self.speech.close()
         self.speech_packages.close()
         self.timer.stop()

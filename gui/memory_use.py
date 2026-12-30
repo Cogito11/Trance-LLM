@@ -26,18 +26,40 @@ def _files_size(path, projector, fallback):
     return weights + (_size(projector) if projector else 0)
 
 
+def _cache_bytes(info, context):
+    """FP16 KV allocation. Hybrid models can have different cache layouts at each layer."""
+    layers, width, heads = info.get("layers") or 0, info.get("width") or 0, info.get("heads") or 0
+    if not (0 < layers <= 4096 and width and heads): return context * 100_000
+    per_head = info.get("layer_heads") or ()
+    per_kv = info.get("layer_kv_heads") or ()
+    shared = info.get("shared_kv_layers", 0)
+    interval = info.get("full_attention_interval", 0)
+    window = info.get("sliding_window", 0)
+    pattern = info.get("window_pattern") or {"gemma3": 6, "gpt-oss": 2}.get(info.get("architecture"), 0)
+    cache = 0
+    for i in range(layers - shared if 0 <= shared < layers else layers):
+        if interval > 1 and (i + 1) % interval: continue
+        count = per_head[i] if i < len(per_head) else heads
+        kv = per_kv[i] if i < len(per_kv) else (info.get("kv_heads") or count)
+        if not count or not kv: continue  # recurrent or convolutional layer
+        local = (i < len(pattern) and pattern[i]) if isinstance(pattern, (tuple, list)) else (pattern and (i + 1) % pattern)
+        local = bool(local and window > 0)
+        key = (local and info.get("key_length_swa")) or info.get("key_length") or width // count
+        value = (local and info.get("value_length_swa")) or info.get("value_length") or width // count
+        tokens = min(context, window + 512) if local else context  # allow one prompt batch beyond the window
+        cache += tokens * kv * (key + value) * 2
+    return cache
+
+
+def cache_bytes(info, context, cache_type="f16"):
+    # Each quantized block stores 32 values and a two-byte scale.
+    return _cache_bytes(info, max(0, context)) * {"q8_0": 34, "q4_0": 18}.get(cache_type, 64) // 64
+
+
 def gguf_bytes(info: dict, context: int, *, files_size=_files_size, cache_type="f16") -> int:
     weights = files_size(info.get("listed_path") or info["path"], info.get("projector"), info.get("size_bytes", 0))
-    context = max(0, context)
-    layers, width, heads = info.get("layers") or 0, info.get("width") or 0, info.get("heads") or 0
-    if layers and width and heads:
-        key = info.get("key_length") or width // heads
-        value = info.get("value_length") or width // heads
-        cache = context * layers * (info.get("kv_heads") or heads) * (key + value) * 2      # 16-bit keys and values
-    else:
-        cache = context * 100_000                                   # the file does not say: a middling model's cost per token
-    # Each quantized block stores 32 values and a two-byte scale.
-    cache = cache * {"q8_0": 34, "q4_0": 18}.get(cache_type, 64) // 64
+    width = info.get("width") or 0
+    cache = cache_bytes(info, context, cache_type)
     buffers = BUFFERS + 512 * width * 128                           # 512 is llama-server's batch
     return weights + cache + buffers
 

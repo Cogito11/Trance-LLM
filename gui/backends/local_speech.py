@@ -1,15 +1,17 @@
-"""CPU speech engines running outside the GUI process. All audio travels through pipes."""
+"""CPU speech engines running outside the GUI process. Windows Piper uses temporary binary WAV files."""
 from __future__ import annotations
 
 import json
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTemporaryFile, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTemporaryDir, QTemporaryFile, QTimer, Signal
 
 from ..media import wav_info
 from ..runtime import FROZEN, external_environment
 from ..speech_text import reading_chunks
+
+PIPER_FILE_OUTPUT = sys.platform == "win32"
 
 
 def piper_config(voice):
@@ -49,6 +51,8 @@ class LocalSpeech(QObject):
         self.process = None
         self.streaming = False
         self._buffer = bytearray()
+        self._retry = QTimer(self, singleShot=True, interval=30)
+        self._retry.timeout.connect(self._read_files)
 
     def transcribe(self, library, model, wav, language=""):
         args = [] if FROZEN else ["-m", "gui"]
@@ -79,18 +83,30 @@ class LocalSpeech(QObject):
             return
         args = ["-q", "-m", str(voice), "-f", "-"]
         if config: args += ["-c", config.fileName()]
-        self._start(executable, args, ("\n".join(lines) + "\n").encode(), len(lines), config)
+        directory = None
+        if PIPER_FILE_OUTPUT:
+            # The Windows CLI can translate LF bytes to CRLF in stdout, including
+            # inside the WAV header and samples. Only pass filenames over that pipe.
+            directory = QTemporaryDir()
+            if not directory.isValid():
+                self._fail("Could not create a temporary folder for Piper audio.")
+                return
+            args.append("--json-input")
+            lines = [json.dumps({"text": line, "output_file": f"{i}.wav"}) for i, line in enumerate(lines)]
+        self._start(executable, args, ("\n".join(lines) + "\n").encode(), len(lines), config, directory)
 
-    def _start(self, program, args, data, parts, config=None):
+    def _start(self, program, args, data, parts, config=None, directory=None):
         self.cancel()
         proc = self.process = QProcess(self)
+        # Keep the directory alive until the process has released its files, even on cancel.
+        proc.clips = directory
         if config: config.setParent(proc)
         self._total, self._part = parts, 0
         if parts:
             env = QProcessEnvironment()
             for k, v in external_environment().items(): env.insert(k, v)
             proc.setProcessEnvironment(env)
-            proc.setWorkingDirectory(str(Path(program).parent))
+            proc.setWorkingDirectory(directory.path() if directory else str(Path(program).parent))
         elif not FROZEN:
             proc.setWorkingDirectory(str(Path(__file__).resolve().parents[2]))
         proc.readyReadStandardOutput.connect(self._read)
@@ -120,6 +136,9 @@ class LocalSpeech(QObject):
                 else: self.partial.emit(text, stable)
                 if self.process is not proc: return
             return
+        if proc.clips:
+            self._read_files()
+            return
         while self._total and len(self._buffer) >= 12:
             length = int.from_bytes(self._buffer[4:8], "little") + 8
             if self._buffer[:4] != b"RIFF" or not 44 <= length <= 64 << 20:
@@ -128,12 +147,42 @@ class LocalSpeech(QObject):
             if len(self._buffer) < length: break
             clip = bytes(self._buffer[:length])
             del self._buffer[:length]
-            self._part += 1
-            if self._part > self._total or not (wav_info(clip) or {}).get("seconds"):
-                self._fail("Piper returned an invalid speech clip.")
+            if not self._emit_clip(clip): return
+
+    def _read_files(self):
+        proc = self.process
+        if not proc or not proc.clips: return
+        while b"\n" in self._buffer:
+            name, _, rest = self._buffer.partition(b"\n")
+            expected = f"{self._part}.wav"
+            if name.strip() != expected.encode():
+                self._fail("Piper returned an unexpected audio filename.")
                 return
-            self.audio.emit({"part": self._part, "total": self._total, "data": clip})
-            if self.process is not proc: return
+            path = Path(proc.clips.path()) / expected
+            try:
+                if not 44 <= path.stat().st_size <= 64 << 20: raise OSError("Invalid WAV size")
+                clip = path.read_bytes()
+                if int.from_bytes(clip[4:8], "little") + 8 != len(clip): raise OSError("Incomplete WAV")
+            except OSError as error:
+                # Piper prints the name just before closing the file.
+                if proc.state() != QProcess.ProcessState.NotRunning:
+                    self._retry.start()
+                else:
+                    self._fail(f"Could not read Piper audio. {error}")
+                return
+            try: path.unlink()
+            except OSError: pass  # retried by QTemporaryDir when the process exits
+            self._buffer = rest
+            if not self._emit_clip(clip): return
+
+    def _emit_clip(self, clip):
+        proc = self.process
+        self._part += 1
+        if self._part > self._total or not (wav_info(clip) or {}).get("seconds"):
+            self._fail("Piper returned an invalid speech clip.")
+            return False
+        self.audio.emit({"part": self._part, "total": self._total, "data": clip})
+        return self.process is proc
 
     def _done(self, code, status):
         proc = self.sender()
@@ -166,6 +215,7 @@ class LocalSpeech(QObject):
         self.failed.emit(error)
 
     def cancel(self):
+        self._retry.stop()
         proc, self.process = self.process, None
         self.streaming = False
         self._buffer.clear()
