@@ -101,7 +101,7 @@ class TrainingMixin:
         path=self.config_combo.currentData()
         if not path: return
         try: self.config_editor.setPlainText(Path(path).read_text())
-        except OSError as error: self.config_hint.setText(str(error))
+        except (OSError, UnicodeError) as error: self.config_hint.setText(str(error))
 
     def _toggle_json(self, on=False):
         self.config_editor.setVisible(on); self.json_note.setVisible(on)
@@ -111,7 +111,7 @@ class TrainingMixin:
     def _validate_editor(self):
         """Update the summary card; the tiles still show when only data/output checks fail."""
         try: config = validate_config(json.loads(self.config_editor.toPlainText()), check_output=False, check_files=False)
-        except (ValueError, OSError) as error: self._show_summary(None, f"Not a valid configuration: {error}"); return
+        except (ValueError, OSError, RecursionError) as error: self._show_summary(None, f"Not a valid configuration: {error}"); return
         try: validate_config(config); problem = ""
         except (ValueError, OSError) as error: problem = str(error)
         self._show_summary(config, problem)
@@ -176,6 +176,8 @@ class TrainingMixin:
     def _resume_training(self):
         try:
             status=read_json(self.training_dir/"status.json",{}); config=read_json(self.training_dir/"config.json")
+            if not isinstance(status, dict) or not isinstance(config, dict):
+                raise ValueError("The saved training status or configuration is invalid.")
             # Interrupted checkpoints are replaced on each subsequent stop.
             # Read the immutable run target, not the current contents of the
             # original resume file, to preserve the total budget after multiple stops.
@@ -185,7 +187,7 @@ class TrainingMixin:
             config.update(resume_model=str(storage.ROOT/status["checkpoint"]),training_steps=remaining,vocab_size=checkpoint["vocab_size"])
             self.config_editor.setPlainText(json.dumps(config,indent=2))
             self.train_message.setText(f"Resume configuration prepared with {remaining:,} remaining steps. Click Start training to resume.")
-        except (ValueError,OSError,KeyError) as error: self.train_message.setText(str(error))
+        except (ValueError,OSError,KeyError,TypeError,RecursionError) as error: self.train_message.setText(str(error))
 
     def _open_run_folder(self):
         directory=self.training_dir or storage.TRAINING

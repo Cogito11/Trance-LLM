@@ -48,20 +48,31 @@ def build_payload(model: str, messages: list[dict], settings: dict) -> dict:
 
 def _gather_tool_calls(calls: dict, pieces) -> None:
     """Tool calls arrive in fragments, told apart by their index: the id and name once, the arguments a bit at a time."""
-    for piece in pieces if isinstance(pieces, list) else []:
-        if not isinstance(piece, dict): continue
+    if not isinstance(pieces, list):
+        raise ValueError("Expected a list of tool calls.")
+    for piece in pieces:
+        if not isinstance(piece, dict):
+            raise ValueError("Expected a tool call object.")
         index = piece.get("index", 0)
-        if not isinstance(index, int) or (index not in calls and len(calls) >= MAX_TOOL_CALLS): continue
+        if type(index) is not int or not 0 <= index < MAX_TOOL_CALLS:
+            raise ValueError("Invalid tool call index or too many tool calls.")
         if index not in calls:
             calls[index] = {"id": "", "name": "", "arguments": io.StringIO()}
         call = calls[index]
-        function = piece.get("function") if isinstance(piece.get("function"), dict) else {}
-        if isinstance(piece.get("id"), str) and piece["id"]: call["id"] = piece["id"]
-        if isinstance(function.get("name"), str) and function["name"]: call["name"] = function["name"]
+        function = piece.get("function", {})
+        if not isinstance(function, dict):
+            raise ValueError("Invalid tool function.")
+        for key, value in (("id", piece.get("id")), ("name", function.get("name"))):
+            if value is None or value == "": continue
+            if not isinstance(value, str) or (call[key] and call[key] != value):
+                raise ValueError(f"Invalid or conflicting tool call {key}.")
+            call[key] = value
         arguments = function.get("arguments")
         if isinstance(arguments, dict):
-            call["arguments"] = io.StringIO()
+            if call["arguments"].tell(): raise ValueError("Conflicting tool arguments.")
             arguments = json.dumps(arguments)
+        if arguments is not None and not isinstance(arguments, str):
+            raise ValueError("Invalid tool arguments.")
         if isinstance(arguments, str): call["arguments"].write(arguments)
         if call["arguments"].tell() > MAX_ARGUMENT_CHARS:
             raise ValueError("The model sent too much data in one tool call.")
@@ -106,14 +117,14 @@ class ChatStream(QThread):
             except OSError: pass
 
     def run(self):
-        parts = urlsplit(self.url)
-        factory = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-        started, tokens, reason, usage_tokens, prompt_tokens, speed = time.monotonic(), 0, "stop", None, None, None
+        started, tokens, reason, usage_tokens, prompt_tokens, speed = time.monotonic(), 0, None, None, None, None
         calls: dict[int, dict] = {}
         timings = {}
         last_count_at = 0.0
         ended = False
         try:
+            parts = urlsplit(self.url)
+            factory = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
             self._conn = conn = factory(parts.hostname, parts.port, timeout=self.timeout)
             path = parts.path + (f"?{parts.query}" if parts.query else "")
             body = json.dumps(self.payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -165,7 +176,12 @@ class ChatStream(QThread):
                     if any(n is not None and (type(n) is not int or n < 0) for n in (usage_tokens, prompt_tokens)):
                         raise ValueError("Expected non-negative token counts.")
                 for choice in chunk.get("choices") or []:
+                    if choice.get("index", 0) != 0 or ended:
+                        raise ValueError("Unexpected additional completion in the chat stream.")
                     piece = choice.get("delta") or {}
+                    for key in ("content", "reasoning_content"):
+                        if piece.get(key) is not None and not isinstance(piece[key], str):
+                            raise ValueError(f"Expected text in {key}.")
                     if "first_token_seconds" not in timings and any(piece.get(k) for k in ("content", "reasoning_content", "tool_calls")):
                         timings["first_token_seconds"] = time.monotonic() - started
                         self.started_stream.emit()
@@ -189,8 +205,12 @@ class ChatStream(QThread):
             elif not ended:
                 self.failed.emit("The server disconnected before finishing the reply.")
                 return
-            elif self.payload.get("response_format") and reason not in ("stop", "length", "cancelled"):
+            # [DONE] alone ends transport, but does not certify that an action or review finished.
+            elif self.payload.get("response_format") and (calls or reason not in ("stop", "length", "cancelled")):
                 self.failed.emit("The server did not complete the structured response.")
+                return
+            elif (reason is None and calls) or reason not in (None, "stop", "tool_calls", "length", "cancelled"):
+                self.failed.emit("The server did not finish the reply normally.")
                 return
             info = {"reason": "length" if reason == "length" else reason if reason == "cancelled" else "stop",
                     "generated_tokens": usage_tokens if usage_tokens is not None else tokens,

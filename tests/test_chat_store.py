@@ -61,6 +61,32 @@ class StoreTests(unittest.TestCase):
             write.assert_called_once_with(self.root / "A.json", chats[0])
         self.assertEqual(ChatStore(self.root).load()[0], chats)
 
+    def test_external_replacement_survives_stale_save_rename_and_delete(self):
+        chat = conversation("Open")
+        self.store.save(chat, [chat], [])
+        path = self.store.paths[chat["id"]]
+        replacement = conversation("Edited elsewhere")
+        atomic_json(path, replacement)
+        for title in ("Open", "Renamed"):
+            chat["title"] = title
+            with self.assertRaisesRegex(OSError, "changed outside"):
+                self.store.save(chat, [chat], [])
+        with self.assertRaisesRegex(OSError, "changed outside"):
+            self.store.delete(chat["id"], [], [])
+        self.assertEqual(read_json(path), replacement)
+        self.assertFalse((self.root / "Renamed.json").exists())
+
+    def test_invalid_message_collections_are_isolated_on_startup(self):
+        atomic_json(self.root / "Good.json", conversation("Good"))
+        for key, value in (("images", 1), ("files", True), ("activity", {}), ("tools", [None])):
+            chat = conversation(key)
+            chat["messages"][0].update(status="generating", **{key: value})
+            atomic_json(self.root / f"{key}.json", chat)
+        for lazy in (True, False):
+            chats, _ = self.store.load(lazy=lazy)
+            self.assertEqual([c["title"] for c in chats], ["Good"])
+            self.assertEqual(len(self.store.problems), 4)
+
     def test_same_titles_reserved_names_and_renaming(self):
         chats = [conversation(name) for name in ("../notes", "CON", "Title", "Title", ".", "folders", "a:b", "🦉" * 100)]
         for chat in chats:

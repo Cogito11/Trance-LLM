@@ -31,9 +31,14 @@ def _valid_folder(name, root):
 
 def _valid_chat(chat):
     return (isinstance(chat, dict) and isinstance(chat.get("id"), str) and bool(chat["id"])
-            and isinstance(chat.get("title", ""), str) and isinstance(chat.get("messages"), list)
+            and all(isinstance(chat.get(k, ""), str) for k in ("title", "workspace", "workspace_path"))
+            and isinstance(chat.get("messages"), list)
             and all(isinstance(m, dict) and m.get("role") in ("user", "assistant")
-                    and isinstance(m.get("content", ""), str) for m in chat["messages"]))
+                    and isinstance(m.get("content", ""), str)
+                    and all(m.get(k) is None or (isinstance(m[k], list) and all(isinstance(v, dict) for v in m[k]))
+                            for k in ("files", "images", "tools", "activity"))
+                    and all(type(r.get("at", 0)) is int for r in m.get("tools") or [])
+                    for m in chat["messages"]))
 
 
 def _signature(stat):
@@ -288,6 +293,13 @@ class ChatStore:
         atomic_json(self.root / _INDEX, dict(order=order, folders=rows, catalog=catalog))
         self.index_dirty = False
 
+    def _check_unchanged(self, key, path):
+        self._check(path)
+        if not path.is_file():
+            raise OSError(f"Chat moved outside the app. Reopen to refresh: {path}")
+        if _signature(path.stat()) != self.summaries[key]["signature"]:
+            raise OSError(f"Chat changed outside the app. Reopen to refresh: {path}")
+
     def _write(self, chat):
         if "messages" not in chat:
             raise ValueError("Open the conversation before saving it.")
@@ -296,9 +308,7 @@ class ChatStore:
         directory = self.dirs[chat.get("sidebar_folder", "")]
         self._check(directory)
         if old:
-            self._check(old)
-            if not old.is_file():
-                raise OSError(f"Chat moved outside the app. Reopen to refresh: {old}")
+            self._check_unchanged(key, old)
         if old and self._titles[key] == chat.get("title"):
             path = old
         else:
@@ -332,9 +342,7 @@ class ChatStore:
     def delete(self, key, chats, folders):
         path = self.paths.get(key)
         if path:
-            self._check(path)
-            if not path.is_file():
-                raise OSError(f"Chat file not found: {path}")
+            self._check_unchanged(key, path)
             # Stage deletion beside the file so a failed index write can be undone.
             staged = _available(path.parent, ".chat.deleting")
             path.rename(staged)

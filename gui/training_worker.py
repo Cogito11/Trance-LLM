@@ -21,6 +21,7 @@ def run(directory: Path, binary: Path | None = None):
     command = [str(binary or ENGINE), "train",
                "--config", str(directory / "config.json"), "--json-events", "--stop-file", str(directory / "stop.request")]
     result = "failed"
+    process = None
     try:
         with (directory / "events.jsonl").open("a", encoding="utf-8", buffering=1) as log:
             process = subprocess.Popen(command, cwd=storage.ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -32,7 +33,7 @@ def run(directory: Path, binary: Path | None = None):
                     event = json.loads(line)
                     if not isinstance(event, dict):
                         raise ValueError("Expected an event object")
-                except ValueError:
+                except (ValueError, RecursionError):
                     event = {"event": "log", "message": line.rstrip()}
                 log.write(json.dumps(event, ensure_ascii=True) + "\n")
                 if event.get("event") == "stage" and not status.get("native_ready"):
@@ -50,7 +51,21 @@ def run(directory: Path, binary: Path | None = None):
             code = process.wait()
             status.update(status=result if code == 0 else "failed", exit_code=code, finished_at=time.time())
     except Exception as error:
+        # If logging or status publication failed, do not leave an unmonitored training job.
+        if process is not None and process.poll() is None:
+            try:
+                (directory / "stop.request").touch()
+            except OSError:
+                process.terminate()
+            try:
+                process.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
         status.update(status="failed", error=str(error), finished_at=time.time())
+    finally:
+        if process is not None:
+            process.stdout.close()
     atomic_json(status_path, status)
     return 0 if status["status"] in ("complete", "stopped") else 1
 

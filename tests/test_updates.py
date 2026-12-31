@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -102,7 +104,7 @@ class ReleaseServer:
         self.http.shutdown(); self.http.server_close()
 
 
-class ReleaseCase(unittest.TestCase):
+class ReleaseFiles(unittest.TestCase):
     """A scratch folder, and a release at version 9.9.9 (newer than any real app version) served locally."""
     SIZE = 300_000
 
@@ -111,6 +113,14 @@ class ReleaseCase(unittest.TestCase):
         self.folder = Path(self.tmp.name)
         self.files = {name: os.urandom(self.SIZE) for name in NAMES.values()}
         self.manifest = manifest_for(self.files)
+
+    def info(self, kind="appimage") -> updates.UpdateInfo:
+        return updates.parse_manifest(json.dumps(self.manifest).encode(), kind=kind).update
+
+
+class ReleaseCase(ReleaseFiles):
+    def setUp(self):
+        super().setUp()
         self.publish()
 
     def publish(self, *, slow=False, ignore_range=False, signature: str | None = None, raw: bytes | None = None):
@@ -119,10 +129,6 @@ class ReleaseCase(unittest.TestCase):
         served[updates.MANIFEST_NAME] = raw if raw is not None else json.dumps(self.manifest).encode()
         if signature is not None: served[updates.SIGNATURE_NAME] = signature.encode()
         self.server = ReleaseServer(served, slow=slow, ignore_range=ignore_range); self.addCleanup(self.server.stop)
-
-    def info(self, kind="appimage") -> updates.UpdateInfo:
-        return updates.parse_manifest(json.dumps(self.manifest).encode(), kind=kind).update
-
 
 class VersionTests(unittest.TestCase):
     def test_versions_compare_as_numbers_not_text(self):
@@ -161,7 +167,7 @@ class SigningTests(unittest.TestCase):
             other = make_keys()[1]; self.assertFalse(signing.verify_base64(other, message, signature))
 
 
-class ManifestTests(ReleaseCase):
+class ManifestTests(ReleaseFiles):
     def parse(self, manifest=None, *, kind="appimage", **extra):
         return updates.parse_manifest(json.dumps(manifest or self.manifest).encode(), kind=kind, **extra)
 
@@ -181,6 +187,8 @@ class ManifestTests(ReleaseCase):
             manifest = json.loads(json.dumps(self.manifest)); change(manifest)
             with self.assertRaises(updates.UpdateError, msg=text): self.parse(manifest)
         bad(lambda m: m.update(schema=2), "newer format")
+        bad(lambda m: m.update(schema=True), "invalid schema")
+        bad(lambda m: m.update(assets=["bad"]), "invalid assets")
         bad(lambda m: m.update(version="soon"), "no valid version")
         bad(lambda m: m["assets"].pop("appimage"), "no asset for this kind")
         bad(lambda m: m["assets"]["appimage"].update(name="../../evil.AppImage"), "path traversal in the name")
@@ -285,7 +293,43 @@ class CheckAndDownloadTests(ReleaseCase):
         with self.assertRaisesRegex(updates.UpdateError, "free space"): updates.download_update(info, self.folder / "stage", base_url=self.server.base)
 
 
-class ApplyTests(ReleaseCase):
+class TransferTests(ReleaseFiles):
+    def setUp(self):
+        super().setUp()
+        self.asset = self.info("deb")
+        self.body = self.files[self.asset.name]
+        self.part = self.folder / (self.asset.name + ".part")
+        self.part.write_bytes(self.body[:12])
+
+    def reply(self, data, status=200, header=""):
+        reply = io.BytesIO(data)
+        reply.status = status
+        reply.headers = {"Content-Range": header}
+        return reply
+
+    def test_range_must_match_before_appending(self):
+        with patch("gui.updates._open", return_value=self.reply(self.body[11:], 206, "bytes 11-299999/300000")):
+            with self.assertRaisesRegex(updates.UpdateError, "range"):
+                updates.download_update(self.asset, self.folder)
+        self.assertEqual(self.part.read_bytes(), self.body[:12])
+        with patch("gui.updates._open", return_value=self.reply(self.body[12:], 206, "bytes 12-299999/300000")):
+            self.assertEqual(updates.download_update(self.asset, self.folder).read_bytes(), self.body)
+
+    def test_range_rejection_retries_once_from_zero(self):
+        rejected = urllib.error.HTTPError("https://example.org", 416, "range", {}, None)
+        with patch("gui.updates._open", side_effect=[rejected, self.reply(self.body)]) as request:
+            self.assertEqual(updates.download_update(self.asset, self.folder).read_bytes(), self.body)
+            self.assertNotIn("headers", request.call_args.kwargs)
+
+    def test_oversized_payload_is_stopped_before_writing_extra_bytes(self):
+        with patch("gui.updates._open", return_value=self.reply(self.body + b"x")):
+            with self.assertRaisesRegex(updates.UpdateError, "larger"):
+                updates.download_update(self.asset, self.folder)
+        self.assertLessEqual(self.part.stat().st_size, self.asset.size)
+        self.assertFalse((self.folder / self.asset.name).exists())
+
+
+class ApplyTests(ReleaseFiles):
     def test_the_appimage_swap_keeps_the_old_file_as_previous(self):
         current = self.folder / "TranceLLM-0.0.1-x86_64.AppImage"; current.write_bytes(b"old")
         staged = self.folder / NAMES["appimage"]; staged.write_bytes(b"new")
@@ -295,11 +339,11 @@ class ApplyTests(ReleaseCase):
 
     def apply_appimage(self, args=("--flag",), fail_swap=False):
         current = self.folder / "TranceLLM-0.0.1-x86_64.AppImage"; current.write_bytes(b"old")
-        staged = self.folder / NAMES["appimage"]; staged.write_bytes(b"new")
+        staged = self.folder / NAMES["appimage"]; staged.write_bytes(self.files[staged.name])
         state = self.folder / "state"
         real_replace = os.replace
         def replace(a, b):
-            if fail_swap: raise PermissionError("read-only")
+            if fail_swap and a == current: raise PermissionError("read-only")
             real_replace(a, b)
         with patch.dict(os.environ, {"APPIMAGE": str(current), "LD_LIBRARY_PATH": "/x", "_PYI_APPLICATION_HOME_DIR": "/y"}), \
                 patch("gui.updates._spawn_linux") as spawn, patch("gui.updates.os.replace", replace):
@@ -320,7 +364,7 @@ class ApplyTests(ReleaseCase):
         self.assertIn("Could not replace", (state / updates.LOG_NAME).read_text())
 
     def test_the_deb_is_installed_through_pkexec_apt_after_exit(self):
-        staged = self.folder / NAMES["deb"]; staged.write_bytes(b"deb")
+        staged = self.folder / NAMES["deb"]; staged.write_bytes(self.files[staged.name])
         with patch("gui.updates._spawn_linux") as spawn, patch("gui.updates.shutil.which", return_value="/usr/bin/pkexec"):
             updates.apply_update(self.info("deb"), staged, self.folder / "state", kind="deb", args=["--x"], pid=7)
         pid, mode, payload, log, command, env = spawn.call_args.args
@@ -348,12 +392,43 @@ class ApplyTests(ReleaseCase):
         notice = updates.startup_report(state); self.assertFalse(notice.ok); self.assertIn("did not install", notice.text); self.assertIn(updates.LOG_NAME, notice.text)
         (state / updates.PENDING_NAME).write_text("garbage"); self.assertIsNone(updates.startup_report(state))
 
-    def test_cleanup_removes_the_previous_appimage_and_staged_files(self):
-        current = self.folder / "TranceLLM-9.9.9-x86_64.AppImage"; current.write_bytes(b"new")
-        previous = self.folder / "TranceLLM-0.0.1-x86_64.AppImage.previous"; previous.write_bytes(b"old")
-        state = self.folder / "state"; (state / "updates").mkdir(parents=True); (state / "updates" / "x.deb").write_bytes(b"d")
-        with patch.dict(os.environ, {"APPIMAGE": str(current)}): updates.cleanup_after_update(state, "appimage")
-        self.assertFalse(previous.exists()); self.assertTrue(current.exists()); self.assertFalse((state / "updates").exists())
+    def test_cleanup_only_removes_the_recorded_backup(self):
+        old, current, state, _ = self.apply_appimage()
+        previous = old.with_name(old.name + ".previous")
+        unrelated = self.folder / "Other.AppImage.previous"
+        unrelated.write_bytes(b"keep")
+        (state / "updates").mkdir()
+        newer = state / "updates" / "new.deb.part"
+        newer.write_bytes(b"keep")
+        with patch.dict(os.environ, {"APPIMAGE": str(current)}), patch("gui.updates.is_newer", return_value=False):
+            receipt = updates.startup_report(state).receipt
+            updates.cleanup_after_update(state, "appimage", receipt)
+            self.assertFalse(previous.exists())
+            previous.write_bytes(b"replacement")
+            updates.cleanup_after_update(state, "appimage", receipt)
+        self.assertEqual(previous.read_bytes(), b"replacement")
+        self.assertTrue(current.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertTrue(newer.exists())
+
+    def test_failed_launch_restores_appimage_and_clears_pending(self):
+        current = self.folder / "Old.AppImage"
+        current.write_bytes(b"old")
+        staged = self.folder / NAMES["appimage"]
+        staged.write_bytes(self.files[staged.name])
+        with patch.dict(os.environ, {"APPIMAGE": str(current)}), patch("gui.updates._spawn_linux", side_effect=OSError("busy")):
+            with self.assertRaises(OSError):
+                updates.apply_update(self.info(), staged, self.folder, kind="appimage")
+        self.assertEqual(current.read_bytes(), b"old")
+        self.assertFalse((self.folder / updates.PENDING_NAME).exists())
+
+    def test_changed_payload_is_refused_before_handoff(self):
+        staged = self.folder / NAMES["deb"]
+        staged.write_bytes(b"x" * self.SIZE)
+        with patch("gui.updates._spawn_linux") as spawn, self.assertRaisesRegex(updates.UpdateError, "changed"):
+            updates.apply_update(self.info("deb"), staged, self.folder, kind="deb")
+        spawn.assert_not_called()
+        self.assertFalse((self.folder / updates.PENDING_NAME).exists())
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "the helper script is a POSIX shell script")
@@ -588,7 +663,7 @@ class InstallKindTests(unittest.TestCase):
                     self.assertFalse(project.exists())  # only create after confirmation
 
 
-class ReleaseManifestToolTests(ReleaseCase):
+class ReleaseManifestToolTests(ReleaseFiles):
     def test_the_tool_describes_exactly_the_files_in_the_folder(self):
         import make_update_manifest as tool
         release = self.folder / "release"; release.mkdir()

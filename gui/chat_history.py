@@ -99,8 +99,13 @@ class ChatHistory:
 
     def flush(self, protected=()):
         """Retry failed writes before backup or shutdown and checkpoint the rebuildable cache."""
+        first_error = None
         for item in self.chats:
             if item["id"] in self._unsaved or item["id"] not in self.store.paths:
-                self.save(item, protected)
+                try:
+                    self.save(item, protected)
+                except (OSError, ValueError) as error:
+                    if first_error is None: first_error = error
+        if first_error is not None: raise first_error
         if self.store.index_dirty:
             self.store.save_order(self.chats, self.folders)

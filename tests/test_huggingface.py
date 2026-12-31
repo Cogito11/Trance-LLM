@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import tempfile
 import unittest
 from collections import namedtuple
@@ -270,13 +271,6 @@ class FakeServerTests(unittest.TestCase):
         asked = [h.get("Range") for path, h in self.hub.log if path.startswith("/cdn/")]
         self.assertEqual(len(asked), 2); self.assertIsNotNone(asked[0]); self.assertIsNone(asked[1])     # it noticed, then asked for everything
 
-    def test_a_partial_reply_that_does_not_say_where_it_starts_is_accepted(self):
-        class Reply:
-            headers = {}
-        self.assertTrue(hub._starts_at(Reply(), 100))
-        Reply.headers = {"Content-Range": "bytes 100-199/200"}; self.assertTrue(hub._starts_at(Reply(), 100)); self.assertFalse(hub._starts_at(Reply(), 99))
-        Reply.headers = {"Content-Range": "garbage"}; self.assertFalse(hub._starts_at(Reply(), 100))
-
     def test_an_absurdly_large_reply_is_refused(self):
         self.hub.huge_reply = hub.MAX_REPLY + 10
         with self.assertRaisesRegex(hub.HubError, "larger than any real one"): hub.search_page("tiny", base=self.hub.base)
@@ -289,9 +283,9 @@ class FakeServerTests(unittest.TestCase):
         self.assertFalse(list(self.root.rglob("*.gguf*")))
 
     def test_cancelling_keeps_the_partial_file_for_later(self):
-        v = self.variant("Q8_0"); calls = []
-        def stop(): calls.append(1); return len(calls) > 1
-        with self.assertRaises(hub.DownloadCancelled): hub.download(self.repo, v, self.root, lambda d, t: None, stop, base=self.hub.base)
+        v = self.variant("Q8_0"); progress = []
+        with self.assertRaises(hub.DownloadCancelled):
+            hub.download(self.repo, v, self.root, lambda d, t: progress.append(d), lambda: bool(progress), base=self.hub.base)
         self.assertTrue((self.root / "acme/Tiny-GGUF/Tiny-Q8_0.gguf.part").is_file())
         self.assertFalse((self.root / "acme/Tiny-GGUF/Tiny-Q8_0.gguf").exists())
 
@@ -308,6 +302,54 @@ class FakeServerTests(unittest.TestCase):
         self.hub.log.clear()
         hub.download(self.repo, v, self.root, lambda d, t: None, lambda: False, base=self.hub.base)
         self.assertFalse([p for p, _ in self.hub.log if p.startswith("/cdn/")])
+
+
+class TransferTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.target = Path(tmp.name) / "model.gguf"
+        self.part = self.target.with_suffix(".gguf.part")
+        self.file = F(self.target.name, 6, hashlib.sha256(b"abcdef").hexdigest())
+
+    def reply(self, data, status=200, header=""):
+        response = io.BytesIO(data)
+        response.status = status
+        response.headers = {"Content-Range": header} if header else {}
+        return response
+
+    def fetch(self, *replies):
+        with mock.patch.object(hub, "_request", side_effect=replies):
+            hub._fetch("a/b", self.file, self.target, lambda n: None, lambda: False, hub.HUB)
+
+    def test_resume_only_appends_an_exact_range(self):
+        self.part.write_bytes(b"abc")
+        self.fetch(self.reply(b"def", 206, "bytes 3-5/6"))
+        self.assertEqual(self.target.read_bytes(), b"abcdef")
+        for bad in ("", "garbage", "bytes 2-5/6", "bytes 3-9/10"):
+            self.part.write_bytes(b"abc")
+            self.fetch(self.reply(b"bad", 206, bad), self.reply(b"abcdef"))
+            self.assertEqual(self.target.read_bytes(), b"abcdef")
+
+    def test_invalid_range_keeps_existing_bytes_if_retry_fails(self):
+        self.part.write_bytes(b"abc")
+        with self.assertRaises(hub.HubError):
+            self.fetch(hub.HubError("range", 416), hub.HubError("offline"))
+        self.assertEqual(self.part.read_bytes(), b"abc")
+
+    def test_download_cannot_exceed_advertised_size(self):
+        with self.assertRaisesRegex(hub.HubError, "published file size"):
+            self.fetch(self.reply(b"abcdefg"))
+        self.assertEqual(self.part.stat().st_size, 0)
+        self.assertFalse(self.target.exists())
+
+    def test_linked_partial_is_left_alone(self):
+        original = self.target.parent / "other"
+        original.write_bytes(b"abc")
+        try: self.part.symlink_to(original)
+        except OSError: self.skipTest("links unavailable")
+        with self.assertRaises(hub.HubError): self.fetch()
+        self.assertEqual(original.read_bytes(), b"abc")
 
 
 class SafetyTests(unittest.TestCase):

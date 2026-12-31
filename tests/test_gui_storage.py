@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gui import storage
+from gui import storage, training, training_worker
 from gui.training import EventTail
 
 
@@ -48,6 +48,17 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(storage.read_json(path)["text"],"你好 🌙\nquoted \"text\"")
             self.assertEqual(len(list(Path(tmp).iterdir())),1)
 
+    def test_failed_flush_preserves_old_file_and_removes_staging_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history"
+            path.write_bytes(b"original")
+            with patch("gui.storage.os.fsync", side_effect=OSError("disk full")):
+                for write, data in ((storage.atomic_text, "new"), (storage.atomic_bytes, b"new")):
+                    with self.assertRaisesRegex(OSError, "disk full"):
+                        write(path, data)
+                    self.assertEqual(path.read_bytes(), b"original")
+                    self.assertEqual(list(path.parent.iterdir()), [path])
+
     # Training settings and checkpoints are built here, so the tests need no config or model stored in the repository.
     def workspace(self):
         """A throwaway project folder holding a two-line data set and a tiny, valid optimizer checkpoint."""
@@ -82,8 +93,49 @@ class StorageTests(unittest.TestCase):
     def test_invalid_training_settings_do_not_start_a_job(self):
         root, _, _, config = self.workspace()
         with patch.object(storage, "ROOT", root):
-            for key, value in (("attention_heads", 9), ("learning_rate", float("nan")), ("training_steps", 0), ("dropout", .1)):
-                with self.assertRaises(ValueError): storage.validate_config({**config, key: value})
+            for key, value in (("attention_heads", 9), ("learning_rate", float("nan")), ("training_steps", 0), ("dropout", .1),
+                               ("learning_rate", 1e-50), ("gradient_clip", 1e50), ("seed", 10**500), ("batch_size", 2**30),
+                               ("layers", 65), ("embedding_dim", 4098), ("feed_forward_dim", 16385),
+                               ("train_data", "data/train.txt,"), ("validation_data", ",")):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    storage.validate_config({**config, key: value})
+            (root / "models/new.bin.tok").write_bytes(b"keep")
+            with self.assertRaisesRegex(ValueError, "tokenizer already exists"):
+                storage.validate_config(config)
+
+    def test_corrupt_run_metadata_does_not_hide_valid_history(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(storage, "TRAINING", Path(tmp)):
+            runs = Path(tmp) / "runs"
+            storage.atomic_json(runs / "a/status.json", {"status": "complete"})
+            storage.atomic_json(runs / "b/status.json", [])
+            storage.atomic_json(runs / "c/status.json", None)
+            self.assertEqual(training.latest_run(), runs / "a")
+            self.assertEqual(training.recent_runs(limit=1)[0]["dir"], runs / "a")
+            self.assertFalse(training.run_alive({"status": "starting", "started_at": "bad"}))
+
+    def test_supervisor_stops_child_if_status_write_fails(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("gui.training_worker.subprocess.Popen") as launch:
+            child = launch.return_value
+            child.poll.return_value = None
+            with patch("gui.training_worker.atomic_json", side_effect=[None, OSError("disk full"), None]):
+                self.assertEqual(training_worker.run(Path(tmp)), 1)
+            self.assertTrue((Path(tmp) / "stop.request").exists())
+            child.communicate.assert_called_once()
+            child.stdout.close.assert_called_once()
+
+    def test_tail_recovers_after_replacement_and_oversized_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            tail = EventTail(path.parent)
+            tail.MAX_LINE = 32
+            path.write_bytes(b"x" * 50 + b'\n{"event":"complete"}\n')
+            events = []
+            while True:
+                events.extend(tail.read(9))
+                if not tail.more: break
+            self.assertEqual([e["event"] for e in events], ["log", "complete"])
+            storage.atomic_text(path, '{"event":"new"}\n')
+            self.assertEqual(tail.read(), [{"event": "new"}])
 
     def test_log_tail_waits_for_complete_json_lines(self):
         with tempfile.TemporaryDirectory() as tmp:

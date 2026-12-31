@@ -133,12 +133,8 @@ static void engine_loop() {
                 std::string path=request.at("model").text();
                 if(path.empty() || path.size()>=MAX_PATH || path.find('\0')!=std::string::npos) throw std::runtime_error("Invalid model path");
                 FILE *f=fopen(path.c_str(),"rb"); if(!f) throw std::runtime_error("Cannot open model: "+path);
-                DiskHeader header; bool ok=fread(&header,sizeof header,1,f)==1; fclose(f);
-                if(!ok || memcmp(header.magic,MAGIC,7) || header.version!=VERSION || header.dtype!=1 ||
-                   header.f.ctx<2 || header.f.ctx>1024 || header.f.vocab<BASE_VOCAB || header.f.vocab>MAX_VOCAB ||
-                   header.f.d<1 || header.f.d>4096 || header.f.layers<1 || header.f.layers>64 ||
-                   header.f.heads<1 || header.f.d%header.f.heads || header.f.ff<1 || header.f.ff>16384)
-                    throw std::runtime_error("Unsupported or invalid model header");
+                DiskHeader header; bool ok=read_model_header(f,header); fclose(f);
+                if(!ok) throw std::runtime_error("Unsupported model header or invalid file size");
                 char tokpath[MAX_PATH+8]; tokenizer_path(tokpath,sizeof tokpath,path.c_str());
                 Tokenizer next_tok;
                 if(!tokenizer_load(tokpath,&next_tok) || next_tok.n!=header.f.vocab) throw std::runtime_error("Missing or incompatible tokenizer: "+std::string(tokpath));

@@ -26,30 +26,29 @@ def set_home(path: Path):
 set_home(runtime.PROJECT)
 
 
-def atomic_text(path: Path, text: str) -> None:
+def _atomic_write(path: Path, data: str | bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
-        temp = Path(f.name)
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
+    mode = "w" if isinstance(data, str) else "wb"
+    temp = None
     try:
+        with tempfile.NamedTemporaryFile(mode=mode, encoding="utf-8" if mode == "w" else None,
+                                         dir=path.parent, delete=False) as f:
+            temp = Path(f.name)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         temp.replace(path)
     finally:
-        temp.unlink(missing_ok=True)
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def atomic_text(path: Path, text: str) -> None:
+    _atomic_write(path, text)
 
 
 def atomic_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as f:
-        temp = Path(f.name)
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    try:
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
+    _atomic_write(path, data)
 
 
 def atomic_json(path: Path, value) -> None:
@@ -230,8 +229,11 @@ def validate_config(config: dict, *, check_output=True, check_files=True) -> dic
         if key not in config:
             raise ValueError(f"Missing setting: {key}")
         value = config[key]
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        if type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value)):
             raise ValueError(f"{key} must be a finite number")
+        if key in ("learning_rate", "gradient_clip"):
+            if not 0 < value <= 3.4028234663852886e38 or struct.unpack("f", struct.pack("f", value))[0] == 0:
+                raise ValueError(f"{key} must be positive and representable in FP32")
         if key not in ("learning_rate", "gradient_clip") and (not isinstance(value, int) or not 0 <= value <= 2**31-1):
             raise ValueError(f"{key} must be a nonnegative integer <= 2^31-1")
     if not 259 <= config["vocab_size"] <= 1024 or not 2 <= config["context_length"] <= 1024:
@@ -240,14 +242,23 @@ def validate_config(config: dict, *, check_output=True, check_files=True) -> dic
         raise ValueError("Attention heads must divide the embedding width")
     if any(config[k] <= 0 for k in ("layers", "feed_forward_dim", "batch_size", "training_steps", "learning_rate", "gradient_clip")):
         raise ValueError("Architecture, batch size, steps, learning rate and gradient clip must be positive")
+    for key, maximum in (("embedding_dim", 4096), ("layers", 64), ("feed_forward_dim", 16384)):
+        if config[key] > maximum:
+            raise ValueError(f"{key} must be at most {maximum}")
+    widest = max(config["vocab_size"], config["embedding_dim"], config["feed_forward_dim"])
+    if config["batch_size"] * config["context_length"] * widest > 2**31 - 1:
+        raise ValueError("Batch dimensions exceed kernel indexing limits")
     for key in ("train_data", "validation_data", "output_model", "resume_model"):
         value = config.get(key, "")
         if not isinstance(value, str) or len(value.encode("utf-8")) >= 1024 or any(c in value for c in '\x00\n\r'):
             raise ValueError(f"Invalid {key} path")
     if not config.get("train_data") or not config.get("output_model"):
         raise ValueError("Training data and output model paths are required")
-    for key in ("train_data", "validation_data") if check_files else ():
-        for name in filter(None, config.get(key, "").split(",")):
+    for key in ("train_data", "validation_data"):
+        if not config.get(key): continue
+        for name in config[key].split(","):
+            if not name.strip(): raise ValueError(f"Empty path in {key}")
+            if not check_files: continue
             path = ROOT / name
             if not path.is_file() or not path.stat().st_size:
                 raise ValueError(f"Missing or empty data file: {name}")
@@ -255,10 +266,12 @@ def validate_config(config: dict, *, check_output=True, check_files=True) -> dic
         info = model_info(ROOT / config["resume_model"])
         if not info["optimizer"]:
             raise ValueError("Resume requires an optimizer checkpoint, not the final inference model")
+        if info["step"] + config["training_steps"] >= 2**64 - 1:
+            raise ValueError("Checkpoint step budget overflows")
         for key, meta in (("embedding_dim", "width"), ("layers", "layers"), ("attention_heads", "heads"),
                           ("context_length", "context_length"), ("vocab_size", "vocab_size"), ("feed_forward_dim", "feed_forward_dim")):
             if config[key] != info[meta]:
                 raise ValueError(f"Resume checkpoint does not match {key}")
-    if check_output and (ROOT / config["output_model"]).exists():
-        raise ValueError("Output model already exists. Choose a new output_model to preserve it.")
+    if check_output and any(os.path.lexists(ROOT / (config["output_model"] + suffix)) for suffix in ("", ".tok")):
+        raise ValueError("Output model or tokenizer already exists. Choose a new output_model to preserve it.")
     return config

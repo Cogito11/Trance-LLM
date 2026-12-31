@@ -5,6 +5,7 @@ network request begins with ``check()`` or ``download()``, which the card's butt
 """
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 from pathlib import Path
@@ -14,13 +15,13 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from . import APP_VERSION
 from .updates import (UNSUPPORTED_REASONS, CheckResult, Cancelled, UpdateError, UpdateInfo, apply_update, check_for_update,
                       cleanup_after_update, download_update, staging_dir, startup_report)
-from .version import APPIMAGE, DEB, INSTALLER, can_update_in_place, install_kind
+from .version import APPIMAGE, DEB, INSTALLER, appimage_path, can_update_in_place, install_kind
 
 
 class _Task(QThread):
     done = Signal(object)
     failed = Signal(str)
-    progress = Signal(int, int)
+    progress = Signal(object, object)  # Update sizes can exceed a signed Qt int.
 
     def __init__(self, work, parent=None):
         super().__init__(parent); self._work = work
@@ -48,7 +49,8 @@ class UpdateController(QObject):
         self._task: _Task | None = None
         self._stop = threading.Event()
         self.notice = startup_report(self.state_dir)
-        if self.notice and self.notice.ok: QTimer.singleShot(30_000, lambda: cleanup_after_update(self.state_dir, self.kind))
+        if self.notice and self.notice.ok:
+            QTimer.singleShot(30_000, lambda: cleanup_after_update(self.state_dir, self.kind, self.notice.receipt))
 
     @property
     def info(self) -> UpdateInfo | None:
@@ -121,7 +123,11 @@ class UpdateController(QObject):
         if self.state != self.READY or not self.info or not self.staged or not self.staged.is_file(): return "There is no downloaded update to install."
         if self.kind == DEB and not shutil.which("pkexec"):
             return f"This system has no pkexec to ask for permission. Install the downloaded package yourself: sudo apt install {self.staged}"
-        if self.kind == APPIMAGE and not can_update_in_place(): return UNSUPPORTED_REASONS[APPIMAGE]
+        if self.kind == APPIMAGE:
+            current = appimage_path()
+            if not current or not can_update_in_place(): return UNSUPPORTED_REASONS[APPIMAGE]
+            if os.path.lexists(current.with_name(current.name + ".previous")):
+                return "Move the existing .previous backup before restarting to update."
         return ""
 
     def apply(self, args=()):

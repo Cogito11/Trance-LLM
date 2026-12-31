@@ -1431,5 +1431,19 @@ class ChatNavigationTests(unittest.TestCase):
         self.assertEqual(self.window.chats,[chat])
         self.assertEqual(ChatStore(self.state).load()[0],[chat])
 
+    def test_failed_history_flush_keeps_window_usable_until_retry_or_discard(self):
+        self.reply("keep me")
+        w = self.window
+        with patch.object(w.history, "flush", side_effect=OSError("disk full")):
+            self.assertFalse(w.close())
+            self.assertTrue(w.history_prompt.isVisible())
+            self.assertIn("disk full", w.history_prompt.names.text())
+            w.history_prompt.keep_button.click()
+            self.assertFalse(w._closing)
+            self.assertTrue(w.isVisible())
+            self.assertFalse(w.close())
+            w.history_prompt.close_button.click()
+            self.assertFalse(w.isVisible())
+
 
 if __name__=="__main__":unittest.main()

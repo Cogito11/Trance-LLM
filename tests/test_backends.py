@@ -61,12 +61,13 @@ class AppCase(unittest.TestCase):
 
 
 class StreamProtocolTests(AppCase):
-    def read_stream(self, *events):
+    def read_stream(self, *events, structured=False):
         with patch("gui.backends.openai_stream.http.client.HTTPConnection") as connection:
             response = connection.return_value.getresponse.return_value
             response.status = 200
-            response.readline.side_effect = [b"data: " + json.dumps(e).encode() for e in events] + [b""]
-            stream = ChatStream("http://localhost/chat", {})
+            response.readline.side_effect = [b"data: [DONE]" if e == "[DONE]" else b"data: " + json.dumps(e).encode()
+                                             for e in events] + [b""]
+            stream = ChatStream("http://localhost/chat", {"response_format": {"type": "json_object"}} if structured else {})
             rec = Recorder(stream, "started_stream", "done", "failed")
             rec.counts = []
             stream.token_progress.connect(rec.counts.append)
@@ -94,6 +95,26 @@ class StreamProtocolTests(AppCase):
         partial = {"choices": [{"delta": {"tool_calls": [call]}}]}
         for events in [(partial,), (partial, []), (partial, {"usage": {"completion_tokens": "invalid"}})]:
             self.assertEqual(self.read_stream(*events).names(), ["started_stream", "failed"])
+
+    def test_actions_and_reviews_require_an_explicit_finish(self):
+        call = {"function": {"name": "create_file", "arguments": "{}"}}
+        action = {"choices": [{"delta": {"tool_calls": [call]}}]}
+        review = {"choices": [{"delta": {"content": '{"decision":"approve","reason":"OK"}'}}]}
+        stop = {"choices": [{"finish_reason": "stop"}]}
+        for first, structured in ((action, False), (review, True)):
+            for tail in (["[DONE]"], [{"choices": [{"finish_reason": "error"}]}], [stop, first]):
+                self.assertEqual(self.read_stream(first, *tail, structured=structured).names(), ["started_stream", "failed"])
+            self.assertEqual(self.read_stream(first, stop, "[DONE]", structured=structured).names(), ["started_stream", "done"])
+        self.assertEqual(self.read_stream(review, "[DONE]").names(), ["started_stream", "done"])
+
+    def test_malformed_choices_do_not_produce_actions(self):
+        for delta in ({"content": 42}, {"tool_calls": [{"index": -1}]}, {"tool_calls": "bad"}):
+            rec = self.read_stream({"choices": [{"delta": delta, "finish_reason": "stop"}]})
+            self.assertIn("failed", rec.names())
+            self.assertNotIn("done", rec.names())
+        first = {"choices": [{"delta": {"tool_calls": [{"function": {"name": "first"}}]}}]}
+        second = {"choices": [{"delta": {"tool_calls": [{"function": {"name": "second"}}]}, "finish_reason": "tool_calls"}]}
+        self.assertEqual(self.read_stream(first, second).names(), ["started_stream", "failed"])
 
     def test_full_batch_with_split_arguments_and_prompt_metrics(self):
         calls = [{"index": i, "function": {"name": "test", "arguments": "{"}} for i in range(65)]

@@ -133,3 +133,16 @@ class HistoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             history.open(history.chats[0])
         self.assertNotIn("messages", history.chats[0])
+
+    def test_one_conflicted_chat_does_not_block_other_unsaved_chats(self):
+        history = ChatHistory(self.root)
+        first, second = [history.open(c) for c in history.chats[:2]]
+        with patch.object(history.store, "save", side_effect=OSError("disk full")):
+            for chat in (first, second):
+                chat["messages"][0]["content"] = "unsaved"
+                with self.assertRaises(OSError):
+                    history.save(chat)
+        atomic_json(self.root / "A.json", self.chats[2])
+        with self.assertRaisesRegex(OSError, "changed outside"):
+            history.flush()
+        self.assertEqual(read_json(self.root / "B.json")["messages"][0]["content"], "unsaved")

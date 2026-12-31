@@ -33,11 +33,13 @@ def _windows_alive(pid):
 
 
 def run_alive(status: dict) -> bool:
-    if status.get("status") not in ("running", "starting"):
+    if not isinstance(status, dict) or status.get("status") not in ("running", "starting"):
         return False
     pid = status.get("runner_pid")
     if not pid:
-        return status.get("status") == "starting" and time.time() - status.get("started_at", 0) < 15
+        started = status.get("started_at")
+        now = time.time()
+        return status.get("status") == "starting" and type(started) in (float, int) and now - 15 < started <= now
     if type(pid) is not int or not 0 < pid <= 0x7fffffff:
         return False
     if sys.platform == "win32":
@@ -50,8 +52,11 @@ def run_alive(status: dict) -> bool:
         try:
             cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
             # Avoid treating a reused PID as this training supervisor.
-            return (b"gui.training_worker" in cmdline or b"--training-worker" in cmdline) and str(status["run_dir"]).encode() in cmdline
-        except OSError:
+            directory = status.get("run_dir")
+            return (isinstance(directory, str) and bool(directory) and
+                    (b"gui.training_worker" in cmdline or b"--training-worker" in cmdline)
+                    and os.fsencode(directory) in cmdline.split(b"\0"))
+        except (OSError, UnicodeError):
             return False
     return True
 
@@ -59,22 +64,28 @@ def run_alive(status: dict) -> bool:
 def latest_run() -> Path | None:
     runs = storage.TRAINING / "runs"
     candidates = sorted(runs.glob("*/status.json"), key=lambda p: p.parent.name, reverse=True)
+    latest = None
     for path in candidates:
         try:
-            if run_alive(read_json(path, {})): return path.parent
-        except (ValueError,OSError):
+            status = read_json(path)
+            if not isinstance(status, dict): continue
+            if latest is None: latest = path.parent
+            if run_alive(status): return path.parent
+        except (ValueError, OSError, RecursionError):
             continue
-    return candidates[0].parent if candidates else None
+    return latest
 
 
 def recent_runs(limit: int = 12) -> list[dict]:
     """Newest-first run summaries for the sidebar; unreadable runs are skipped."""
     found = []
     paths = sorted((storage.TRAINING / "runs").glob("*/status.json"), key=lambda p: p.parent.name, reverse=True)
-    for path in paths[:limit]:
+    for path in paths:
+        if len(found) >= limit: break
         try:
             status = read_json(path, {}); config = read_json(path.parent / "config.json", {})
-        except (ValueError, OSError):
+            if not isinstance(status, dict) or not isinstance(config, dict): continue
+        except (ValueError, OSError, RecursionError):
             continue
         recorded = status.get("status")
         if run_alive(status): state = "running"
@@ -131,10 +142,14 @@ def stop_training(directory: Path):
 
 
 class EventTail:
+    MAX_LINE = 1 << 20
+
     def __init__(self, directory: Path):
         self.directory = directory
         self.offset = 0
         self.buffer = b""
+        self.discarding = False
+        self.identity = None
         self.more = False
 
     def read(self, max_bytes=None) -> list[dict]:
@@ -143,6 +158,11 @@ class EventTail:
         if not path.exists():
             return []
         with path.open("rb") as f:
+            stat = os.fstat(f.fileno())
+            identity = stat.st_dev, stat.st_ino
+            if identity != self.identity or stat.st_size < self.offset:
+                self.offset, self.buffer, self.discarding = 0, b"", False
+                self.identity = identity
             f.seek(self.offset)
             chunk = f.read(max_bytes)
             self.more = max_bytes is not None and len(chunk) == max_bytes
@@ -152,10 +172,19 @@ class EventTail:
         lines = self.buffer.split(b"\n")
         self.buffer = lines.pop()
         for line in lines:
+            if self.discarding:
+                self.discarding = False
+                continue
             try:
+                if len(line) > self.MAX_LINE: raise ValueError("Oversized event")
                 event=json.loads(line)
                 if not isinstance(event,dict): raise ValueError("Expected event object")
                 events.append(event)
-            except (ValueError, UnicodeError):
+            except (ValueError, RecursionError):
                 events.append({"event": "log", "message": "Unreadable training event"})
+        if len(self.buffer) > self.MAX_LINE:
+            if not self.discarding:
+                events.append({"event": "log", "message": "Oversized training event"})
+            self.discarding = True
+        if self.discarding: self.buffer = b""
         return events

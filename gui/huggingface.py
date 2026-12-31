@@ -22,6 +22,7 @@ when the Hub gave a hash, verified. Every name that comes from the network is ch
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import shutil
@@ -226,8 +227,9 @@ def _request(url: str, headers: dict | None = None):
     try:
         return urllib.request.urlopen(request, timeout=TIMEOUT)
     except urllib.error.HTTPError as error:
+        error.close()
         raise HubError(_http_message(error.code), error.code) from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+    except (OSError, http.client.HTTPException) as error:
         reason = getattr(error, "reason", error)
         raise HubError(f"Could not reach Hugging Face ({reason}). Check your internet connection.") from error
 
@@ -374,11 +376,14 @@ def list_files(repo_id: str, *, base: str = HUB) -> list[RepoFile]:
         data, link = _json(url)
         if not isinstance(data, list): raise HubError("Hugging Face sent an unexpected reply.")
         for item in data:
-            if item.get("type") != "file": continue
+            if not isinstance(item, dict) or item.get("type") != "file": continue
             lfs = item.get("lfs") or {}
-            files.append(RepoFile(str(item.get("path", "")), int(lfs.get("size") or item.get("size") or 0), str(lfs.get("oid") or "")))
+            if not isinstance(lfs, dict): raise HubError("Unexpected file metadata from Hugging Face.")
+            size = lfs.get("size") or item.get("size") or 0
+            if type(size) is not int or size < 0: raise HubError("Invalid file size from Hugging Face.")
+            files.append(RepoFile(str(item.get("path", "")), size, str(lfs.get("oid") or "")))
         following = re.search(r'<([^>]+)>;\s*rel="next"', link or "")
-        if not following: break
+        if not following or not following.group(1).startswith(base + "/"): break
         url = following.group(1)
     return files
 
@@ -426,7 +431,7 @@ def destination(root: Path, repo_id: str, file: RepoFile) -> Path:
 
 def _is_complete(target: Path, file: RepoFile) -> bool:
     """Whether this file is already fully on disk (any size will do when the Hub did not say what it should be)."""
-    return target.is_file() and (not file.size or target.stat().st_size == file.size)
+    return target.is_file() and (target.stat().st_size == file.size if file.size else target.stat().st_size > 0)
 
 
 def local_state(repo_id: str, variant: Variant, root: Path) -> tuple[str, int]:
@@ -451,8 +456,12 @@ def download(repo_id: str, variant: Variant, root: Path, progress: Callable[[int
     """
     targets = [(file, destination(root, repo_id, file)) for file in variant.all_files]
     total = variant.size
-    remaining = sum(f.size - (t.with_name(t.name + ".part").stat().st_size if t.with_name(t.name + ".part").is_file() else 0)
-                    for f, t in targets if not _is_complete(t, f))
+    remaining = 0
+    for file, target in targets:
+        if _is_complete(target, file): continue
+        part = target.with_name(target.name + ".part")
+        have = part.stat().st_size if part.is_file() else 0
+        remaining += file.size - have if have <= file.size else file.size
     anchor = Path(root)
     while not anchor.exists() and anchor != anchor.parent: anchor = anchor.parent
     if shutil.disk_usage(anchor).free < remaining + (256 << 20):
@@ -467,53 +476,72 @@ def download(repo_id: str, variant: Variant, root: Path, progress: Callable[[int
     return finished
 
 
-def _starts_at(response, offset: int) -> bool:
+def _starts_at(response, offset: int, size: int = 0) -> bool:
     """Whether a partial reply really begins at ``offset``. A reply that does not say where it begins cannot be checked."""
     header = response.headers.get("Content-Range")
-    if header is None: return True
-    found = re.match(r"bytes (\d+)-", header)
-    return bool(found) and int(found.group(1)) == offset
+    found = re.fullmatch(r"bytes (\d{1,20})-(\d{1,20})/(\d{1,20})", header or "")
+    if not found: return False
+    start, end, total = map(int, found.groups())
+    return start == offset <= end and end + 1 == total and (not size or size == total)
 
 
-def _open_at(url: str, part: Path, have: int):
+def _open_at(url: str, have: int, size: int):
     """(response, bytes already kept). Asks for the rest of a partial file; if the server answers from the wrong place the
     partial file is thrown away and the whole file is requested instead, rather than gluing mismatched bytes together."""
-    response = _request(url, {"Range": f"bytes={have}-"} if have else None)
-    if have and response.status == 206 and not _starts_at(response, have):
-        response.close(); part.unlink(missing_ok=True)
-        return _request(url), 0
-    return response, have
+    if have:
+        try:
+            response = _request(url, {"Range": f"bytes={have}-"})
+        except HubError as error:
+            if error.code != 416: raise
+        else:
+            if response.status == 200: return response, 0
+            if response.status == 206 and _starts_at(response, have, size): return response, have
+            response.close()
+    response = _request(url)
+    if response.status != 200:
+        response.close()
+        raise HubError("The server did not send the whole model. Try again.")
+    return response, 0
 
 
 def _fetch(repo_id: str, file: RepoFile, target: Path, progress: Callable[[int], None], cancelled: Callable[[], bool], base: str):
     part = target.with_name(target.name + ".part")
+    if part.is_symlink() or (part.exists() and (not part.is_file() or part.stat().st_nlink != 1)):
+        raise HubError("The partial download must be a regular, unlinked file.")
+    if cancelled(): raise DownloadCancelled()
     have = part.stat().st_size if part.is_file() else 0
     if file.size and have > file.size: part.unlink(); have = 0
     hasher = hashlib.sha256() if file.sha256 else None
     url = f"{base}/{repo_id}/resolve/main/{urllib.parse.quote(file.path)}"
-    got = have
-    if file.size and have == file.size:                 # a complete .part file (the rename never happened): just verify it
-        if hasher:
+    def hash_prefix():
+        if hasher and have:
             with part.open("rb") as existing:
-                while block := existing.read(1 << 20): hasher.update(block)
+                while block := existing.read(1 << 20):
+                    if cancelled(): raise DownloadCancelled()
+                    hasher.update(block)
+
+    got = have
+    if file.size and have == file.size:
+        hash_prefix()
     else:
-        response, have = _open_at(url, part, have); got = have
+        response, have = _open_at(url, have, file.size); got = have
         with response:
-            if have and response.status != 206:         # the server ignored the range: start over rather than corrupt the file
-                have = got = 0
-            if hasher and have:
-                with part.open("rb") as existing:
-                    while block := existing.read(1 << 20): hasher.update(block)
+            hash_prefix()
+            if cancelled(): raise DownloadCancelled()
             with part.open("ab" if have else "wb") as out:
                 while True:
                     if cancelled(): raise DownloadCancelled()
                     try: block = response.read(1 << 20)
-                    except (OSError, TimeoutError) as error: raise HubError(f"The download was interrupted ({error}). Press Resume to continue.") from error
+                    except (OSError, http.client.HTTPException) as error:
+                        raise HubError(f"The download was interrupted ({error}). Press Resume to continue.") from error
                     if not block: break
+                    if file.size and got + len(block) > file.size:
+                        raise HubError("The server sent more than the published file size.")
                     out.write(block); got += len(block)
                     if hasher: hasher.update(block)
                     progress(got)
-    if file.size and got != file.size:
+    if cancelled(): raise DownloadCancelled()
+    if not got or (file.size and got != file.size):
         raise HubError("The download ended early. Press Resume to continue.")
     if hasher and hasher.hexdigest() != file.sha256:
         part.unlink(missing_ok=True)

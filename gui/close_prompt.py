@@ -1,8 +1,4 @@
-"""The close-while-downloading confirmation: a modal card that names the downloads closing the app would stop.
-
-The window decides when to ask and what happens next; this widget only asks. Keeping the downloads going is the
-default (Enter, Esc, a click outside the card), so closing never stops one by accident.
-"""
+"""Confirm closing with unfinished downloads or unsaved chat changes. Staying open is the default."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
@@ -12,7 +8,7 @@ from .modal import ModalOverlay
 
 
 class ClosePrompt(ModalOverlay):
-    confirmed = Signal()                       # "Stop downloads and close" was chosen
+    confirmed = Signal()
 
     CARD_WIDTH, CARD_HEIGHT = 480, 224
 
@@ -33,6 +29,8 @@ class ClosePrompt(ModalOverlay):
         self.close_button.clicked.connect(self._confirm)
 
     def ask(self, records: list[dict]):
+        self.keep_button.setText("Keep downloading")
+        self.close_button.setText("Stop and close")
         count = len(records)
         self.title.setText("A download is still running" if count == 1 else f"{count} downloads are still running")
         lines = [f"{r['title']}  \u00b7  {r['detail']}" if r.get("detail") else r["title"] for r in records[:4]]
@@ -43,6 +41,15 @@ class ClosePrompt(ModalOverlay):
         if models: notes.append("A model download keeps what it has fetched. Resume it later from More \u203a Downloads.")
         if runtimes: notes.append("A runtime download starts over the next time you install it.")
         self.note.setText(" ".join(notes))
+        self.open(); self.keep_button.setFocus()
+
+    def unsaved(self, error, downloading=False):
+        self.title.setText("Some chat changes could not be saved")
+        self.names.setText(error[:180])
+        self.note.setText("Stay open to retry or export your chat. Closing now may lose recent changes."
+                          + (" It will also stop active downloads." if downloading else ""))
+        self.keep_button.setText("Stay open")
+        self.close_button.setText("Close anyway")
         self.open(); self.keep_button.setFocus()
 
     def _confirm(self):

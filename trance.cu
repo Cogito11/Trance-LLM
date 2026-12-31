@@ -27,12 +27,16 @@
 #include <signal.h>
 #include <limits.h>
 #include <chrono>
+#include <algorithm>
 #include "native/json.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -133,7 +137,7 @@ typedef struct {
 } Cache;
 
 static Tensor *P(Model*m,int l,int k);
-static inline int gs(int n,int threads){ return (n+threads-1)/threads; }
+static inline int gs(int n,int threads){ return n/threads+(n%threads!=0); }
 static inline size_t gsz(size_t n,int threads){ return (n+(size_t)threads-1)/(size_t)threads; }
 
 static void *xmalloc(size_t n) { void *p=calloc(1,n ? n:1); CHECK(p,"out of memory (%zu bytes)",n); return p; }
@@ -529,17 +533,58 @@ static float backward(Model*m,const Config*c,Cache*z,const int*ids,const int*tar
 /* ===================== serialization ===================== */
 
 typedef struct { char magic[8]; uint32_t version,dtype; FileHeader f; } DiskHeader;
+static bool valid_architecture(int vocab,int ctx,int d,int layers,int heads,int ff) {
+    return vocab>=BASE_VOCAB && vocab<=MAX_VOCAB && ctx>=2 && ctx<=1024 &&
+           d>=1 && d<=4096 && layers>=1 && layers<=64 && heads>=1 && d%heads==0 && ff>=1 && ff<=16384;
+}
+static bool valid_header(const DiskHeader& h) {
+    const FileHeader& f=h.f;
+    return !memcmp(h.magic,MAGIC,sizeof h.magic) && h.version==VERSION && h.dtype==1 && f.has_optimizer<=1 &&
+           valid_architecture(f.vocab,f.ctx,f.d,f.layers,f.heads,f.ff);
+}
+// Check the entire payload length before allocating GPU memory or evicting a loaded model.
+static bool read_model_header(FILE *file,DiskHeader& h) {
+    if(fread(&h,sizeof h,1,file)!=1 || !valid_header(h)) return false;
+    const FileHeader& f=h.f;
+    int64_t d=f.d;
+    int64_t params=2*f.vocab*d+f.ctx*d+2*d+f.vocab+f.layers*(4*d*d+2*d*f.ff+9*d+f.ff);
+    int64_t expected=sizeof h+params*4*(f.has_optimizer ? 3 : 1);
+#ifdef _WIN32
+    return _fseeki64(file,0,SEEK_END)==0 && _ftelli64(file)==expected && _fseeki64(file,sizeof h,SEEK_SET)==0;
+#else
+    return fseeko(file,0,SEEK_END)==0 && ftello(file)==expected && fseeko(file,sizeof h,SEEK_SET)==0;
+#endif
+}
+static bool matches_checkpoint(const FileHeader& f,const Config& c) {
+    return f.has_optimizer==1 && f.vocab==c.vocab && f.ctx==c.ctx && f.d==c.d &&
+           f.layers==c.layers && f.heads==c.heads && f.ff==c.ff;
+}
+static FILE* stage_file(const char*path,std::string& temp) {
+    temp=std::string(path)+".tmp."+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    FILE*file=fopen(temp.c_str(),"wbx");
+    CHECK(file,"cannot stage %s: %s",path,strerror(errno));
+    return file;
+}
+static void commit_file(const std::string& temp,const char*path,bool replace) {
+#ifdef _WIN32
+    DWORD flags=MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    CHECK(MoveFileExA(temp.c_str(),path,flags),"cannot commit %s (Windows error %lu)",path,GetLastError());
+#else
+    int result=replace ? rename(temp.c_str(),path) : renameat2(AT_FDCWD,temp.c_str(),AT_FDCWD,path,RENAME_NOREPLACE);
+    CHECK(result==0,"cannot commit %s: %s",path,strerror(errno));
+#endif
+}
 static int tensors(Model*m,Tensor***out){int n=6+m->nt,i=0;Tensor**a=(Tensor**)xmalloc((size_t)n*sizeof(*a));a[i++]=&m->tok;a[i++]=&m->pos;a[i++]=&m->lnfg;a[i++]=&m->lnfb;a[i++]=&m->headw;a[i++]=&m->headb;for(;i<n;i++)a[i]=&m->p[i-6];*out=a;return n;}
-static void save_file(const char*path,Model*m,const Config*c,uint64_t step,int opt){
+static void save_file(const char*path,Model*m,const Config*c,uint64_t step,int opt,bool replace=true){
     DiskHeader h={0};Tensor**a;int n,i;
-    std::string temp_path=std::string(path)+".tmp";
-    FILE*f=fopen(temp_path.c_str(),"wb");CHECK(f,"cannot write %s: %s",path,strerror(errno));
+    std::string temp_path;
+    FILE*f=stage_file(path,temp_path);
     memcpy(h.magic,MAGIC,7);h.version=VERSION;h.dtype=1;
     h.f.vocab=c->vocab;h.f.ctx=c->ctx;h.f.d=c->d;h.f.layers=c->layers;h.f.heads=c->heads;h.f.ff=c->ff;h.f.step=step;h.f.has_optimizer=(uint32_t)opt;
     CHECK(fwrite(&h,sizeof h,1,f)==1,"write header failed");
     n=tensors(m,&a);
     for(i=0;i<n;i++){
-        float *buf=(float*)malloc(a[i]->n*sizeof(float));
+        float *buf=(float*)xmalloc(a[i]->n*sizeof(float));
         CUDA_CHECK(cudaMemcpy(buf,a[i]->w,a[i]->n*sizeof(float),cudaMemcpyDeviceToHost));
         CHECK(fwrite(buf,4,a[i]->n,f)==a[i]->n,"write weights failed");
         if(opt){
@@ -551,23 +596,20 @@ static void save_file(const char*path,Model*m,const Config*c,uint64_t step,int o
         free(buf);
     }
     free(a);CHECK(fclose(f)==0,"cannot flush %s",path);
-#ifdef _WIN32
-    CHECK(MoveFileExA(temp_path.c_str(),path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH),"cannot commit %s (Windows error %lu)",path,GetLastError());
-#else
-    CHECK(rename(temp_path.c_str(),path)==0,"cannot commit %s: %s",path,strerror(errno));
-#endif
+    commit_file(temp_path,path,replace);
 }
 static void save_model(const char*p,Model*m,const Config*c,uint64_t step){save_file(p,m,c,step,0);}
 static void save_checkpoint(const char*p,Model*m,const Config*c,uint64_t step){save_file(p,m,c,step,1);}
 static int load_file(const char*path,Model*m,Config*c,uint64_t*step,int want_opt){
     DiskHeader h;Tensor**a;int n,i;FILE*f=fopen(path,"rb");if(!f)return 0;
-    CHECK(fread(&h,sizeof h,1,f)==1,"invalid header in %s",path);
-    CHECK(memcmp(h.magic,MAGIC,7)==0&&h.version==VERSION&&h.dtype==1,"incompatible model %s",path);
-    CHECK(h.f.vocab>EOT&&h.f.ctx>0&&h.f.d>0&&h.f.layers>0&&h.f.heads>0&&h.f.d%h.f.heads==0,"invalid architecture in %s",path);
+    CHECK(read_model_header(f,h),"invalid model header or file size in %s",path);
+    // The training buffers were sized from the config. Never resize the architecture underneath them.
+    CHECK(!want_opt || matches_checkpoint(h.f,*c),"resume requires a matching optimizer checkpoint: %s",path);
+    CHECK(!want_opt || h.f.step<UINT64_MAX-(uint64_t)c->steps,"checkpoint step budget overflows");
     c->vocab=h.f.vocab;c->ctx=h.f.ctx;c->d=h.f.d;c->layers=h.f.layers;c->heads=h.f.heads;c->ff=h.f.ff;
     model_init(m,c,nullptr,want_opt!=0);n=tensors(m,&a);
     for(i=0;i<n;i++){
-        float *buf=(float*)malloc(a[i]->n*sizeof(float));
+        float *buf=(float*)xmalloc(a[i]->n*sizeof(float));
         CHECK(fread(buf,4,a[i]->n,f)==a[i]->n,"truncated weights in %s",path);
         CUDA_CHECK(cudaMemcpy(a[i]->w,buf,a[i]->n*sizeof(float),cudaMemcpyHostToDevice));
         if(h.f.has_optimizer && !want_opt){
@@ -586,7 +628,6 @@ static int load_file(const char*path,Model*m,Config*c,uint64_t*step,int want_opt
         }
         free(buf);
     }
-    if(want_opt&&!h.f.has_optimizer)fprintf(stderr,"warning: %s has no optimizer state; Adam is restarted\n",path);
     free(a);fclose(f);*step=h.f.step;return 1;
 }
 static int load_model(const char*p,Model*m,Config*c,uint64_t*s){return load_file(p,m,c,s,0);}
@@ -646,12 +687,14 @@ static void config_load(const char *path, Config *c) {
     } catch(const std::exception &e) { free(text); CHECK(false,"invalid config %s: %s",path,e.what()); }
     free(text);
     CHECK(c->heads>0,"attention_heads must be positive"); CHECK(c->d>0,"embedding_dim must be positive");
-    CHECK(c->vocab>=BASE_VOCAB && c->d%c->heads==0 && c->ctx>1 && c->layers>0 && c->ff>0,"invalid architecture");
+    CHECK(valid_architecture(c->vocab,c->ctx,c->d,c->layers,c->heads,c->ff),"invalid or unsupported architecture");
     CHECK(c->batch>0 && c->steps>0,"batch_size and training_steps must be positive");
     CHECK(c->lr>0 && finite(c->lr),"learning_rate must be a positive finite number");
     CHECK(c->clip>0 && finite(c->clip),"gradient_clip must be a positive finite number");
     CHECK(c->eval_every>=0 && c->ckpt_every>=0,"intervals must not be negative");
-    CHECK(c->ctx<=1024 && c->vocab<=MAX_VOCAB,"context_length and vocab_size must be <= 1024");
+    int widest=std::max(c->vocab,std::max(c->d,c->ff));
+    CHECK((int64_t)c->batch*c->ctx*widest<=INT_MAX,"batch dimensions exceed kernel indexing limits");
+    CHECK(c->train[0] && c->output[0],"train_data and output_model are required");
 }
 
 /* Reads training text and also tracks a per-byte loss mask: 1 while inside
@@ -832,7 +875,16 @@ static Data bpe_encode_raw(const Tokenizer*t,const Data*raw){
     return out;
 }
 static Data bpe_encode_text(const Tokenizer*t,const char*s){Data raw={0};size_t i=0,n=strlen(s);raw.x=(tok_t*)xmalloc((n+1)*sizeof(tok_t));while(i<n){if(i+5<=n&&!memcmp(s+i,"<eot>",5)){raw.x[raw.n++]=EOT;i+=5;}else if(i+11<=n&&!memcmp(s+i,"<assistant>",11)){raw.x[raw.n++]=ASST_TOK;i+=11;}else if(i+6<=n&&!memcmp(s+i,"<user>",6)){raw.x[raw.n++]=USER_TOK;i+=6;}else raw.x[raw.n++]=(unsigned char)s[i++];}Data out=bpe_encode_raw(t,&raw);free(raw.x);return out;}
-static void tokenizer_save(const char*path,const Tokenizer*t){FILE*f=fopen(path,"wb");uint32_t n=(uint32_t)t->n;int i;CHECK(f,"cannot write tokenizer %s",path);CHECK(fwrite("TAITOK3",1,7,f)==7&&fwrite(&n,4,1,f)==1,"cannot write tokenizer");for(i=0;i<t->n;i++)CHECK(fwrite(&t->len[i],2,1,f)==1&&fwrite(t->bytes[i],1,t->len[i],f)==t->len[i],"cannot write tokenizer");fclose(f);}
+static void tokenizer_save(const char*path,const Tokenizer*t,bool replace=true){
+    std::string temp;
+    FILE*f=stage_file(path,temp);
+    uint32_t n=(uint32_t)t->n;
+    CHECK(fwrite("TAITOK3",1,7,f)==7&&fwrite(&n,4,1,f)==1,"cannot write tokenizer");
+    for(int i=0;i<t->n;i++)
+        CHECK(fwrite(&t->len[i],2,1,f)==1&&fwrite(t->bytes[i],1,t->len[i],f)==t->len[i],"cannot write tokenizer");
+    CHECK(fclose(f)==0,"cannot flush tokenizer %s",path);
+    commit_file(temp,path,replace);
+}
 static int tokenizer_load(const char*path,Tokenizer*t){char magic[7];uint32_t n;FILE*f=fopen(path,"rb");int i;if(!f)return 0;if(fread(magic,1,7,f)!=7||memcmp(magic,"TAITOK3",7)||fread(&n,4,1,f)!=1||n<BASE_VOCAB||n>MAX_VOCAB){fclose(f);return 0;}memset(t,0,sizeof(*t));t->n=(int)n;t->limit=(int)n;for(i=0;i<t->n;i++)if(fread(&t->len[i],2,1,f)!=1||t->len[i]>MAX_TOKEN_BYTES||fread(t->bytes[i],1,t->len[i],f)!=t->len[i]){fclose(f);return 0;}fclose(f);g_tok_generation++;return 1;}
 static void tokenizer_path(char*out,size_t n,const char*model){size_t q=strlen(model);CHECK(q+5<=n,"model path is too long");memcpy(out,model,q);memcpy(out+q,".tok",5);}
 
@@ -867,8 +919,8 @@ static size_t parameter_count(Model*m){Tensor**a;int n=tensors(m,&a),i;size_t q=
 static float evaluate(Model*m,const Config*c,Cache*z,const Data*d){
     int B=c->batch>0?c->batch:1, T=c->ctx, target_windows=64, valid_rounds=0;
     size_t rounds=(size_t)target_windows, r=0;
-    if(d->n<=(size_t)T+1) return NAN;
-    if(rounds>d->n-(size_t)T-1) rounds=d->n-(size_t)T-1;
+    if(d->n<=(size_t)T) return NAN;
+    if(rounds>d->n-(size_t)T) rounds=d->n-(size_t)T;
     int *in=(int*)xmalloc((size_t)B*T*sizeof(int)),*tar=(int*)xmalloc((size_t)B*T*sizeof(int));
     unsigned char *lm=(unsigned char*)xmalloc((size_t)B*T); float *rn=(float*)xmalloc((size_t)B*T*sizeof(float));
     float total_loss=0;
@@ -919,6 +971,11 @@ static void train(const char*config_path) {
     int *ids,*targets,b; unsigned char *lmask; float *rownorm;
     char tokpath[MAX_PATH+80];
     config_load(config_path,&c);
+    tokenizer_path(tokpath,sizeof tokpath,c.output);
+    for(const char*dest : {c.output,tokpath}) {
+        FILE*existing=fopen(dest,"rb");
+        CHECK(!existing && errno==ENOENT,"output already exists or cannot be checked: %s",dest);
+    }
     g_stop_training=0;
     auto old_int=signal(SIGINT,stop_training_signal);
     auto old_term=signal(SIGTERM,stop_training_signal);
@@ -929,6 +986,7 @@ static void train(const char*config_path) {
     rng.state=c.seed?c.seed:1;
     if(g_json_events) { tj::Value e=tj::event("stage"); e.object["stage"]="Loading training data"; tj::emit(e); }
     rawtrain=raw_file_list(c.train);
+    CHECK(memchr(rawtrain.mask+1,1,rawtrain.n-1),"no supervised targets: include <assistant> turns in train_data");
     if(c.resume[0]) {
         tokenizer_path(tokpath,sizeof tokpath,c.resume);
         CHECK(tokenizer_load(tokpath,&tok),"could not load tokenizer %s",tokpath);
@@ -946,7 +1004,7 @@ static void train(const char*config_path) {
         trainset=bpe_encode_raw(&tok,&rawtrain);
         free(rawtrain.x); free(rawtrain.mask); model_init(&m,&c,&rng);
     }
-    CHECK(trainset.n>(size_t)c.ctx+1,"training data must exceed context_length + 1 tokens");
+    CHECK(trainset.n>(size_t)c.ctx,"training data needs at least context_length + 1 tokens");
     end_step=step+(uint64_t)c.steps; last_completed=step;
     z=cache_new(&c);
     if(c.valid[0]) {
@@ -1021,7 +1079,8 @@ static void train(const char*config_path) {
         if(g_json_events) { tj::Value e=tj::event("stopped"); e.object["path"]=path; e.object["step"]=(double)last_completed; tj::emit(e); }
         else printf("[%s] [INFO] stopped at step %llu; resumable checkpoint saved: %s\n",now_str(),(unsigned long long)last_completed,path);
     } else {
-        save_model(c.output,&m,&c,end_step); tokenizer_path(tokpath,sizeof tokpath,c.output); tokenizer_save(tokpath,&tok);
+        save_file(c.output,&m,&c,end_step,0,false);
+        tokenizer_path(tokpath,sizeof tokpath,c.output); tokenizer_save(tokpath,&tok,false);
         if(g_json_events) { tj::Value e=tj::event("complete"); e.object["path"]=c.output; e.object["step"]=(double)end_step; tj::emit(e); }
         else { printf("-------------------\n"); printf("[%s] [INFO] training complete -- saved model %s and tokenizer %s\n",now_str(),c.output,tokpath); }
     }

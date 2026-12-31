@@ -395,8 +395,26 @@ class _Cancelled(Exception):
     pass
 
 
+def _publish_runtime(stage: Path, dest: Path):
+    """Keep an installed build recoverable until its replacement is in place."""
+    if not os.path.lexists(dest):
+        os.replace(stage, dest)
+        return
+    backup = dest.with_name(f".{dest.name}.previous")
+    if (not dest.is_dir() or dest.is_symlink() or (hasattr(dest, "is_junction") and dest.is_junction())
+            or os.path.lexists(backup)):
+        raise InstallError(f"Cannot safely replace the existing runtime. Check {dest} and {backup}.")
+    os.replace(dest, backup)
+    try:
+        os.replace(stage, dest)
+    except OSError:
+        os.replace(backup, dest)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
+
+
 class _InstallThread(QThread):
-    progress = Signal(int, int, str)
+    progress = Signal(object, object, str)
     planned = Signal(object, str)         # the Release this install uses (None for the built-in build), and a note for the person
     done = Signal(str)
     failed = Signal(str)
@@ -453,8 +471,7 @@ class _InstallThread(QThread):
                     "release": release.version if release is not None else ""}
             (stage / "runtime.json").write_text(json.dumps(meta), encoding="utf-8")
             if self._cancel.is_set(): raise _Cancelled
-            if dest.exists(): shutil.rmtree(dest)
-            os.replace(stage, dest)
+            _publish_runtime(stage, dest)
             return dest
         finally:
             if work is not None: shutil.rmtree(work, ignore_errors=True)
@@ -507,7 +524,7 @@ def recommended_flavor(flavors):
 class RuntimeManager(QObject):
     """Owns runtime discovery and installation; the UI only reads state and calls these methods."""
     changed = Signal()
-    progress = Signal(int, int, str)
+    progress = Signal(object, object, str)
     install_failed = Signal(str)
 
     def __init__(self, state_dir: Path, get_custom, set_custom, parent=None, *, runtime_dir=None, flavors=None, tag=PINNED_TAG,

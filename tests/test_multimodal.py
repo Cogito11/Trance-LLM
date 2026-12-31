@@ -95,6 +95,28 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(media.data_url(self.state, name), "data:image/png;base64,iVBORw==")
         self.assertIsNone(media.data_url(self.state, "0" * 32 + ".png"))
 
+    def test_linked_media_is_never_read_written_or_collected(self):
+        outside = self.state / "other"
+        outside.mkdir()
+        name = "a" * 32 + ".txt"
+        original = outside / name
+        original.write_bytes(b"keep")
+        folder = media.media_dir(self.state)
+        try:
+            folder.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("links are unavailable")
+        self.assertIsNone(media.path_of(self.state, name))
+        with self.assertRaises(OSError):
+            media.store(self.state, b"data", "txt")
+        self.assertEqual(media.collect_garbage(self.state, []), 0)
+        self.assertEqual(list(outside.iterdir()), [original])
+        folder.unlink()
+        folder.mkdir()
+        (folder / name).symlink_to(original)
+        self.assertIsNone(media.path_of(self.state, name))
+        self.assertEqual(original.read_bytes(), b"keep")
+
     def test_wav_length_for_pcm_float_and_streamed_files(self):
         wav = fake_openai.make_wav(1.5, 24000)
         info = media.wav_info(wav)

@@ -74,7 +74,7 @@ Training survives closing the window: each training job is owned by a detached s
 - **AppImage:** the new AppImage is downloaded beside the old one, the old one is kept as `<name>.previous` until the new version has run for a while, and the app opens the new file.
 - **Portable zip or running from source:** the card says a newer version exists and opens the releases page.
 
-Restart to update refuses while a training run, a download or a reply is in progress. Every download is checked against the size and SHA-256 in the release before it is used, and a partial download resumes where it stopped. See [docs/UPDATES.md](docs/UPDATES.md) for how releases, signing and the package formats fit together.
+Finish training, downloads and replies before choosing Restart to update. The app checks the package size and SHA-256 against the release manifest after download and again before installation. Interrupted transfers can resume. Manifest signature verification is enabled only in builds with an `UPDATE_PUBLIC_KEY` in [gui/__init__.py](gui/__init__.py). This source tree leaves that key empty.
 
 ---
 
@@ -251,8 +251,8 @@ A config is a JSON file; the builder writes it for you, but you can also edit on
 | `learning_rate`, `gradient_clip` | Adam and clipping hyperparameters |
 | `seed` | RNG seed |
 | `train_data`, `validation_data` | Comma-separated file paths |
-| `output_model` | Where to save the final model; must not already exist |
-| `resume_model` | Optional: continue from an optimizer checkpoint |
+| `output_model` | New path for the final model. Both the model path and its `.tok` path must be free. |
+| `resume_model` | Optional optimizer checkpoint. Use its actual vocabulary size and matching architecture. |
 
 The engine validates the whole file up front, so a malformed config fails immediately with a clear message. The parameter count in the builder is an estimate of model storage, not of GPU memory.
 
@@ -347,9 +347,12 @@ Packaging details worth knowing:
 
 ## Testing
 
+The native host checks require the CUDA toolkit to compile and can run without a GPU. They check the model file layout, checkpoint compatibility and grid sizing. The Python integration tests use local loopback sockets for the fake servers.
+
 ```bash
 ./trance test                                                       # engine: gradients, batching, masking, serialization
 g++ -std=c++14 -O2 tests/test_json.cpp -o /tmp/trance-json-tests && /tmp/trance-json-tests
+nvcc -O2 tests/test_native_host.cu -lcublas -o /tmp/trance-host-tests && /tmp/trance-host-tests
 QT_QPA_PLATFORM=offscreen .venv-gui/bin/python -m unittest discover -s tests -v
 ```
 

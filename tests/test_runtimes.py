@@ -106,6 +106,22 @@ class ExtractionTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_failed_publication_restores_installed_runtime(self):
+        stage, dest = self.root / "stage", self.root / "installed"
+        stage.mkdir(); dest.mkdir()
+        (dest / SERVER_NAME).write_bytes(b"old")
+        (stage / SERVER_NAME).write_bytes(b"new")
+        replace = os.replace
+        def fail_publish(source, target):
+            if source == stage: raise OSError("busy")
+            replace(source, target)
+        with patch("gui.runtimes.os.replace", side_effect=fail_publish), self.assertRaisesRegex(OSError, "busy"):
+            runtimes._publish_runtime(stage, dest)
+        self.assertEqual((dest / SERVER_NAME).read_bytes(), b"old")
+        runtimes._publish_runtime(stage, dest)
+        self.assertEqual((dest / SERVER_NAME).read_bytes(), b"new")
+        self.assertEqual(list(self.root.iterdir()), [dest])
+
     def test_tar_strips_the_shared_top_folder_and_keeps_links(self):
         make_tar(self.root / "a.tar.gz", {SERVER_NAME: b"x", "libllama.so.0": b"lib"}, links={"libllama.so": "libllama.so.0"})
         safe_extract(self.root / "a.tar.gz", self.root / "out")

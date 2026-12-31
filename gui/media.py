@@ -29,18 +29,25 @@ def media_dir(state: Path) -> Path:
     return Path(state) / "media"
 
 
+def _linked(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
 def store(state: Path, data: bytes, extension: str) -> str:
     """Write ``data`` to a new file in the media folder and return the name a message remembers it by."""
     extension = re.sub(r"[^a-z0-9]", "", extension.lower())[:5] or "bin"
     name = f"{uuid.uuid4().hex}.{extension}"
+    if _linked(Path(state)) or _linked(media_dir(state)):
+        raise OSError("Chat media cannot be stored through a link.")
     atomic_bytes(media_dir(state) / name, data)
     return name
 
 
 def path_of(state: Path, name: str) -> Path | None:
     """The file for a stored name, or None for a name that is not one of ours (a message is data from disk: never trust it as a path)."""
-    if not isinstance(name, str) or not _SAFE_NAME.match(name): return None
+    if not isinstance(name, str) or not _SAFE_NAME.fullmatch(name): return None
     path = media_dir(state) / name
+    if _linked(Path(state)) or _linked(path.parent) or _linked(path): return None
     return path if path.is_file() else None
 
 
@@ -71,9 +78,10 @@ def collect_garbage(state: Path, chats: list[dict], *, keep: set[str] = frozense
     for chat in chats:
         for message in chat.get("messages", []): used |= message_files(message)
     removed = 0
+    if _linked(Path(state)) or _linked(media_dir(state)): return 0
     try: files = list(media_dir(state).iterdir())
     except OSError: return 0
-    candidates = {file.name for file in files if _SAFE_NAME.match(file.name)} - used
+    candidates = {file.name for file in files if _SAFE_NAME.fullmatch(file.name) and not _linked(file)} - used
     # A sidebar summary can prevent deletion, but cannot authorize it. Only
     # consult the original files if there is actually something to remove.
     if candidates and verify is not None:

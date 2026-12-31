@@ -550,6 +550,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.runtimes.install_failed.connect(self._runtime_failed)
         self.close_prompt = ClosePrompt(self); self.close_prompt.setGeometry(self.rect())
         self.close_prompt.confirmed.connect(self._close_anyway)
+        self.history_prompt = ClosePrompt(self)
+        self.history_prompt.confirmed.connect(self._discard_and_close)
+        self._discard_unsaved = False
         self.terminal_consent = TerminalConsent(self)
         self.terminal_consent.setGeometry(self.rect())
         self.approval_prompt = ApprovalPrompt(self); self.approval_prompt.setGeometry(self.rect())
@@ -1369,6 +1372,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             return
         try:
             status=read_json(self.training_dir/"status.json",{})
+            if not isinstance(status, dict): raise ValueError("Invalid training status file")
             active=run_alive(status)
             if active != self.training_active:
                 self.training_active=active; self._set_busy(self.engine.busy or self.flow.active)
@@ -1377,7 +1381,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             if "chart" in vars(self):
                 self._render_training(status, active)
             self._update_status()
-        except (ValueError, OSError, KeyError) as error:
+        except (ValueError, OSError, KeyError, TypeError, OverflowError, RecursionError) as error:
             if "train_message" in vars(self): self.train_message.setText(str(error))
             else: self.statusBar().showMessage(str(error))
 
@@ -1399,7 +1403,12 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
                 or self.runtimes.installing or self.speech_packages.worker is not None)
 
     def _training_running(self) -> bool:
-        return any(run_alive(read_json(path, {})) for path in (storage.TRAINING / "runs").glob("*/status.json"))
+        for path in (storage.TRAINING / "runs").glob("*/status.json"):
+            try:
+                if run_alive(read_json(path, {})): return True
+            except (OSError, ValueError, RecursionError):
+                continue
+        return False
 
     def _update_blocker(self) -> str:
         """Why the app cannot close to install an update right now, or an empty string."""
@@ -1446,13 +1455,31 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
     def _last_runtime_id(self) -> str:
         return next((r["id"] for r in self.downloads_page.records() if r["id"].startswith("runtime:")), "")
 
+    def _discard_and_close(self):
+        self._discard_unsaved = True
+        try:
+            self.close()
+        finally:
+            self._discard_unsaved = False
+
     def closeEvent(self,event):
         if self.home_overlay:
             if self.home_overlay.isVisible(): self.home_overlay.form.reject()
             event.accept()
             return
-        if not self._close_confirmed and self._downloads_running():
-            event.ignore(); self.close_prompt.ask(self.downloads_page.active()); return    # closing would stop them: ask first
+        if not self._discard_unsaved:
+            # Verify pending changes before stopping workers. An active reply may have grown
+            # since its initial save, even when no earlier write has failed.
+            saved = self.operation != "chat" or self._save_chats(self.reply_chat)
+            if not saved or not self._save_chats():
+                self._close_confirmed = False
+                event.ignore()
+                self.history_prompt.setGeometry(self.rect())
+                self.history_prompt.unsaved(self.statusBar().currentMessage(), self._downloads_running())
+                return
+            if not self._close_confirmed and self._downloads_running():
+                event.ignore(); self.close_prompt.ask(self.downloads_page.active()); return
+        self._close_confirmed = False
         if not self.flow.shutdown():
             event.ignore()
             return
@@ -1466,7 +1493,6 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.updater.shutdown()
         if "downloads_page" in vars(self):
             self.downloads_page.pause_active("Stopped when the app closed. Resume continues from where it left off.")
-        self._close_confirmed = False
         if self.operation:
             message=self._active_message()
             if message is not None: message.update(status="cancelled",note="Stopped when the application closed")

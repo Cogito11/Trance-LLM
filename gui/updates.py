@@ -41,6 +41,7 @@ from urllib.parse import urlparse
 
 from . import APP_REPO_URL, APP_SLUG, APP_VERSION, UPDATE_PUBLIC_KEY
 from .signing import verify_base64
+from .storage import atomic_json
 from .version import APPIMAGE, DEB, FROZEN, INSTALLER, SOURCE, appimage_path, install_kind
 
 RELEASE_BASE = f"{APP_REPO_URL}/releases/download/rolling"
@@ -150,15 +151,16 @@ def parse_manifest(raw: bytes, *, kind: str | None, signature: str | None = None
             raise UpdateError("The update's signature could not be verified, so it was not used.")
         signed = True
     try: manifest = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as error: raise UpdateError("The update information is not readable.") from error
-    if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA:
+    except (ValueError, RecursionError) as error: raise UpdateError("The update information is not readable.") from error
+    if not isinstance(manifest, dict) or type(manifest.get("schema")) is not int or manifest["schema"] != MANIFEST_SCHEMA:
         raise UpdateError("The update information is from a newer format than this version understands. Download the latest release by hand.")
     version = manifest.get("version")
     try: newer = is_newer(version)
     except ValueError as error: raise UpdateError("The update information has no valid version.") from error
     key = ASSET_KEYS.get(kind or "")
     if not newer or key is None: return CheckResult(str(version), newer, None)
-    asset = (manifest.get("assets") or {}).get(key)
+    assets = manifest.get("assets")
+    asset = assets.get(key) if isinstance(assets, dict) else None
     if not isinstance(asset, dict): raise UpdateError(f"Version {version} is out, but it has no update for this kind of install yet.")
     name, size, digest = asset.get("name"), asset.get("size"), asset.get("sha256")
     if not isinstance(name, str) or not _SAFE_NAME.match(name) or not name.endswith(_SUFFIXES[key]):
@@ -205,10 +207,16 @@ def download_update(info: UpdateInfo, destination: Path, *, base_url: str | None
     """
     destination.mkdir(parents=True, exist_ok=True)
     final = destination / info.name
+    part = destination / (info.name + ".part")
+    if any(p.is_symlink() or (p.exists() and (not p.is_file() or p.stat().st_nlink != 1)) for p in (final, part)):
+        raise UpdateError("Update files must be regular files without links.")
+    current = appimage_path()
+    if info.key == "appimage" and current and final.resolve() == current.resolve():
+        raise UpdateError("The update and the running AppImage have the same name. Rename the current copy first.")
     report = progress or (lambda done, total: None)
     if final.is_file() and final.stat().st_size == info.size and sha256_file(final) == info.sha256:
+        if info.key == "appimage": final.chmod(0o755)
         report(info.size, info.size); return final
-    part = destination / (info.name + ".part")
     have = part.stat().st_size if part.is_file() else 0
     if have > info.size: part.unlink(); have = 0
     if shutil.disk_usage(destination).free < info.size - have + (64 << 20):
@@ -218,24 +226,37 @@ def download_update(info: UpdateInfo, destination: Path, *, base_url: str | None
         if have < info.size:
             try: response = _open(url, headers={"Range": f"bytes={have}-"} if have else None, timeout=30)
             except urllib.error.HTTPError as error:
-                if error.code == 416 and have: error.close(); response = None          # the partial file is already everything
+                if error.code == 416 and have:
+                    error.close()
+                    response = _open(url, timeout=30)
+                    have = 0
                 else: raise
-            if response is not None:
-                with response:
-                    if have and getattr(response, "status", 200) != 206: have = 0          # the server sent the whole file again
-                    with open(part, "ab" if have else "wb") as out:
-                        done = have; report(done, info.size)
-                        while True:
-                            if cancelled and cancelled(): raise Cancelled()
-                            block = response.read(1 << 20)
-                            if not block: break
-                            out.write(block); done += len(block); report(done, info.size)
+            with response:
+                if response.status == 206:
+                    expected = f"bytes {have}-{info.size - 1}/{info.size}"
+                    if response.headers.get("Content-Range") != expected:
+                        raise UpdateError("The server sent an unexpected update range. Try again.")
+                elif response.status == 200:
+                    have = 0
+                else:
+                    raise UpdateError(f"Unexpected update response ({response.status}).")
+                if cancelled and cancelled(): raise Cancelled()
+                with open(part, "ab" if have else "wb") as out:
+                    done = have; report(done, info.size)
+                    while True:
+                        if cancelled and cancelled(): raise Cancelled()
+                        block = response.read(1 << 20)
+                        if not block: break
+                        if done + len(block) > info.size:
+                            raise UpdateError("The update is larger than the size in the manifest.")
+                        out.write(block); done += len(block); report(done, info.size)
     except (Cancelled, UpdateError): raise
     except Exception as error: raise _network_error(error) from error
     if part.stat().st_size != info.size: raise UpdateError("The download ended early. Press Download update to continue it.")
     if sha256_file(part) != info.sha256:
         part.unlink(missing_ok=True)
         raise UpdateError("The downloaded file did not match its checksum and was deleted. Try again.")
+    if cancelled and cancelled(): raise Cancelled()
     if info.key == "appimage": part.chmod(0o755)
     os.replace(part, final)
     return final
@@ -273,7 +294,8 @@ def swap_appimage(current: Path, staged: Path) -> Path:
     if staged.resolve().parent != current.resolve().parent or staged.name == current.name:
         raise UpdateError("The downloaded AppImage is not beside the running one.")
     previous = current.with_name(current.name + ".previous")
-    previous.unlink(missing_ok=True)
+    if os.path.lexists(previous):
+        raise UpdateError(f"A previous backup already exists. Move it before updating: {previous}")
     os.replace(current, previous)
     return staged
 
@@ -290,9 +312,9 @@ def windows_helper_command(setup: Path, pid: int, log: Path) -> list[str]:
     return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script]
 
 
-def _write_pending(state_dir: Path, info: UpdateInfo, kind: str):
-    state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / PENDING_NAME).write_text(json.dumps({"version": info.version, "kind": kind, "from": APP_VERSION}), encoding="utf-8")
+def _identity(path: Path):
+    stat = path.lstat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
 
 
 def apply_update(info: UpdateInfo, staged: Path, state_dir: Path, *, kind: str | None = None, args=(), pid: int | None = None) -> None:
@@ -301,18 +323,39 @@ def apply_update(info: UpdateInfo, staged: Path, state_dir: Path, *, kind: str |
     pid = os.getpid() if pid is None else pid
     log = Path(state_dir) / LOG_NAME
     env = launch_environment()
-    _write_pending(Path(state_dir), info, kind)
+    if (ASSET_KEYS.get(kind) != info.key or staged.name != info.name or staged.is_symlink()
+            or not staged.is_file() or staged.stat().st_size != info.size or sha256_file(staged) != info.sha256):
+        raise UpdateError("The staged update is missing or has changed. Download the update again.")
+    current = appimage_path() if kind == APPIMAGE else None
+    if kind == APPIMAGE and current is None:
+        raise UpdateError("This copy is not running from an AppImage file.")
+    if kind == DEB and not shutil.which("pkexec"):
+        raise UpdateError(f"This system has no pkexec to ask for permission. Install the downloaded package yourself: sudo apt install {staged}")
+    # Only this exact file can be cleaned up on successful startup.
+    cleanup = current.name + ".previous" if current else staged.name
+    pending = Path(state_dir) / PENDING_NAME
+    atomic_json(pending, {"version": info.version, "kind": kind, "from": APP_VERSION,
+                          "cleanup": cleanup, "identity": _identity(current or staged), "target": staged.name})
+    try:
+        _launch_update(kind, current, staged, pid, log, args, env)
+    except Exception:
+        pending.unlink(missing_ok=True)
+        raise
+
+
+def _launch_update(kind, current, staged, pid, log, args, env):
     if kind == APPIMAGE:
-        current = appimage_path()
-        if current is None: raise UpdateError("This copy is not running from an AppImage file.")
         try: target = swap_appimage(current, staged)
         except OSError as error:
             log.write_text(f"Could not replace {current}: {error}\n", encoding="utf-8")
             target = current                                # keep running the version that works
-        _spawn_linux(pid, "launch", "", log, [str(target), *args], env)
+        try:
+            _spawn_linux(pid, "launch", "", log, [str(target), *args], env)
+        except OSError:
+            if target == staged:
+                os.replace(current.with_name(current.name + ".previous"), current)
+            raise
     elif kind == DEB:
-        if not shutil.which("pkexec"):
-            raise UpdateError(f"This system has no pkexec to ask for permission. Install the downloaded package yourself: sudo apt install {staged}")
         _spawn_linux(pid, "deb", str(staged), log, [DEB_LAUNCHER, *args], env)
     elif kind == INSTALLER:
         flags = sum(getattr(subprocess, name, 0) for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"))
@@ -332,29 +375,43 @@ def _spawn_linux(pid: int, mode: str, payload: str, log: Path, command: list[str
 class StartupNotice:
     ok: bool
     text: str
+    receipt: dict | None = None
 
 
 def startup_report(state_dir: Path) -> StartupNotice | None:
     """On launch: if an update was pending, say whether this is the version it was meant to install."""
     pending = Path(state_dir) / PENDING_NAME
-    try: data = json.loads(pending.read_text(encoding="utf-8"))
-    except (OSError, ValueError): return None
-    pending.unlink(missing_ok=True)
+    try:
+        data = json.loads(pending.read_text(encoding="utf-8"))
+        pending.unlink(missing_ok=True)
+    except (OSError, ValueError, RecursionError): return None
+    if not isinstance(data, dict): return None
     version = str(data.get("version", ""))
     try: installed = not is_newer(version)
     except ValueError: return None
-    if installed: return StartupNotice(True, f"Updated to version {APP_VERSION}.")
+    if installed: return StartupNotice(True, f"Updated to version {APP_VERSION}.", data)
     return StartupNotice(False, f"The update to version {version} did not install, so version {APP_VERSION} is still running. "
                                 f"Details are in {Path(state_dir) / LOG_NAME}.")
 
 
-def cleanup_after_update(state_dir: Path, kind: str | None = None):
-    """Remove what an update left behind once the new version has run: the old AppImage and any staged download."""
+def cleanup_after_update(state_dir: Path, kind: str | None = None, receipt=None):
+    """Leave other backups, replacement files and subsequent downloads alone."""
     kind = kind or install_kind()
-    image = appimage_path()
-    if kind == APPIMAGE and image is not None:
-        for old in image.resolve().parent.glob("*.AppImage.previous"): old.unlink(missing_ok=True)
-    shutil.rmtree(Path(state_dir) / "updates", ignore_errors=True)
+    if not receipt or receipt.get("kind") != kind or kind not in ASSET_KEYS: return
+    name = receipt.get("cleanup")
+    if not isinstance(name, str) or Path(name).name != name: return
+    if kind == APPIMAGE:
+        image = appimage_path()
+        if not image or image.name != receipt.get("target") or not name.endswith(".AppImage.previous"): return
+        path = image.with_name(name)
+    else:
+        if not _SAFE_NAME.fullmatch(name) or not name.endswith(_SUFFIXES[ASSET_KEYS[kind]]): return
+        path = Path(state_dir) / "updates" / name
+    try:
+        if not path.is_symlink() and _identity(path) == receipt.get("identity"):
+            path.unlink()
+    except (OSError, ValueError):
+        pass  # Cleanup is optional, including when the installer already removed its package.
 
 
 # --- what the person sees ---------------------------------------------------------------------------------------
