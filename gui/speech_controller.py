@@ -114,7 +114,7 @@ class SpeechController(QObject):
         return self.window._abilities_of(info)
 
     def _use_starter(self, model):
-        """Prepare new homes without enabling speech or replacing a previous choice."""
+        """Prepare new homes without replacing a previous choice."""
         w = self.window
         feature = "read_aloud" if model.engine == "piper" else "dictation"
         engine_key = feature + "_engine"
@@ -135,13 +135,13 @@ class SpeechController(QObject):
 
     def refresh(self):
         w = self.window
-        w.mic_button.setVisible(w.preferences.get("dictation") is True)
+        w.mic_button.setVisible(w.preferences.get("dictation", True) is True)
         w.mic_button.setEnabled(not w.training_active and not self.recording_memo)
         w.mic_button.set_kind("stop" if self.dictating else "microphone")
         tip = {"opening": "Cancel dictation", "recording": "Finish and transcribe", "transcribing": "Cancel transcription"}.get(self._phase, "Start dictation")
         w.mic_button.setToolTip(tip)
         w.mic_button.setAccessibleName(tip)
-        w.transcript.set_read_aloud(w.preferences.get("read_aloud") is True, self._reading)
+        w.transcript.set_read_aloud(w.preferences.get("read_aloud", True) is True, self._reading)
         previewing = self._phase == "memo_preview"
         if previewing: self._preview_changed()
         else: w.attachment_strip.set_preview(-1, enabled=not (self.dictating or self.recording_memo))
@@ -172,7 +172,7 @@ class SpeechController(QObject):
 
     def _prepare(self, key):
         w = self.window
-        if w.preferences.get(key) is not True: return False
+        if w.preferences.get(key, True) is not True: return False
         if w.training_active:
             w.statusBar().showMessage("Speech is unavailable during training.")
             return False
@@ -298,8 +298,12 @@ class SpeechController(QObject):
 
     def read_aloud(self, index):
         messages = (self.window.current_chat or {}).get("messages", [])
-        if not 0 <= index < len(messages): return
-        message = messages[index]
+        if index < -1:
+            message = self.window.transcript.task_messages.get(index)
+            if not message: return
+        elif 0 <= index < len(messages):
+            message = messages[index]
+        else: return
         if message is self._reading:
             self.cancel()
             return

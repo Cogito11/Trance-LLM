@@ -237,21 +237,21 @@ class ChatSpeechTests(WindowCase):
             self.assertFalse(mic._limit.isActive())
             self.assertFalse(recorded or errors)
 
-    def test_independent_controls_off_by_default_and_saved(self):
+    def test_independent_controls_on_by_default_and_saved(self):
         w = self.w
-        self.assertFalse(w.mic_button.isVisible())
-        self.assertFalse(self.speakers())
+        self.assertTrue(w.mic_button.isVisible())
+        self.assertEqual(set(self.speakers()), {0, 1})
         self.assertTrue(self.card.gpu.isChecked())
         self.enable("dictation", "audio")
         self.assertTrue(w.mic_button.isVisible())
-        self.assertFalse(self.speakers())
+        self.assertEqual(set(self.speakers()), {0, 1})
         self.enable("read_aloud", "tts")
         self.assertEqual(set(self.speakers()), {0, 1})
         self.card.checks["dictation"].click()
         self.assertTrue(w.mic_button.isHidden())
         self.assertEqual(set(self.speakers()), {0, 1})
         saved = json.loads((self.state / "settings.json").read_text())
-        self.assertTrue(saved["read_aloud"])
+        self.assertTrue(saved.get("read_aloud", True))
         self.assertFalse(saved["dictation"])
         self.assertEqual(saved["dictation_model"], self.paths["audio"])
         self.assertEqual(saved["read_aloud_model"], self.paths["tts"])
@@ -478,7 +478,7 @@ class ChatSpeechTests(WindowCase):
         w = self.w
         model = next(m for m in w.models if m["path"] == self.paths["audio"])
         model["architecture"] = "whisper"
-        self.card.checks["dictation"].click()
+        self.assertTrue(self.card.checks["dictation"].isChecked())
         w.preferences["dictation_model"] = model["path"]
         w.mic_button.click()
         self.mic.start.assert_not_called()
@@ -526,7 +526,7 @@ class ChatSpeechTests(WindowCase):
 
     def test_missing_selection_runtime_and_incompatible_model(self):
         w = self.w
-        self.card.checks["dictation"].click()
+        self.assertTrue(self.card.checks["dictation"].isChecked())
         w.mic_button.click()
         self.assertIn("Runtimes", w.statusBar().currentMessage())
         # An older setting can still point to an unsupported model. Hide it and refuse capture.

@@ -63,22 +63,25 @@ class QuestionPrompt(QFrame):
         entry.addWidget(self.submit)
         layout.addLayout(entry)
         self.choices = []
-        self._schedule = False
+        self._confirming = False
 
-    def ask(self, question, *, schedule=False):
+    def ask(self, question, *, approval_note="", heading="SCHEDULE TASK", confirm="Schedule once"):
         self.finish()
-        self._schedule = schedule
-        self.heading.setText("SCHEDULE FOLLOW-UP" if schedule else "QUESTION FROM THE MODEL")
-        self.custom.setVisible(not schedule)
-        self.submit.setText("Schedule once" if schedule else "Answer")
-        self.submit.setEnabled(schedule)
+        confirming = bool(approval_note)
+        self._confirming = confirming
+        self.heading.setText(heading if confirming else "QUESTION FROM THE MODEL")
+        self.custom.setVisible(not confirming)
+        self.submit.setText(confirm if confirming else "Answer")
+        self.submit.setEnabled(confirming)
         body = QWidget()
         body.setObjectName("generationContent")
         rows = QVBoxLayout(body)
         rows.setContentsMargins(0, 0, 4, 0)
         rows.setSpacing(6)
+        if confirming:
+            rows.addWidget(_label(approval_note, "muted"))
         rows.addWidget(_label(question.text, "themeName"))
-        self.setAccessibleName(question.text)
+        self.setAccessibleName((question.text + "\n" + approval_note).strip())
         for i, text in enumerate(question.options):
             choice = _Choice()
             choice.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
@@ -120,8 +123,8 @@ class QuestionPrompt(QFrame):
         self.submit.setEnabled(bool(text.strip()))
 
     def _submit(self):
-        if self._schedule:
-            self.answered.emit("schedule")
+        if self._confirming:
+            self.answered.emit("approve")
             return
         answer = self.custom.text().strip()
         for i, choice in enumerate(self.choices):
@@ -130,7 +133,7 @@ class QuestionPrompt(QFrame):
 
     def finish(self):
         self.hide()
-        self._schedule = False
+        self._confirming = False
         self.choices.clear()
         self.options = ()
         self.custom.clear()

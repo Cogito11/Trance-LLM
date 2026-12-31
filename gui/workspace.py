@@ -6,7 +6,8 @@ read as something else are refused here, whatever the model or the chat history 
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 import hashlib
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from . import document_formats
 
 MAX_READ_BYTES = 4 << 20            # maximum plain text file size
 MAX_WRITE_BYTES = 256 * 1024        # maximum text supplied for a new file or document
+MAX_EDITS = 32
 MAX_FILES = 200                     # a chat's folder stops growing here
 MAX_FOLDERS = 100
 MAX_SEARCH_BYTES = 20 << 20         # how much one search reads before it gives up
@@ -289,6 +291,8 @@ class Change:
     new_path: str = ""          # where "rename" puts the file
 
     preview: str | None = None
+    edits: tuple[tuple[str, str], ...] = ()
+    source_stamp: tuple | None = None
 
     @property
     def before_text(self) -> str:
@@ -298,6 +302,16 @@ class Change:
     def after_text(self) -> str:
         if self.preview is not None: return self.preview
         return self.after.decode("utf-8-sig").replace("\r\n", "\n")
+
+
+@dataclass
+class Inventory:
+    files: list[tuple[str, int]] = field(default_factory=list)
+    folders: list[str] = field(default_factory=list)
+    populated: set[str] = field(default_factory=set)
+    skipped: int = 0
+    more_files: bool = False
+    more_folders: bool = False
 
 
 class Workspace:
@@ -422,14 +436,28 @@ class Workspace:
         except UnicodeDecodeError: raise WorkspaceError(f"'{shown}' is not UTF-8 text.") from None
         return data
 
-    def scan(self) -> tuple[list[tuple[str, int]], list[str], bool]:
-        """(files as (relative path, bytes), folders, whether there was more than the limit of either). Links are left out."""
+    def scope(self, relative):
         self.check_root()
-        files, folders, truncated, pending = [], [], False, [(self.root, "")]
+        if relative in ("", ".", "./"): return self.root, ""
+        path, shown = self._locate(relative)
+        if self.external and any(part in EXTERNAL_SKIPPED for part in shown.split("/")):
+            raise WorkspaceError("That folder is excluded from file listings and search.")
+        if not path.exists(): raise WorkspaceError(f"'{shown}' does not exist.")
+        return path, shown
+
+    def inventory(self, folder="", depth=None, extensions=(), file_offset=0):
+        """A deterministic window of files. Skip earlier entries before fetching sizes."""
+        base, shown = self.scope(folder)
+        if shown and not base.is_dir(): raise WorkspaceError(f"'{shown}' is not a folder.")
+        prefix = shown + "/" if shown else ""
+        maximum = EXTERNAL_DEPTH if self.external else MAX_DEPTH
+        stop = min(maximum, prefix.count("/") + depth) if depth else maximum
+        result = Inventory()
+        pending = deque([(base, prefix)])
         while pending:
-            directory, prefix = pending.pop(0)
+            directory, prefix = pending.popleft()
             try:
-                with os.scandir(directory) as found: entries = sorted(found, key=lambda e: e.name.casefold())
+                with os.scandir(directory) as found: entries = sorted(found, key=lambda e: (e.name.casefold(), e.name))
             except FileNotFoundError: continue
             except OSError as error: raise WorkspaceError(f"Could not list the workspace: {error.strerror or error}") from error
             for entry in entries:
@@ -437,46 +465,40 @@ class Workspace:
                 if self.external and entry.name.startswith("."): continue
                 if entry.is_dir(follow_symlinks=False):
                     if self.external and entry.name in EXTERNAL_SKIPPED: continue
-                    if len(folders) >= (EXTERNAL_FOLDERS if self.external else MAX_FOLDERS): truncated = True; continue
-                    folders.append(prefix + entry.name)
-                    if prefix.count("/") < (EXTERNAL_DEPTH if self.external else MAX_DEPTH) - 1: pending.append((Path(entry.path), f"{prefix}{entry.name}/"))
+                    if len(result.folders) >= (EXTERNAL_FOLDERS if self.external else MAX_FOLDERS):
+                        result.more_folders = True
+                        continue
+                    result.folders.append(prefix + entry.name)
+                    if prefix.count("/") < stop - 1: pending.append((Path(entry.path), f"{prefix}{entry.name}/"))
                 elif entry.is_file(follow_symlinks=False):
-                    if len(files) >= self.max_files: truncated = True; continue
-                    files.append((prefix + entry.name, entry.stat(follow_symlinks=False).st_size))
-        return files, folders, truncated
+                    if extensions and not entry.name.casefold().endswith(extensions): continue
+                    if result.skipped < file_offset:
+                        result.skipped += 1
+                    elif len(result.files) >= self.max_files:
+                        result.more_files = True
+                        return result
+                    else:
+                        result.files.append((prefix + entry.name, entry.stat(follow_symlinks=False).st_size))
+                else: continue
+                if prefix: result.populated.add(prefix[:-1])
+        return result
+
+    def scan(self) -> tuple[list[tuple[str, int]], list[str], bool]:
+        listing = self.inventory()
+        return listing.files, listing.folders, listing.more_files or listing.more_folders
 
     def list_files(self) -> tuple[list[tuple[str, int]], bool]:
         files, _folders, truncated = self.scan()
         return files, truncated
 
-    def search(self, query, case_sensitive: bool = False) -> tuple[list[str], bool]:
-        """Lines and file names that contain ``query`` as plain text, and whether the search stopped early.
-        Files that cannot be read as text (binary, too large, linked) are passed over."""
-        if not isinstance(query, str) or not query.strip(): raise WorkspaceError("Give the 'query' to search for.")
-        fold = (lambda text: text) if case_sensitive is True else str.casefold
-        needle, found, read = fold(query), [], 0
-        files, truncated = self.list_files()
-        for relative, size in files:
-            if needle in fold(relative): found.append(f"{relative} (file name)")
-            if size <= (document_formats.MAX_BYTES if document_formats.supported(relative) else MAX_READ_BYTES):
-                read += size
-                if read > MAX_SEARCH_BYTES: return found[:MAX_SEARCH_MATCHES], True
-                try: text = self.read(relative)
-                except WorkspaceError: continue
-                for number, line in enumerate(text.split("\n"), 1):
-                    at = fold(line).find(needle)
-                    if at < 0: continue
-                    start = max(0, at - 80)
-                    found.append(f"{relative}:{number}: {'\u2026' if start else ''}{line[start:start + 200].rstrip()}")
-                    if len(found) > MAX_SEARCH_MATCHES: break
-            if len(found) > MAX_SEARCH_MATCHES: return found[:MAX_SEARCH_MATCHES], True
-        return found, truncated
-
-    def read(self, relative, *, csv_sheet=None) -> str:
+    def read(self, relative, *, csv_sheet=None, page=None, slide=None, sheet=None) -> str:
         path, shown = self._locate(relative)
+        for selection, suffix in ((page, ".pdf"), (slide, ".pptx"), (sheet, ".xlsx")):
+            if selection is not None and path.suffix.lower() != suffix:
+                raise WorkspaceError(f"That document selector requires a {suffix} file.")
         if document_formats.supported(shown):
             data = self._read_bytes(path, shown, binary=True, limit=document_formats.MAX_BYTES)
-            try: return document_formats.extract(shown, data, csv_sheet=csv_sheet)
+            try: return document_formats.extract(shown, data, csv_sheet=csv_sheet, page=page, slide=slide, sheet=sheet)
             except ValueError as error: raise WorkspaceError(f"Cannot read '{shown}': {error}") from error
         return self._read_bytes(path, shown).decode("utf-8-sig").replace("\r\n", "\n")
 
@@ -513,22 +535,59 @@ class Workspace:
         return Change("create", shown, None, data, preview=content)
 
     def plan_edit(self, relative, old_text, new_text) -> Change:
-        if not isinstance(old_text, str) or not isinstance(new_text, str) or not old_text:
-            raise WorkspaceError("Give 'old_text' (copied exactly from the file) and 'new_text'.")
+        return self.plan_edits(relative, [{"old_text": old_text, "new_text": new_text}])
+
+    def plan_edits(self, relative, edits) -> Change:
+        """Resolve every substitution against the same snapshot, then commit as a single file."""
+        if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDITS:
+            raise WorkspaceError(f"Give 'edits' as a list of 1 to {MAX_EDITS} replacements.")
         path, shown = self._locate(relative)
         if document_formats.supported(shown):
             raise WorkspaceError("Use create_document to save a revised copy under a new name.")
         before = self._read_bytes(path, shown)
         text = before.decode("utf-8-sig")
+        plain = text.replace("\r\n", "\n")
+        spans = []
+        for i, pair in enumerate(edits, 1):
+            if (not isinstance(pair, dict) or set(pair) != {"old_text", "new_text"}
+                    or not all(isinstance(v, str) for v in pair.values()) or not pair["old_text"]):
+                raise WorkspaceError(f"Edit {i}: give nonempty 'old_text' and a string 'new_text'.")
+            old, new = (pair[k].replace("\r\n", "\n") for k in ("old_text", "new_text"))
+            start = plain.find(old)
+            if start < 0:
+                raise WorkspaceError(f"Edit {i}: 'old_text' was not found in '{shown}'. Copy it from the original file.")
+            if plain.find(old, start + 1) >= 0:
+                count = plain.count(old)
+                times = f"{count} times" if count > 1 else "in overlapping positions"
+                raise WorkspaceError(f"Edit {i}: 'old_text' appears {times} in '{shown}'. Include more surrounding text.")
+            if old == new: raise WorkspaceError(f"Edit {i}: 'new_text' is the same as 'old_text', so nothing would change.")
+            spans.append((start, start + len(old), i, old, new))
+        spans.sort()
+        pieces, cursor = [], 0
+        if "\r\n" in text:
+            offsets = iter(re.finditer("\r\n", text))
+            following = next(offsets, None)
+            skipped = 0
+
+            def original(pos):
+                nonlocal following, skipped
+                while following and following.start() < pos + skipped:
+                    skipped += 1
+                    following = next(offsets, None)
+                return pos + skipped
+        else:
+            def original(pos): return pos
+
         newline = "\r\n" if "\r\n" in text else "\n"
-        plain, old, new = (value.replace("\r\n", "\n") for value in (text, old_text, new_text))
-        count = plain.count(old)
-        if count == 0: raise WorkspaceError(f"'old_text' was not found in '{shown}'. Read the file and copy the text exactly.")
-        if count > 1: raise WorkspaceError(f"'old_text' appears {count} times in '{shown}'. Include more surrounding lines so it appears once.")
-        if old == new: raise WorkspaceError("'new_text' is the same as 'old_text'; nothing would change.")
-        after = self._encode(plain.replace(old, new, 1).replace("\n", newline))
+        for start, end, i, old, new in spans:
+            if start < cursor: raise WorkspaceError(f"Edit {i} overlaps another edit. Combine those changes into one.")
+            pieces.extend((text[original(cursor):original(start)], new.replace("\n", newline)))
+            cursor = end
+        pieces.append(text[original(cursor):])
+        after = self._encode("".join(pieces))
         if before.startswith(b"\xef\xbb\xbf"): after = b"\xef\xbb\xbf" + after
-        return Change("edit", shown, before, after)
+        if after == before: raise WorkspaceError("The replacements cancel each other out.")
+        return Change("edit", shown, before, after, edits=tuple((old, new) for _, _, _, old, new in spans))
 
     def plan_folder(self, relative) -> Change:
         path, shown = self._locate(relative)
@@ -549,7 +608,8 @@ class Workspace:
         # "Notes.md" to "notes.md" finds itself already there on Windows and macOS; that is a rename, not an overwrite.
         same = shown.casefold() == new_shown.casefold() and target.exists() and os.path.samefile(source, target)
         if os.path.lexists(target) and not same: raise WorkspaceError(f"'{new_shown}' already exists. Choose another name.")
-        return Change("rename", shown, None, b"", new_shown)
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return Change("rename", shown, None, b"", new_shown, source_stamp=stamp)
 
     def apply(self, change: Change) -> None:
         """Make an approved change. Everything is checked again: time has passed since it was planned."""
@@ -560,7 +620,9 @@ class Workspace:
                 path.mkdir(parents=True)
                 return
             if change.kind == "rename":
-                self.plan_rename(change.path, change.new_path)          # still a file, and nothing has taken the new name
+                current = self.plan_rename(change.path, change.new_path)
+                if current.source_stamp != change.source_stamp:
+                    raise WorkspaceError(f"'{shown}' changed while the rename was waiting, so it was left alone.")
                 target = self._locate(change.new_path)[0]
                 target.parent.mkdir(parents=True, exist_ok=True)
                 self._locate(change.new_path)

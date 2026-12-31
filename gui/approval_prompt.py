@@ -98,9 +98,10 @@ class ApprovalPrompt(ModalOverlay):
         row.addWidget(self.stop_button); row.addStretch(1); row.addWidget(self.decline_button); row.addWidget(self.approve_button)
         box.addLayout(row)
 
-    def ask(self, change: Change | Command, *, chat_title: str, folder: str, temporary: bool):
+    def ask(self, change: Change | Command, *, chat_title: str, folder: str, temporary: bool, review: str = ""):
         command = change.kind == "command"
         self._command = change if command else None
+        self._review = review
         self.approved_command = None
         self.reviewed = self._scripts = ()
         self.script.hide()
@@ -116,7 +117,7 @@ class ApprovalPrompt(ModalOverlay):
             options = change.options
             self.title.setText("Run this terminal command?")
             self.summary.setTextFormat(Qt.TextFormat.RichText)
-            self.summary.setText(f"<b>What it does</b> · {escape(change.action)}<br>"
+            self._command_summary = (f"<b>What it does</b> · {escape(change.action)}<br>"
                                  f"<b>Why the model needs it</b> · {escape(change.reason)}<br><br>"
                                  f"<b>Chat</b> · {escape(chat_title)}<br><b>Working directory</b> · {escape(str(change.root))}<br>"
                                  f"{options.shell} &nbsp;·&nbsp; {options.timeout} s &nbsp;·&nbsp; {options.output:,} characters")
@@ -125,6 +126,7 @@ class ApprovalPrompt(ModalOverlay):
         else:
             self.summary.setTextFormat(Qt.TextFormat.PlainText)
             self._describe_file(change, chat_title, folder, temporary)
+            if review: self.summary.setText(f"Auto Review · {review}\n\n{self.summary.text()}")
         self.highlighter.active = change.kind == "edit"
         self.preview.setPlainText(change_preview(change))
         self._check_text()
@@ -136,6 +138,11 @@ class ApprovalPrompt(ModalOverlay):
         self.invalid.hide()
         if not self._command: return
         text = self.preview.toPlainText()
+        note = ""
+        if self._review:
+            advice = self._review if text == self._command.command else "The edited command has not been reviewed."
+            note = f"<b>Auto Review</b> · {escape(advice)}<br><br>"
+        self.summary.setText(note + self._command_summary)
         self.command_label.setText("Edited command · Explanation above is for the original" if text != self._command.command
                                    else "Command · Editable")
         self.view_button.hide()
@@ -208,6 +215,9 @@ class ApprovalPrompt(ModalOverlay):
                           "folder": ("Create this folder?", f"create the folder {change.path}"),
                           "rename": ("Rename this file?", f"rename {change.path} to {change.new_path}")}[change.kind]
         if change.preview is not None: heading = "Create this document?"
+        if len(change.edits) > 1:
+            heading = f"Apply {len(change.edits)} edits together?"
+            wants = f"edit {change.path}. All replacements apply together."
         self.title.setText(heading)
         self.summary.setText(f"The model in \u201c{chat_title}\u201d wants to {wants}")
         where = f"In {folder}. "

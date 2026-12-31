@@ -61,7 +61,7 @@ class VoiceMemoTests(WindowCase):
         with patch.dict(os.environ, FAKE_REQUEST_LOG=str(log)):
             self.load("audio")
         mic = w.speech.mic
-        self.assertFalse(w.mic_button.isVisible())
+        self.assertTrue(w.mic_button.isVisible())
         with patch.object(mic, "start", side_effect=mic.started.emit), patch.object(mic, "finish", side_effect=lambda: mic.recorded.emit(self.wav)):
             self.pick("Voice memo")
             self.assertTrue(w.memo_finish.isVisible())

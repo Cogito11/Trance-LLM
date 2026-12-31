@@ -173,7 +173,7 @@ class SpeechCard(QWidget):
         self.language.blockSignals(False)
         for key, check in {**self.checks, "speech_gpu": self.gpu}.items():
             check.blockSignals(True)
-            check.setChecked(preferences.get(key, key == "speech_gpu") is True)
+            check.setChecked(preferences.get(key, True) is True)
             check.blockSignals(False)
         for key, combo in self.models.items():
             engine = engine_for(preferences, key)

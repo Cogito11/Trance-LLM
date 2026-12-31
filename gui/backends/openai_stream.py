@@ -38,6 +38,8 @@ def build_payload(model: str, messages: list[dict], settings: dict) -> dict:
         template_kwargs["reasoning_effort"] = str(settings["thinking_level"])       # models with several thinking levels
     if template_kwargs:
         payload["chat_template_kwargs"] = template_kwargs
+    if settings.get("response_format"):
+        payload["response_format"] = settings["response_format"]
     if settings.get("tools"):
         payload["tools"] = settings["tools"]
         payload["tool_choice"] = settings.get("tool_choice") or "auto"
@@ -186,6 +188,9 @@ class ChatStream(QThread):
             if self._cancelled.is_set(): reason = "cancelled"
             elif not ended:
                 self.failed.emit("The server disconnected before finishing the reply.")
+                return
+            elif self.payload.get("response_format") and reason not in ("stop", "length", "cancelled"):
+                self.failed.emit("The server did not complete the structured response.")
                 return
             info = {"reason": "length" if reason == "length" else reason if reason == "cancelled" else "stop",
                     "generated_tokens": usage_tokens if usage_tokens is not None else tokens,

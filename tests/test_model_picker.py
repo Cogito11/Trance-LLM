@@ -306,14 +306,15 @@ class PickerAndLoadingTests(WindowCase):
         self.assertGreater(y(w.model_button), y(w.chat_title) + 300)                             # down by the message box, not up in the heading row
         self.assertLess(abs(y(w.model_button) - y(w.think_button)), 20)                          # in the same row as the Think button
 
-    def test_the_model_button_sits_just_left_of_send_and_matches_its_height(self):
+    def test_the_model_button_sits_before_the_microphone_and_send_and_matches_send_height(self):
         w = self.window(); w.resize(1400, 800); self.app.processEvents()
-        header = w.pages.currentWidget().layout().itemAt(0).layout()
         self.assertTrue(w.composer_panel.isAncestorOf(w.model_button)); self.assertFalse(w.model_button.parent() is w.chat_title.parent())
         left = lambda widget: widget.mapTo(w, widget.rect().topLeft()).x()
         for path in (None, self.trance[1]["path"], self.gguf[0]["path"]):
             w.engine.loaded_model = path; w._active_model_changed(); self.app.processEvents()
-            self.assertEqual(left(w.send_button) - (left(w.model_button) + w.model_button.width()), 10, "right beside Send")
+            self.assertTrue(w.mic_button.isVisibleTo(w))
+            for a, b in ((w.model_button, w.mic_button), (w.mic_button, w.send_button)):
+                self.assertEqual(left(b) - (left(a) + a.width()), 10)
             self.assertEqual(w.model_button.height(), w.send_button.height())
             centre = lambda widget: widget.mapTo(w, widget.rect().center()).y()
             self.assertLessEqual(abs(centre(w.model_button) - centre(w.send_button)), 1)
@@ -475,9 +476,17 @@ class PickerAndLoadingTests(WindowCase):
         from PySide6.QtWidgets import QScrollBar
         sideways = [b.maximum() for b in w.findChildren(QScrollBar) if b.isVisible() and b.orientation() == Qt.Orientation.Horizontal and b.parent().parent().objectName() == "pageScroll"]
         self.assertEqual(sideways, [], "the page itself does not overflow sideways: the footer fits")
-        left = lambda widget: widget.mapTo(w, widget.rect().topLeft()).x()
-        for a, b in ((w.think_button, w.context_label), (w.context_label, w.model_button), (w.model_button, w.send_button)):
-            self.assertLessEqual(left(a) + a.width(), left(b), "the footer's controls do not overlap")
+        # The model, microphone and send controls wrap together on narrow windows.
+        controls = (w.attach_button, w.think_button, w.voice_button, w.context_label,
+                    w.model_button, w.mic_button, w.send_button)
+        bounds = []
+        for button in controls:
+            if not button.isVisibleTo(w): continue
+            rect = button.rect().translated(button.mapTo(w.composer_panel, QPoint()))
+            self.assertTrue(w.composer_panel.rect().contains(rect), f"Control outside the composer: {rect}")
+            for previous in bounds:
+                self.assertFalse(rect.intersects(previous), f"Overlapping controls: {previous} and {rect}")
+            bounds.append(rect)
 
 
 class WithFakeProcessesTests(WindowCase):

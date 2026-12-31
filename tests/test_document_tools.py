@@ -46,11 +46,26 @@ class DocumentToolTests(unittest.TestCase):
                 self.assertEqual(attachment["text"], read.result)
                 self.assertEqual(self.tool("create_document", path=path, content="new").status, "error")
                 self.assertEqual(self.tool("edit_file", path=path, old_text="Title", new_text="new").status, "error")
-        matches = self.tool("search_files", query="café").result
+        matches = self.tool("search", query="café").result
         for path, *_ in cases: self.assertIn(path, matches)
         with ZipFile(self.ws.root / "table.xlsx") as archive:
             self.assertNotIn(b"<f>", archive.read("xl/worksheets/sheet1.xml"))
             self.assertIn(b"=2+2", archive.read("xl/sharedStrings.xml"))
+
+    def test_targeted_document_reads(self):
+        for path, body, selector, target in (
+            ("deck.pptx", "Intro\nFirst\n---\nResults\nLast", {"slide":2}, "Last"),
+            ("book.xlsx", "Product,Price\nBeans,12", {"sheet":"Data"}, "Beans"),
+            ("guide.pdf", "Hello world", {"page":1}, "Hello"),
+        ):
+            self.ws.apply(self.ws.plan_document(path, body))
+            result = self.tool("read_file", path=path, **selector)
+            self.assertEqual(result.status, "ok", result.result)
+            self.assertIn(target, result.result)
+            self.assertNotIn("First", result.result)
+            invalid = {key:"Missing" if key == "sheet" else 200 for key in selector}
+            self.assertEqual(self.tool("read_file", path=path, **invalid).status, "error")
+        self.assertEqual(self.tool("read_file", path="deck.pptx", page=1).status, "error")
 
     def test_excel_analysis_respects_read_permissions_and_sheet_selection(self):
         self.ws.apply(self.ws.plan_document("data.xlsx", "Item,Cost\nTea,10\nCoffee,12"))

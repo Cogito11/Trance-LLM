@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QFileDialog
 from . import capabilities
 from .speech_packages import engine_for, model_key
 from .load_options import LoadOptions
-from .model_catalog import scan_templates, thinking_info
+from .model_catalog import scan_templates, template_info
 from .backends.llama_server import NO_RUNTIME
 from .backends.router import backend_kind
 from .gguf import default_context, default_model_folders, read_chat_template, read_gguf_info
@@ -31,7 +31,7 @@ class ModelManagementMixin:
         saved = self._model_sampling.get(key, {}).get("context")
         if isinstance(saved, int) and saved > 0 and (not native or saved <= native): return saved
         cached = self._think_cache.get(key)
-        thinking = bool(cached and cached[1]) if estimate else self._thinking_info(key)[0]
+        thinking = bool(cached and cached.thinking) if estimate else self._thinking_info(key)[0]
         return default_context(native, thinking)
 
     def _load_options(self, info):
@@ -532,9 +532,9 @@ class ModelManagementMixin:
         try: stamp = Path(model).stat().st_mtime
         except OSError: return False, (), False
         cached = self._think_cache.get(model)
-        if cached is None or cached[0] != stamp:
-            cached = self._think_cache[model] = (stamp, *thinking_info(model, read_chat_template))
-        return cached[1:]
+        if cached is None or cached.stamp != stamp:
+            cached = self._think_cache[model] = template_info(model, stamp, read_chat_template)
+        return cached.thinking, cached.levels, cached.can_off
 
     def _chosen_thinking_level(self, levels, can_off):
         """The level to use with a model that has these levels: the one picked on the button, or the remembered one."""

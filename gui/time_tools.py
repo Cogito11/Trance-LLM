@@ -1,4 +1,4 @@
-"""Validate model requests and keep clocks in memory for one TranceLLM session."""
+"""Validate model requests and compute future local calendar occurrences."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,13 +11,40 @@ from .activity import elapsed_text
 from .utilities import ToolError
 
 TOOLS = {
-    "set_timer": ("Timer", "Count down and alert you when time is up"),
-    "set_alarm": ("Alarm", "Alert you at a specific local time or date"),
-    "stopwatch": ("Stopwatch", "Measure elapsed time, pause, resume or reset"),
-    "schedule_follow_up": ("Scheduled follow-up", "Ask before scheduling a new reply in this chat"),
-    "manage_timers": ("Manage timers", "List, adjust or cancel this chat’s clocks"),
+    "set_timer": ("Timer", "Show you a reminder after a countdown"),
+    "set_alarm": ("Alarm", "Show you a reminder at a local date and time"),
+    "stopwatch": ("Stopwatch", "Measure elapsed time until you pause or stop it"),
+    "schedule_task": ("Schedule task", "Run an approved prompt once or on a schedule"),
+    "manage_timers": ("Manage timers", "List or cancel this chat’s clocks and extend or shorten reminders"),
 }
 MAX_CLOCKS = 32
+REPEATS = ("once", "daily", "weekdays", "weekly", "custom")
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def weekdays(repeat, names, first):
+    if repeat not in REPEATS: raise ToolError("Choose once, daily, weekdays, weekly or custom.")
+    if repeat == "once": return ()
+    if repeat == "daily": return tuple(range(7))
+    if repeat == "weekdays": return tuple(range(5))
+    if repeat == "weekly": return (datetime.fromtimestamp(first).weekday(),)
+    if not isinstance(names, list) or not names or not all(d in DAYS for d in names):
+        raise ToolError("For custom repeats, supply days such as Mon, Wed, Fri.")
+    return tuple(i for i, day in enumerate(DAYS) if day in names)
+
+
+def next_date(first, days, after):
+    """Preserve local wall time across daylight savings and skip missed dates in one step."""
+    if not days: return None
+    start = datetime.fromtimestamp(first)
+    day = max(start.date(), datetime.fromtimestamp(after).date())
+    for i in range(15):
+        candidate = datetime.combine(day + timedelta(days=i), start.time())
+        if candidate.weekday() not in days: continue
+        stamp = candidate.timestamp()
+        if stamp > after and datetime.fromtimestamp(stamp) == candidate: return stamp
+    raise ToolError("Cannot resolve the next local date.")
+
 
 
 def _seconds(args, *, signed=False):
@@ -28,19 +55,26 @@ def _seconds(args, *, signed=False):
 
 
 def _alarm(value, now):
-    if not isinstance(value, str): raise ToolError("Give a local time HH:MM or an ISO date and time.")
+    invalid = "Give a local time HH:MM, today or tomorrow HH:MM, or an ISO date and time."
+    if not isinstance(value, str): raise ToolError(invalid)
+    value = value.strip()
     try:
         if ":" not in value: raise ValueError
         if len(value) >= 16 and value[4] == "-":
             target = datetime.fromisoformat(value)
         else:
-            target = datetime.combine(datetime.fromtimestamp(now).date(), clock_time.fromisoformat(value))
-            if target.timestamp() <= now: target += timedelta(days=1)
+            day, _, hour = value.lower().partition(" ")
+            explicit = day in ("today", "tomorrow")
+            clock = clock_time.fromisoformat(hour.strip() if explicit else value)
+            if clock.tzinfo is not None: raise ValueError
+            target = datetime.combine(datetime.fromtimestamp(now).date(), clock)
+            if day == "tomorrow" or (not explicit and target.timestamp() <= now):
+                target += timedelta(days=1)
         stamp = target.timestamp()
         if datetime.fromtimestamp(stamp, target.tzinfo) != target:
             raise ValueError
     except (ValueError, OSError, OverflowError):
-        raise ToolError("Give a local time HH:MM or an ISO date and time.") from None
+        raise ToolError(invalid) from None
     if stamp <= now: raise ToolError("That date and time has already passed.")
     return stamp
 
@@ -62,10 +96,15 @@ class Request:
     at: float = 0
     identifier: int = 0
     prompt: str = ""
+    repeat: str = "once"
+    days: tuple = ()
+
+    def frequency(self):
+        return ", ".join(DAYS[i] for i in self.days) if self.repeat == "custom" else self.repeat.capitalize()
 
     def when(self):
-        if self.at: return datetime.fromtimestamp(self.at).strftime("on %Y-%m-%d at %H:%M:%S")
-        return "in " + elapsed_text(self.seconds)
+        if self.at: return datetime.fromtimestamp(self.at).astimezone().strftime("%a, %b %d, %Y at %H:%M:%S %Z")
+        return elapsed_text(self.seconds) + " after approval"
 
 
 def request(tool, args):
@@ -78,14 +117,25 @@ def request(tool, args):
         identifier = args.get("id")
         if type(identifier) is not int or identifier < 1: raise ToolError("Provide the clock’s numeric id.")
         return Request(tool, action, label, _seconds(args, signed=True) if action == "adjust" else 0, identifier=identifier)
-    prompt = ""
-    if tool == "schedule_follow_up":
-        prompt = _text(args, "prompt", 500)
-        if not prompt: raise ToolError("Specify the follow-up prompt.")
+    if tool == "schedule_task":
+        prompt = args.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
+            raise ToolError("Specify the task prompt, up to 4,000 characters.")
         if ("at" in args) == ("seconds" in args): raise ToolError("Provide either seconds or at.")
-    if tool == "set_alarm" or (tool == "schedule_follow_up" and "at" in args):
-        return Request(tool, "start", label, at=_alarm(args.get("at"), time.time()), prompt=prompt)
-    return Request(tool, "start", label, seconds=_seconds(args), prompt=prompt)
+        repeat = args.get("repeat", "once")
+        if "seconds" in args:
+            if repeat != "once": raise ToolError("Repeating tasks require a local start time in at.")
+            return Request(tool, "start", label, seconds=_seconds(args), prompt=prompt.strip())
+        now = time.time()
+        first = _alarm(args.get("at"), now)
+        days = weekdays(repeat, args.get("days"), first)
+        if days:
+            if datetime.fromtimestamp(first).year >= 9999: raise ToolError("Choose an earlier start date.")
+            first = next_date(first, days, now)
+        return Request(tool, "start", label, at=first, prompt=prompt.strip(), repeat=repeat, days=days)
+    if tool == "set_alarm":
+        return Request(tool, "start", label, at=_alarm(args.get("at"), time.time()))
+    return Request(tool, "start", label, seconds=_seconds(args))
 
 
 def duration(seconds):
@@ -106,6 +156,9 @@ class Clock:
     model: str = ""
     tools: frozenset = frozenset()
     notice: str = ""
+    paused: bool = False
+    temporary: bool = False
+    last_run: str = ""
 
     @property
     def stopwatch(self):
@@ -118,6 +171,7 @@ class Clock:
 
     def status(self):
         if self.notice: return self.notice
+        if self.paused: return "Paused"
         if self.stopwatch:
             return duration(int(self.seconds())) + (" paused" if self.started is None else " elapsed")
         return duration(self.seconds()) + " remaining · " + datetime.fromtimestamp(self.deadline).strftime("%b %d, %H:%M:%S")
@@ -139,9 +193,21 @@ class Clocks:
             if len(self.items) >= MAX_CLOCKS: raise ToolError("Dismiss or cancel a clock before adding another.")
             if req.at and req.at <= time.time(): raise ToolError("That time passed before the schedule was approved.")
             item = Clock(next(self._ids), chat["id"], chat.get("title", ""), req,
-                         req.at or time.time() + req.seconds, time.monotonic(), model=model, tools=frozenset(tools))
+                         req.at or time.time() + req.seconds, time.monotonic(), model=model, tools=frozenset(tools), temporary=bool(chat.get("temporary")))
             self.items[item.id] = item
-            return f"Started {req.label}", item.describe() + ". Closing TranceLLM cancels this clock."
+            if req.prompt:
+                title = "Task scheduled"
+                action = f"Reply in this chat · {req.frequency()}."
+            elif item.stopwatch:
+                title = "Stopwatch started"
+                action = "Read on request. No automatic alert."
+            else:
+                title = "Alarm set" if req.tool == "set_alarm" else "Timer set"
+                action = "The user will see a popup. No automatic reply."
+            if req.label != TOOLS[req.tool][0]:
+                title += " · " + req.label
+            lifetime = "Missed runs are skipped." if req.prompt and not item.temporary else "Closing TranceLLM cancels this clock."
+            return title, f"{item.describe()}. {action} {lifetime}"
         item = owned.get(req.identifier)
         if not item or (req.tool == "stopwatch" and not item.stopwatch):
             raise ToolError("No matching clock in this chat.")

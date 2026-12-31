@@ -445,6 +445,7 @@ class ChatMediaMixin:
 
     def _audio_ready(self, payload):
         """A spoken reply arrived: keep it as a file and attach it to the reply that is being written."""
+        if self.flow.chats.active: return
         message = self._active_message() if self.operation == "chat" else None
         if message is None: return
         data = payload.get("data") or b""

@@ -124,6 +124,7 @@ class Transcript(QTextBrowser):
         super().__init__(parent)
         self._actions, self._locked = actions, False
         self._read_aloud, self._reading = False, None
+        self.task_messages = {}  # virtual rows keyed below -1, never part of conversation history
         self._guide = self._spoken_word = None
         self._word_spans = []
         self._follow_words = False
@@ -473,7 +474,7 @@ class Transcript(QTextBrowser):
             self.copy_code(unquote(url.toEncoded().data().decode("ascii", "replace")[len(COPY_SCHEME):]))
 
     def _copy_tool_field(self, path):
-        match = re.fullmatch(r"([0-9]{1,9}):([0-9]{1,9}):(arguments|result)", path)
+        match = re.fullmatch(r"([0-9]{1,9}):([0-9]{1,9}):(arguments|review|result)", path)
         if not match: return
         index, number, field = match.groups()
         message = self._message(int(index))
@@ -597,6 +598,8 @@ class Transcript(QTextBrowser):
         label = self._strip(str(record.get("label") or record.get("name") or "Tool"))
         if status == "pending" and record.get("label") and not record.get("running"):
             label = "Waiting for your answer" if record.get("name") == "ask_user" else f"Waiting for your approval: {label}"
+        if record.get("review_decision") == "approve" and status == "ok" and record.get("name") != "terminal_command":
+            label += " · Auto-approved"
         opened = bool(record.get("open"))
         arrow = "▾" if opened else "▸"
         link = (f'<a href="tool:{index}:{number}" style="color:{C["text_muted"]};text-decoration:none">{arrow} {html.escape(label)}</a>'
@@ -611,8 +614,11 @@ class Transcript(QTextBrowser):
         name = str(record.get("name") or "Tool")
         if name == "terminal_command":
             if record.get("proposed_command"): name += " · Edited by you"
-        inner = (section("arguments", "Parameters", "None", name) + tool_divider_html()
-                 + section("result", "Result", "Waiting for result…" if status == "pending" else "No result"))
+        inner = section("arguments", "Parameters", "None", name) + tool_divider_html()
+        if record.get("review"):
+            title = "Auto Review · Original command" if record.get("proposed_command") else "Auto Review"
+            inner += section("review", title, "") + tool_divider_html()
+        inner += section("result", "Result", "Waiting for result…" if status == "pending" else "No result")
         return self._outlined_step(link, self._strip(inner))
 
     @staticmethod
@@ -658,14 +664,10 @@ class Transcript(QTextBrowser):
         if steps and steps[-1]["kind"] == "content":
             end -= 1
         title = "Working…" if live else "Worked" + self._duration(message.get("work_seconds"))
-        count = len(tools)
-        summary = f"{count} tool call{'s' if count != 1 else ''}"
-        errors = sum(r.get("status") == "error" for r in tools)
-        if errors: summary += f" · {errors} failed"
         arrow = "▾" if opened else "▸"
         parts = [f'<p style="font-size:12px;margin-top:0px;margin-bottom:10px">'
                  f'<a href="work:{index}" style="color:{C["text_subtle"]};text-decoration:none">'
-                 f'<b>{arrow} {html.escape(title)}</b> &nbsp;·&nbsp; {summary}</a></p>']
+                 f'<b>{arrow} {html.escape(title)}</b></a></p>']
         if opened:
             for n in range(end):
                 step = steps[n]
@@ -770,6 +772,14 @@ class Transcript(QTextBrowser):
                               f'Show later messages ({len(messages) - stop})</a></p>')
             body = "".join(blocks)
             if self._copied: body = mark_copied(body, self._copied)
+        if self.task_messages and self._end is None:
+            for index, task in self.task_messages.items():
+                heading = html.escape(task["note"])
+                content = html.escape(self._strip(task["content"])).replace(chr(10), "<br>")
+                body += (f'<p align="right" style="color:{C["text_subtle"]};font-size:12px;margin-bottom:6px">{heading}</p>'
+                         f'<p align="right" style="color:{C["text_muted"]};line-height:150%;margin-top:0px;margin-bottom:0px">{content}</p>'
+                         f'<p style="margin-top:6px;margin-bottom:16px;font-size:20px">{FOOTER_MARK}</p>')
+                order.append(index)
         # Redraw atomically. After setHtml returns, Qt still reports the scroll range of the *previous*, half-laid-out
         # document and only corrects it during the next paint. Pinning the view to that stale range painted one frame
         # at the wrong position and a second one at the right position (a jump that grows with the length of the
@@ -790,6 +800,8 @@ class Transcript(QTextBrowser):
             markup = '<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>'
             if incremental:
                 self._replace_reply(self._places[stop - 1], markup)
+                if self.task_messages:
+                    self._find_footers(order, self._places[stop - 1])
             else:
                 self.setHtml(markup)
             self.document().idealWidth()
@@ -852,6 +864,11 @@ class Transcript(QTextBrowser):
     def _map_reading(self):
         """Index the final answer only, even when the work or thinking section is expanded."""
         def blocks():
+            for index, position in self._footers:
+                if index < -1 and self._message(index) is self._reading:
+                    block = self.document().findBlock(position).previous()
+                    yield block.position(), block.text()
+                    return
             for index, start in self._places.items():
                 if self._message(index) is not self._reading: continue
                 doc = self.document()
@@ -1260,17 +1277,19 @@ class Transcript(QTextBrowser):
                         painter.drawRoundedRect(rect, 6, 6)
                     draw_line_icon(painter, "download", rect.center(), C["text"] if hovered else C["text_muted"] if enabled else C["text_disabled"], size=15)
 
-    def _find_footers(self, order):
+    def _find_footers(self, order, start=0):
         """Remember where each footer line landed, as document positions that stay valid until the next render."""
-        self._footers = []                                    # (the pointer's hover and press survive a redraw: replies are redrawn many times a second while one streams)
+        self._footers = [(i, pos) for i, pos in self._footers if pos < start] if start else []
         if not order: return
         document, cursor = self.document(), QTextCursor(self.document())
+        cursor.setPosition(start)
         for index in order:
             cursor = document.find(FOOTER_MARK, cursor)
             if cursor.isNull(): break
             self._footers.append((index, cursor.selectionStart()))
 
     def _message(self, index: int) -> dict:
+        if index < -1: return self.task_messages.get(index, {})
         messages = getattr(self, "_last", ([],))[0]
         return messages[index] if 0 <= index < len(messages) else {}
 
@@ -1306,6 +1325,7 @@ class Transcript(QTextBrowser):
         regenerate = not yours and newest and self._follows_user(index)
         buttons = []
         for name, title in FOOTER_ACTIONS:
+            if index < -1 and name == "branch": continue
             if name == "speaker" and (not self._read_aloud or
                                       (message.get("tools") and not final_output(message).strip())): continue
             if name == "regenerate" and not regenerate: continue
@@ -1318,6 +1338,8 @@ class Transcript(QTextBrowser):
             elif name == "delete" and self._armed == index: tip = "Click again to delete this message" if yours else "Click again to delete this reply"
             elif name == "delete": tip = "Delete this message (the reply stays)" if yours else "Delete this reply (the message it answers stays)"
             elif name == "branch": tip = "Branch: copy the chat up to and including this message into a new chat"
+            if index < -1 and name == "delete":
+                tip = "Click again to cancel this task" if self._armed == index else "Cancel this scheduled task"
             if name == "regenerate" and self._generation_blocked: enabled, tip = False, f"{title} ({self._generation_blocked})"
             elif self._locked and name not in ("copy", "speaker"): enabled, tip = False, f"{title} (available when the current reply has finished)"
             buttons.append((name, tip, enabled))

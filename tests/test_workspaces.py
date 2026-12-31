@@ -12,7 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_tool_window import Case, call  # noqa: E402
 
-from gui import storage  # noqa: E402
+from gui import storage, workspace_queries  # noqa: E402
 from gui.workspace import (Workspace, WorkspaceError, create_workspace, delete_workspace, export_workspaces, folder_for,  # noqa: E402
                            folder_problem, list_workspaces)
 
@@ -88,7 +88,7 @@ class FolderTests(unittest.TestCase):
         (folder / "main.py").write_text("print(1)\n")
         ws = Workspace.at(folder)
         self.assertEqual(ws.list_files()[0], [("main.py", 9)])
-        self.assertEqual(ws.search("KEY")[0], [])
+        self.assertIn("No matches", workspace_queries.search(lambda: ws, {"query":"KEY"}, True))
         for path in (".env", ".git/config", "sub/.hidden"):
             with self.assertRaises(WorkspaceError): ws.read(path)
             with self.assertRaises(WorkspaceError): ws.plan_create(path, "x")
@@ -166,7 +166,7 @@ class PickerTests(Case):
     def test_a_folder_elsewhere_is_used_and_never_renamed_or_deleted(self):
         w = self.w
         self.make(); chat = w.current_chat
-        w.agent_tools.approval.setCurrentIndex(1)
+        w.agent_tools.approval.setCurrentIndex(2)
         with patch("gui.app.QFileDialog.getExistingDirectory", return_value=str(self.project)):
             w.agent_tools.folder_button.click(); w.workspace_prompt.folder_button.click()
         self.assertEqual(chat["workspace_path"], str(self.project))

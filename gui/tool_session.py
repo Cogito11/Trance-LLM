@@ -9,6 +9,7 @@ been written when the call was made, so the conversation can show it in place.
 """
 from __future__ import annotations
 
+from enum import IntEnum
 import json
 import uuid
 
@@ -21,6 +22,19 @@ HISTORY_CHARS = 2_000           # how much of an old result or argument later pr
 DECLINED = "The user declined this request. Do not try it again unless they ask."
 NOT_RUN = "Not run: the reply was stopped."
 SHOWN = "The picture {path} is now shown with the user's message above. Read it again if you need to see it in a later reply."
+
+
+class ApprovalMode(IntEnum):
+    ASK = 0
+    REVIEW = 1
+    ALWAYS = 2
+
+    @classmethod
+    def load(cls, preferences):
+        if "workspace_approval" not in preferences:
+            return cls.ALWAYS if preferences.get("auto_approve_files") is True else cls.ASK
+        value = preferences["workspace_approval"]
+        return next((mode for mode in cls if mode.name == value), cls.ASK)
 
 
 def new_id() -> str:
@@ -85,13 +99,13 @@ def expand_history(prompt: list[dict], replay: bool) -> list[dict]:
 
 class ToolSession:
     def __init__(self, prompt: list[dict], settings: dict, definitions: list[dict], enabled: set[str], *,
-                 limit: int = DEFAULT_LIMIT, auto_approve: bool = False, naming: bool = False):
+                 limit: int = DEFAULT_LIMIT, approval: ApprovalMode = ApprovalMode.ASK, naming: bool = False):
         self.prompt = list(prompt)
         self.question = len(self.prompt) - 1          # the message being answered: pictures the model asks for go with it
         self.pictures: dict[str, str] = {}            # workspace path -> data URL, shown for the rest of this reply
         self.settings = dict(settings)
         self.definitions, self.enabled = definitions, set(enabled)
-        self.limit, self.auto_approve = limit, auto_approve
+        self.limit, self.approval = limit, approval
         # While the chat has no name, the last message carries a note asking for one. Naming it then is not counted
         # against the limit, so a low limit still leaves the calls for what was asked.
         self.unnoted = None

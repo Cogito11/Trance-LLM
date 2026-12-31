@@ -214,7 +214,7 @@ class AttachmentWindowTests(WindowCase):
         w = self.w; self.load("plain"); self.switch("read_file", "rename_file")
         w.settings_page.attachments_card.inline.click()
         w._attach([self.text()]); self.send("look")
-        w.agent_tools.approval.setCurrentIndex(1)
+        w.agent_tools.approval.setCurrentIndex(2)
         with patch.object(w.engine, "generate"):
             w.composer.setPlainText("rename it"); w._send_chat()
             w._finished(dict(reason="stop", generated_tokens=1, elapsed_seconds=1.0, prompt_tokens=10, context_length=4096,

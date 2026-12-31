@@ -45,7 +45,7 @@ Click the round **+** beside **Think** and choose **Image** or **File** to attac
 - **Text files** work with any model that writes: plain text, Markdown, code, CSV, JSON, logs and any other file that is really text, up to 4 MB and ten per message.
 - **PDF, Word (.docx), PowerPoint (.pptx) and Excel (.xlsx)** work through the same **File** picker. TranceLLM reads their text locally while you continue typing. Each can be up to 20 MB and two million extracted characters. Wait for **Reading…** to change to a token estimate before sending. Pages, slides, sheets and cells are labeled. Pictures, layout and charts are not included. Scanned pages need OCR first. Remove any password before attaching a document.
 - **Pictures** need a vision model (see below).
-- **A copy goes into the chat's workspace**, in its `attachments/` folder, and the model is told it is there. With the workspace tools on, the model can read and rename copies, edit plain text and add files beside them, asking first unless that chat is set to Always approve. Your own files where you attached them from are never touched, and what the chat shows stays as you sent it. A temporary chat only writes them when a workspace tool is on, or when you save the chat.
+- **A copy goes into the chat's workspace**, in its `attachments/` folder, and the model is told it is there. With the workspace tools on, the model can read and rename copies, edit plain text and add files beside them, using that chat’s workspace approval setting. Your own files where you attached them from are never touched, and what the chat shows stays as you sent it. A temporary chat only writes them when a workspace tool is on, or when you save the chat.
 - **Small files also send their text straight into the model's context**, so no tool is needed. "Small" depends on the context window: one file up to about 30% of it, all files together about 40%, newest first (at the usual 8192 tokens, roughly 7,000 characters per file). Larger files are only named to the model, which opens them with **Read files**; if that is off, the status bar says the model did not see the file. To name files only and never paste them in, turn off **Settings → Add text documents directly to model context if small enough**.
 
 Files stay part of the conversation for later questions. The figure beside a waiting file is a rough estimate of the tokens it would take.
@@ -60,9 +60,9 @@ Draft audio stays in memory until you send. Sent recordings go into `Chats/media
 
 ## Dictation and Read aloud
 
-Open **More → Runtimes → Speech**. Both features start off. Enable either one and choose a runtime and a model or voice. Each feature remembers its choices separately. You can use speech with any chat model, or while no chat model is loaded.
+Open **More → Runtimes → Speech**. Both controls are shown by default. Choose a runtime and model or voice for each. Uncheck **Enable** to hide a control. Each feature remembers its choices separately. You can use speech with any chat model, or while no chat model is loaded.
 
-For dedicated speech on Linux or Windows x86-64, open **More → Runtimes → Speech**. Download the shared **Whisper / Moonshine** runtime and a dictation model, or **Piper** and a voice such as **Lessac** for reading. Select the active runtime and model below the downloads, then check **Enable**. The square on the dictation button fills as your microphone picks up sound. Both run on CPU, keep audio in memory and release resources when finished. You can also keep llama.cpp selected for either feature.
+For dedicated speech on Linux or Windows x86-64, open **More → Runtimes → Speech**. Download the shared **Whisper / Moonshine** runtime and a dictation model, or **Piper** and a voice such as **Lessac** for reading. Select the active runtime and model below the downloads. The square on the dictation button fills as your microphone picks up sound. Both run on CPU, keep audio in memory and release resources when finished. You can also keep llama.cpp selected for either feature.
 
 For live English dictation, download **Moonshine Streaming Small** from the dictation list. **Tiny** uses less memory and **Medium** may take longer to update. If you already use Whisper, the shared runtime is installed. In **Runtimes → Speech**, turn on **Dictation**, select **Moonshine Streaming** and pick the downloaded model.
 
@@ -128,8 +128,11 @@ File operations and utilities run in the background, one call at a time. **Stop*
 
 The **Workspace** file tools work in one folder, initially `Workspace/<chat>/` in your home folder, or one you choose (see below). Absolute paths, `..` and links are refused.
 
-- **List files**, **Search files** and **Read files** work without asking. Search looks through file names and the text of files. These tools read UTF-8 files up to 4 MB and the PDF and Office formats listed above. Long files are read in parts. A vision model can also use **Read files** to look at a picture in the folder again.
-- **Create folders**, **Create files**, **Edit files** and **Rename files** change the folder. Rename moves one file to a new name or subfolder; it does not rename folders. Nothing replaces an existing file. The model can write up to 256 KB of text at once. A chat's folder can grow to 200 files and 100 folders.
+- **List files** can focus on a subfolder, depth or file extensions. Large listings include instructions for getting the next page.
+- **Search** combines filename and content search with searches of supplied text. Ask for a phrase in a file, a folder and its subfolders, or the entire workspace. The model can count occurrences, match case, filter by extension and continue from the last result. Search can see filenames and matching excerpts even when **Read files** is off. To include up to three surrounding lines from files, enable **Read files**.
+- **Read files** can request a line range, continue inside a long line, or pick a PDF page, a PowerPoint slide or an Excel worksheet. Line and column numbers start at one. Text files must be UTF-8 and at most 4 MB. A vision model can also use this tool to view an image.
+- **Edit files** supports up to 32 replacements in one text file per call. Each original passage must be unique. Replacements cannot overlap. You can review the combined changes together. If a passage is missing, another edit conflicts or the file changes while approval is pending, the entire batch is skipped.
+- **Create folders**, **Create files** and **Rename files** work inside the workspace. Creating a file also creates missing parent folders. Rename moves one file to a new name or subfolder. Neither action overwrites an existing file. The model can write up to 256 KB of text at once. A chat's folder can grow to 200 files and 100 folders.
 - **Create documents** saves a new PDF, Word document, slide deck or Excel workbook. Ask for headings and bullets, slides with a title and short points, or a table with a header row. Approval shows the proposed text. To revise a document, enable **Read files** and ask for a new copy. Existing documents keep their original formatting and contents.
 
 ### Terminal commands
@@ -148,22 +151,25 @@ These checks only recognize common patterns. A program can still access files, u
 
 Commands stop after 30 seconds or 16,000 characters of output by default. Change these limits to 1–300 seconds and 1,000–64,000 characters in **Terminal settings**. **Stop** cancels a running command. Changes already made can persist.
 
-### File approvals
+### Workspace approvals
 
-Set the **File changes** default under **More → Tools**. Override it for this chat in the sidebar.
+Set the **Workspace approval** default under **More → Tools**. For this chat, use the selector just below **Workspace folder** at the top of the Tools sidebar.
 
 - **Always ask for approval** (the choice for every chat at first) shows you the whole new file, the lines an edit removes and adds, or the old and new name. Choose **Approve**, **Decline** (also Escape) or **Stop reply**. An edit is refused if the file changed while you were deciding.
+- **Auto Review** asks the loaded model to check each proposed change in a fresh context. It receives the current request, clarifications you gave during this turn and the proposed operation. It has no tools. It can approve a change, ask you to decide or reject it. A rejection leaves the file untouched and tells the original model why. Another proposal for that path during the same turn requires your decision. If a review fails or the input is too large, you decide.
 - **Always approve** makes each change as soon as the model asks. It applies from your next message; switching back to asking applies at once. When you close the app, each chat returns to the saved default.
 
-There is **no undo** for text edits. Copy anything you cannot lose, especially before choosing Always approve. Editing a file in `attachments/` changes the workspace copy, not the file you attached.
+Expand a tool under **Worked** to see the review and its reason. Reviews require an additional generation and do not use your tool or consultation limits. **Consult model** can stay off. For a terminal command, the reviewer considers the command, its stated effect and its purpose. You still choose **Run once**. Editing the command invalidates the recommendation.
+
+The same model can repeat its mistakes. There is **no undo** for text edits. Copy anything you cannot lose before allowing automatic changes. Editing a file in `attachments/` changes the workspace copy, not the file you attached.
 
 ### Choosing a chat's workspace
 
-The button under **Workspace folder** names the folder the chat works in. Click it to:
+The **Workspace folder** button at the top of Tools, below the shared tool call limit, names the folder this chat works in. Click it to:
 
 - **Pick an existing workspace**, for example to carry on with the files of a chat you deleted. Two chats can share one.
 - **Create a new workspace** with a name of your own.
-- **Choose a folder** anywhere on your computer, such as a project. Hidden files and folders (names starting with a dot, like `.git` or `.env`) are excluded from file tools, `node_modules`, `venv` and `__pycache__` are left out of listings and searches, and listings stop at 2,000 files. Your home folder itself, whole drives, system folders, hidden folders and the app's own folders cannot be chosen. Remember that the model can then read your files there, and change them with your approval.
+- **Choose a folder** anywhere on your computer, such as a project. Hidden files and folders (names starting with a dot, like `.git` or `.env`) are excluded from file tools, `node_modules`, `venv` and `__pycache__` are left out of listings and searches, and file scans cover up to 2,000 files per batch. Your home folder itself, whole drives, system folders, hidden folders and the app's own folders cannot be chosen. Remember that the model can then read your files there, and change them with your approval.
 - **Open folder** to see the files. You can put your own there for the model to read.
 
 Switching moves no files, and the chat goes back to asking before every change. You cannot switch while a reply is being written.
@@ -172,21 +178,38 @@ Switching moves no files, and the chat goes back to asking before every change. 
 
 Branching or duplicating a chat gives the copy its own copy of the files, except that a workspace you picked or a folder you chose stays shared. Deleting a chat whose workspace has files asks whether to keep them or delete them too; a workspace another chat uses is kept, and a folder you chose elsewhere is never deleted. **Settings → Workspaces → View and manage** lists every folder in `Workspace/`, with the chats using it, and can open, export (as a zip) or delete them. A temporary chat's files stay on disk after the chat is gone.
 
-### Time & scheduling
+### Chats & models
 
-Enable individual clocks in **Tools → Time & scheduling**. They start off. All clocks live only in the open app. Closing TranceLLM cancels them, including queued follow-ups. Deleting a chat or discarding a temporary chat removes its clocks. Reopening a chat never recreates a clock from past messages.
+Enable each action in **Tools → Chats & models**. The model can use **List chats** to see the titles and IDs of all saved chats. **Get response from chat** reads the latest assistant answer in another chat, or a particular answer by request ID. These read actions run without further confirmation when enabled. **Rename chat** still affects only the current conversation.
 
-- **Timer** starts a countdown, for example “Remind me to check the oven in 5 minutes.”
-- **Alarm** uses the next occurrence of a local time or a specific date and time. Timers and alarms alert you in the app and request a system beep.
-- **Stopwatch** measures elapsed time. You can ask the model to read, pause, resume, reset or stop it.
-- **Manage timers** lets the model list or cancel this chat’s clocks and adjust active timers and alarms.
-- **Scheduled follow-up** asks you to review the prompt and time. Choose **Schedule once** or **Decline**. Approval allows one text reply in the original chat, using the original model and only read-only tools that remain enabled. The app can reload the model when none is loaded. If a different model is loaded, eject it or switch back. A busy engine finishes its current task first. Disabling this tool cancels queued replies.
+- **Create chat** starts a separate saved conversation. Try “Start a packing list in a new chat using my travel dates.”
+- **Send message to chat** adds a prompt and its answer to an existing conversation. That model sees its own text history and the approved prompt.
+- **List models** returns up to ten local chat models per call. Each entry gives an ID, name, format, loaded state, capability hints, maximum context and estimated memory for the configured context. Parameter counts and quantization appear when known. Tool and thinking hints come from the chat template. Dedicated speech models stay out of this list. Use the ID to choose between files with identical names.
+- **Consult model** asks for a fresh answer using only the supplied prompt and optional role. Try “Consult the current model as a code reviewer and ask it to check this function.” The loaded model handles the request automatically, including when it is the only model installed. Choosing another model requires your approval. Expand the consultation under **Worked** to inspect its input and result. Each consultation counts toward the turn limit and you can run up to three per turn.
 
-Click the timer indicator in the status bar or **View active timers** in the sidebar to check all chats, pause a stopwatch, extend a countdown or cancel a schedule. The system must be awake to alert you on time.
+New chats and messages to existing chats always ask for approval. Consultations and delegated replies run one turn without tools or further delegation. TranceLLM loads one model at a time and switches back to continue the original reply. For a new or existing chat, `return_response` defaults to true. When false, the caller gets only the chat and request IDs with a completion receipt. The destination still keeps the answer.
+
+### Timers and tasks
+
+Enable individual clocks in **Tools → Timers & tasks**. They start off.
+
+- **Timer** — “Remind me to check the oven in 5 minutes.” This starts a countdown.
+- **Alarm** — “Remind me to leave tomorrow at 8 am.” Specify a date, today or tomorrow. A local time alone means the next occurrence.
+- **Stopwatch** — “Time my practice session.” Ask for elapsed time, pause, resume, reset or stop it.
+- **Manage timers** — “Add two minutes to the oven timer.” The model can list and cancel clocks in this chat and adjust timers and alarms.
+- **Schedule task** — “Quiz me on our notes every Monday and Friday at 8 am.” Review the exact prompt, model, tools, local time and repeat rule. Approve once for the whole series or decline.
+
+Timers and alarms request a system beep and show a popup. Choose **Snooze 5 minutes** or **Dismiss**. They never call the model. Closing the app cancels timers, alarms and stopwatches.
+
+A scheduled task appears in gray below the conversation until it runs. Copy it, listen to it, edit its prompt or schedule, or double-click Delete to cancel it. A pending prompt stays out of the model’s context. Use the timer indicator or **View timers & schedules** to manage tasks across chats, pause, resume or skip the next occurrence. Choose once, daily, weekdays, weekly or a custom selection of weekdays.
+
+The task runs in the original chat with the original model. It can use only approved read-only tools that are still enabled. It cannot access the internet, change files or schedule further tasks. A busy engine finishes first. If another model is loaded, switch back or eject it. The status bar links to a completed task in another chat.
+
+Approved tasks in saved chats survive restarts in `Settings/tasks.json`. Nothing runs while TranceLLM is closed. Missed one-time tasks expire and recurring tasks move to the next future date. Disabling **Schedule task** cancels that chat’s pending tasks. Deleting a chat or discarding a temporary chat removes its clocks.
 
 ### Utilities and activity
 
-**Utilities** are exact and offline: **Calculator**, **Unit converter** (volumes are US measures), **Date arithmetic**, **Random numbers**, **Word and character counter**, **JSON formatter**, **Text search** and **CSV and Excel analysis**. The last four work on text the model passes to them, and also on workspace files while **Read files** is on. For an Excel workbook, ask for a sheet by name or use the first sheet. Analysis uses saved values and does not recalculate formulas.
+**Utilities** run offline. They include **Calculator**, **Unit converter** (volumes are US measures), **Date arithmetic**, **Random numbers**, **Word and character counter**, **JSON formatter** and **CSV and Excel analysis**. The last three work on text the model passes to them, and also on workspace files while **Read files** is on. For an Excel workbook, ask for a sheet by name or use the first sheet. Analysis uses saved values and does not recalculate formulas.
 
 **Ask a question** lets the model pause and offer two to four choices above the message box. The first choice is the model's recommendation. Select one or type your own answer, then press **Answer**. Your regular draft stays separate. **Decline** tells the model to continue without an answer. **Stop** ends the reply. Submitted answers are stored with the tool call in saved chats. File approval settings never answer questions for you.
 
@@ -194,7 +217,7 @@ Click the timer indicator in the status bar or **View active timers** in the sid
 
 Renaming a chat, whether you do it or the model does, also renames its own workspace folder (not one you picked or chose, or one another chat shares). The letters and numbers at the end, which identify the chat, stay the same. If the folder cannot be renamed (because it is open in another program, say), the chat takes the new name and the folder keeps the old one.
 
-When a reply uses tools, **Working…** shows the steps in order. While the model thinks, the current collapsed thinking step previews its last three lines. The preview disappears when the next step or the answer begins. Click a step to inspect a thought, an intermediate response, or a tool call. Expanded tool calls show **Parameters** and **Result**. Each **Copy** button copies the full original text, even when the preview is shortened or JSON is formatted for readability. The group folds into **Worked for …** when the reply ends. The final answer stays visible. The timer excludes time waiting for your answers or file approvals and stops when the final answer begins. Older chats keep their thoughts together if the original order was never recorded. **Stop** ends the whole sequence. Exports list the tools a reply used.
+When a reply uses tools, **Working…** shows the steps in order. While the model thinks, the current collapsed thinking step previews its last three lines. The preview disappears when the next step or the answer begins. Click a step to inspect a thought, an intermediate response, or a tool call. Expanded tool calls show **Parameters**, **Auto Review** when used, and **Result**. Each **Copy** button copies the full original text, even when the preview is shortened or JSON is formatted for readability. The group folds into **Worked for …** when the reply ends. The final answer stays visible. The timer excludes time waiting for your answers or file approvals and stops when the final answer begins. Older chats keep their thoughts together if the original order was never recorded. **Stop** ends the whole sequence. Exports list the tools a reply used.
 
 ## Reply formatting
 

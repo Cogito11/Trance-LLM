@@ -161,6 +161,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.chats, self.folders = self.history.chats, self.history.folders
         self.preferences = self._read_state(self.state_dir / "settings.json", {})
         if not isinstance(self.preferences, dict): self.preferences = {}
+        for key in ("default_tools", "hidden_tools"):
+            tools = self.preferences.get(key)
+            if isinstance(tools, list): self.preferences[key] = agent_tools.migrated_keys(tools)
         terminal.migrate_preferences(self.preferences)
         relocate_preferences(self.preferences, storage.ROOT)
         self._theme_name = self.preferences.get("theme") if self.preferences.get("theme") in theme.THEMES else theme.DEFAULT_PALETTE
@@ -180,7 +183,6 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.training_base_step = 0
         self.section_last = {0: 0, 1: 2, 2: 5}  # last page opened in each sidebar section
         self._busy = False
-        self._tool_templates = {}       # model -> whether its chat template mentions tools
         self._last_render, self._render_cost = 0.0, 0.0
         self._think_started = 0.0
         self._render_timer = QTimer(self); self._render_timer.setSingleShot(True); self._render_timer.setInterval(40)
@@ -235,6 +237,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.clocks = TimerPanel(self)
         self._pane_shortcuts = [QShortcut(QKeySequence(keys), self, activated=lambda side=side: self._toggle_pane(side))
                                 for side, keys in (("left", "Ctrl+B"), ("right", "Ctrl+Shift+B"))]
+        self.clocks.restore()
         self.refresh_models()
         self._refresh_chats()
         self._collect_media()
@@ -356,7 +359,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _prompt_progress(self, processed, total, cached):
         if self.operation not in ("compare", "chat") or not 0 <= processed <= total or total <= 0: return
-        if self.operation == "chat" and self._live_prompt != total:
+        if self.operation == "chat" and not self.flow.chats.active and self._live_prompt != total:
             self._live_prompt = total
             self._live_generated = 0
             self._live_offset = self._reply_length()
@@ -754,7 +757,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _status_visibility(self):
         bar = self.statusBar()
-        visible = bar.currentMessage() not in ("", "Ready") or bool(getattr(self, "clocks", None) and self.clocks.items)
+        visible = bar.currentMessage() not in ("", "Ready") or bool(getattr(self, "clocks", None) and (self.clocks.items or self.clocks.unread))
         bar.setVisible(visible)
 
     def _update_status(self):
@@ -808,6 +811,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         return len(message.get("content", "")) + len(message.get("thinking", ""))
 
     def _token_progress(self, count):
+        if self.flow.chats.active: return
         if self.operation != "chat": return
         self._live_generated = count
         if self._viewing_reply(): self._update_context(live=True)
@@ -839,7 +843,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _show_chat_content(self):
         chat = self.current_chat
-        if chat and not chat.get("messages"): index = 1 if chat.get("temporary") else 2   # notice / welcome
+        if chat and not chat.get("messages") and not self.transcript.task_messages: index = 1 if chat.get("temporary") else 2   # notice / welcome
         else: index = 0
         self.chat_content.setCurrentIndex(index)
         entering = index == 2 and not self._welcome_active
@@ -1076,15 +1080,15 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
     def _scheduled_reply(self, chat, item):
         """One approved text turn. Never send the open composer's draft or grant new tools."""
         model = item.model
-        settings = self._generation_settings(model)
-        text = "Scheduled follow-up\n\n" + item.request.prompt
+        settings = self._generation_settings(model, base=self._sampling_for(model))
+        text = item.request.prompt
         prompt = [{"role": turn["role"], "content": turn.get("content", "")}
                   for turn in storage.prompt_messages(chat["messages"], text)]
-        read_only = {"list_files", "search_files", "read_file", "calculate", "convert_units", "date_math",
-                     "count_text", "search_text", "format_json", "analyze_csv"}
-        offered = read_only & item.tools & self.agent_tools.configured(chat["id"])
+        offered = self.agent_tools.configured(chat["id"]) & item.tools & agent_tools.TASK_TOOLS
         chat["model"] = model
-        chat["messages"].extend([{"role": "user", "content": text}, self._new_reply(model, settings, None)])
+        reply = self._new_reply(model, settings, None)
+        reply["scheduled_task"] = True
+        chat["messages"].extend([{"role": "user", "content": text, "note":"Scheduled task"}, reply])
         self._dispatch_reply(chat, model, settings, prompt, offered, scheduled=True)
 
     def _dispatch_reply(self, chat, model, settings, prompt, offered, *, scheduled=False):
@@ -1204,6 +1208,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self._render_timer.start(int(wait * 1000) + 1)
 
     def _delta(self,text):
+        if self.flow.chats.active:
+            self.flow.chats.active.answer.append(text)
+            return
         message=self._active_message()
         if message is not None:
             if message.get("thinking") and "thinking_seconds" not in message:
@@ -1212,6 +1219,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             message["content"]+=text; self._request_render()
 
     def _thinking_delta(self,text):
+        if self.flow.chats.active: return
         message=self._active_message()
         if message is not None:
             if not message.get("thinking"): self._think_started = time.monotonic()
@@ -1219,6 +1227,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             message["thinking"] = message.get("thinking","") + text; self._request_render()
 
     def _generation_started(self,event):
+        if self.flow.chats.active: return
         message=self._active_message()
         if self.operation == "chat":
             self._live_generated = None
@@ -1233,6 +1242,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _finished(self,event):
         self.prompt_bar.hide()
+        if self.flow.chats.active:
+            self.flow.chats.finish(event=event)
+            return
         if self.operation=="load":                   # the only way a load finishes without `loaded` is that it was cancelled
             self.operation=None; self._loading_model=""; self._set_busy(False)
             self.statusBar().showMessage("Model load cancelled"); return
@@ -1277,6 +1289,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             QTimer.singleShot(0,self._compare_next); return
         elif self.operation=="compare":
             self._save_comparison()
+        task_chat = self.reply_chat if message.get("scheduled_task") else None
         self.operation=None; self._set_busy(False)
         unseen = message.get("files_unseen") if message is not None else None
         if unseen:
@@ -1284,21 +1297,30 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             self.statusBar().showMessage(f"The model did not see {names}. Turn on Read files in Tools so it can open attached files")
         else: self.statusBar().showMessage("Response stopped" if reason=="cancelled" else "Ready")
         if away is not None: self.statusBar().showMessage(f"{'Stopped replying' if reason=='cancelled' else 'Finished replying'} in \u201c{away.get('title') or 'Conversation'}\u201d")
+        if task_chat is not None:
+            self.clocks.completed(task_chat, message["status"])
 
     def _failed(self,error):
         self.prompt_bar.hide()
+        if self.flow.chats.active:
+            self.flow.chats.finish(error=error)
+            return
         self.flow.end()
         message=self._active_message()
         if message is not None:
             message.pop("audio_pending", None); message.update(status="failed",note=error); self._render_active()
-            if self.operation=="chat": self._save_chats(self.reply_chat)
+            if self.operation=="chat":
+                self._save_chats(self.reply_chat)
+                if message.get("scheduled_task"): self.clocks.completed(self.reply_chat, "failed")
             else: self._save_comparison()
         self.operation=None; self._loading_model=""; self._set_busy(False); self._engine_error=True; self._update_status(); self.statusBar().showMessage(error)
 
     def _stop(self):
         self.compare_cancelled=True
         if self.flow.active: self.flow.abort()
-        else: self.engine.cancel()
+        else:
+            if self.flow.chats.active: self.flow.chats.cancel_requested = True
+            self.engine.cancel()
 
     def _save_comparison(self):
         self.export_compare.setEnabled(True)

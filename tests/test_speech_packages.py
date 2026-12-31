@@ -273,7 +273,7 @@ class LocalSpeechTests(WindowCase):
         card = self.card
         for key, provider in (("dictation", "whisper"), ("read_aloud", "piper")):
             path = self.install(provider)
-            card.checks[key].click()
+            self.assertTrue(card.checks[key].isChecked())
             combo = card.models[key]
             combo.setCurrentIndex(combo.findData(self.paths["audio"]))
             selector = card.engines[key]
@@ -309,7 +309,7 @@ class LocalSpeechTests(WindowCase):
 
     def test_missing_runtime_and_incomplete_voice(self):
         card = self.card
-        card.checks["dictation"].click()
+        self.assertTrue(card.checks["dictation"].isChecked())
         card.engines["dictation"].setCurrentIndex(1)
         with patch.object(self.w.speech.mic, "start") as start:
             self.w.mic_button.click()
@@ -376,7 +376,7 @@ for line in sys.stdin:
         folder.mkdir(parents=True)
         model = folder / package.files[0].name
         model.write_bytes(b"model")
-        self.card.checks["dictation"].click()
+        self.assertTrue(self.card.checks["dictation"].isChecked())
         selector = self.card.engines["dictation"]
         selector.setCurrentIndex(selector.findData("whisper"))
         self.card.models["dictation"].setCurrentIndex(1)

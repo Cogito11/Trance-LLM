@@ -268,28 +268,16 @@ def count_text(text: str) -> str:
 def format_json(text: str, indent=2) -> str:
     indent = _whole(indent, "indent", 8)
     def reject(constant): raise ToolError(f"Not valid JSON: {constant} is not allowed.")
-    try: value = json.loads(text.lstrip("\ufeff"), parse_constant=reject)
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs): raise ToolError("Duplicate JSON keys would lose values. Use unique keys before formatting.")
+        return obj
+    try: value = json.loads(text.lstrip("\ufeff"), parse_constant=reject, object_pairs_hook=unique)
     except json.JSONDecodeError as error:
         raise ToolError(f"Not valid JSON: {error.msg} at line {error.lineno}, column {error.colno}.") from None
     except RecursionError: raise ToolError("The JSON is nested too deeply.") from None
     out = json.dumps(value, ensure_ascii=False, indent=indent or None, separators=None if indent > 0 else (",", ":"))
     return "Valid JSON:\n" + out
-
-
-def search_text(text: str, query: str, case_sensitive=False) -> str:
-    """Plain text search, not patterns: a model-written regular expression could freeze the app."""
-    if not isinstance(query, str) or not query or len(query) > 500: raise ToolError("Give a 'query' of up to 500 characters.")
-    exact = case_sensitive in (True, "true")
-    needle = query if exact else query.casefold()
-    found, total = [], 0
-    for number, line in enumerate(text.splitlines(), 1):
-        hits = (line if exact else line.casefold()).count(needle)
-        if not hits: continue
-        total += hits
-        if len(found) < 50: found.append(f"Line {number}: {line.strip()[:200]}")
-    if not total: return f"No matches for '{query}'."
-    more = "" if len(found) < 50 else "\n(Only the first 50 matching lines are shown.)"
-    return f"{total} match{'es' if total != 1 else ''} for '{query}':\n" + "\n".join(found) + more
 
 
 # ---- CSV -------------------------------------------------------------------------------------------------------------

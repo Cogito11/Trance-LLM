@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import NamedTuple
 
 from . import capabilities, memory_use
 from .gguf import (default_model_folders, read_gguf_info, supports_thinking,
@@ -45,12 +46,22 @@ def scan_models(models, folders, saved_paths, project, download, discover_models
     return models, records, estimates
 
 
-def thinking_info(path, read_chat_template):
+class TemplateInfo(NamedTuple):
+    stamp: float
+    thinking: bool
+    levels: tuple
+    can_off: bool
+    mentions_tools: bool | None
+
+
+def template_info(path, stamp, read_chat_template):
+    """Collect all template hints in one pass through the model metadata."""
     try:
         template = read_chat_template(Path(path))
     except (OSError, ValueError):
-        template = ""
-    return supports_thinking(template), thinking_levels(template), thinking_can_turn_off(template)
+        return TemplateInfo(stamp, False, (), False, None)
+    return TemplateInfo(stamp, supports_thinking(template), thinking_levels(template),
+                        thinking_can_turn_off(template), "tools" in template)
 
 
 def scan_templates(paths, thoughts, read_chat_template, cancelled):
@@ -63,5 +74,5 @@ def scan_templates(paths, thoughts, read_chat_template, cancelled):
         except OSError:
             continue
         if thoughts.get(path, (None,))[0] != stamp:
-            result[path] = (stamp, *thinking_info(path, read_chat_template))
+            result[path] = template_info(path, stamp, read_chat_template)
     return result

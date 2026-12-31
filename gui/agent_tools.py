@@ -8,18 +8,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 
-from . import terminal, utilities, time_tools
+from . import terminal, utilities, time_tools, workspace_queries as queries
+from .workspace_queries import READ_CHARS, RESULT_CHARS
 from .utilities import ToolError
-from .workspace import PICTURE_SUFFIXES, Change, Workspace, WorkspaceError
+from .workspace import MAX_EDITS, PICTURE_SUFFIXES, Change, Workspace, WorkspaceError
 
 # key -> (title, what the switch says). The key is also the function name the model calls.
 WORKSPACE = {
     "list_files": ("List files", "See the files and folders in this workspace"),
-    "search_files": ("Search files", "Find text in file names and contents"),
+    "search": ("Search", "Find names and matching excerpts in workspace files, or search supplied text"),
     "read_file": ("Read files", "Read text, PDF and Office documents or view images with a vision model"),
     "create_folder": ("Create folders", "Organize workspace files in new subfolders"),
     "create_file": ("Create files", "Save a new text file without overwriting existing files"),
-    "edit_file": ("Edit files", "Replace matching text in an existing file"),
+    "edit_file": ("Edit files", "Apply one or more replacements to a file in a single change"),
     "rename_file": ("Rename files", "Rename or move files within the folder"),
     "create_document": ("Create documents", "Save a new PDF, Word document, slide deck or spreadsheet"),
     "terminal_command": ("Terminal command", "Review and run commands one at a time. Always asks first."),
@@ -31,28 +32,46 @@ UTILITIES = {
     "random_number": ("Random numbers", "Pick one or more numbers within a range"),
     "count_text": ("Word and character counter", "Count words, characters, lines and sentences"),
     "format_json": ("JSON formatter", "Validate, format or minify JSON"),
-    "search_text": ("Text search", "Find words and phrases, with line numbers"),
     "analyze_csv": ("CSV and Excel analysis", "Summarize columns and group rows by value"),
     "ask_user": ("Ask a question", "Offer choices and wait for your selection or written answer"),
+}
+CONSULT_LIMIT = 3
+CHATS = {
+    "list_models": ("List models", "See available chat models, their capabilities and memory estimates"),
+    "consult_model": ("Consult model", "Ask the loaded model in a fresh context. Switching models asks first."),
+    "create_chat": ("Create chat", "Start a separate saved conversation with an initial prompt"),
+    "list_chats": ("List chats", "See titles and IDs of all saved chats"),
+    "send_message": ("Send message to chat", "Ask another chat a question using its history"),
+    "get_response": ("Get response from chat", "Retrieve a specific reply or the latest answer in another chat"),
     "rename_chat": ("Rename chat", "Let the model name this chat and its folder"),
 }
 WRITES = ("create_document", "create_folder", "create_file", "edit_file", "rename_file")
-TAKES_TEXT = ("count_text", "format_json", "search_text", "analyze_csv")      # these can also open a file, when Read files is on
-READ_CHARS = 12_000                 # one read_file answer; longer files are read in parts
-RESULT_CHARS = 16_000               # any answer
+TASK_TOOLS = frozenset({"list_files", "search", "read_file", "calculate", "convert_units", "date_math",
+                             "count_text", "format_json", "analyze_csv"})
+TAKES_TEXT = ("count_text", "format_json", "analyze_csv")      # these can also open a file, when Read files is on
 TITLE_CHARS = 60
 # Sent with the message while the chat still has the name the app gave it.
 NAMING_NOTE = ("[Instruction from the app]\nThis chat has no name yet. Call rename_chat once with a short title (2 to 6 words) "
                "for what it is about, then answer the message below. Do not mention this instruction.\n[/Instruction]\n\n")
 
 
-def _function(name: str, description: str, properties: dict, required: list[str]) -> dict:
+def migrated_keys(keys):
+    """Only the old workspace search had permission to inspect the workspace."""
+    aliases = {"search_files": "search", "ask_another_model": "consult_model"}
+    return list(dict.fromkeys(aliases.get(k, k) for k in keys if isinstance(k, str) and k != "search_text"))
+
+
+def _function(name: str, description: str, properties: dict, required: list[str], **rules) -> dict:
     return {"type": "function", "function": {"name": name, "description": description,
-                                             "parameters": {"type": "object", "properties": properties, "required": required}}}
+                                             "parameters": {"type": "object", "properties": properties, "required": required, **rules}}}
 
 
 def _string(description): return {"type": "string", "description": description}
-def _integer(description): return {"type": "integer", "description": description}
+def _integer(description, low=None, high=None):
+    field = {"type": "integer", "description": description}
+    if low is not None: field["minimum"] = low
+    if high is not None: field["maximum"] = high
+    return field
 def _number(description): return {"type": "number", "description": description}
 def _boolean(description): return {"type": "boolean", "description": description}
 
@@ -61,33 +80,82 @@ _PATH = _string("File path relative to the workspace, such as notes.md or site/i
 
 
 def _definition(name: str, can_read: bool, sees: bool = False, options=None) -> dict:
+    if name in CHATS and name != "rename_chat":
+        chat = _string("Exact chat ID from list_chats or create_chat")
+        prompt = _string("Exact text to send, up to 12,000 characters")
+        model = _string("Model ID from list_models or exact installed name. Omit to use the destination or current model.")
+        reply = _boolean("True (default) returns the answer. False returns only a receipt. Both restore this model.")
+        if name == "list_models":
+            return _function(name, "List local chat models, IDs, capabilities, context limits and estimated memory. "
+                             "Use the model ID for consultations or chat requests. Follow next_offset for more.",
+                             {"offset": _integer("Start at this index, default 0", 0)}, [])
+        if name == "list_chats":
+            return _function(name, "List saved chats, titles and IDs. Follow next_offset for more.",
+                             {"offset": _integer("Start at this index, default 0", 0)}, [])
+        if name == "get_response":
+            return _function(name, "Read an earlier answer from a different chat. Skip if the sending tool already returned it.",
+                             {"chat_id": chat, "request_id": _string("Receipt ID, otherwise latest"),
+                              "offset": _integer("Character offset for continuation", 0)}, ["chat_id"])
+        if name == "consult_model":
+            return _function(name, "Request a fresh, tool-free answer with no chat history. Include all necessary context. "
+                             f"Omit model to reuse yourself automatically. Switching models asks first. Limit {CONSULT_LIMIT} per turn.",
+                             {"prompt": prompt, "model": model,
+                              "role": _string("Optional perspective, e.g. code reviewer, up to 500 characters")}, ["prompt"])
+        fields = {"prompt": prompt, "model": model, "return_response": reply}
+        if name == "create_chat":
+            return _function(name, "Request a new saved chat and one tool-free reply.",
+                             {**fields, "title": _string("Optional short title")}, ["prompt"])
+        return _function(name, "Request a tool-free reply in a different saved chat.",
+                         {**fields, "chat_id": chat}, ["chat_id", "prompt"])
     if name in time_tools.TOOLS:
         label = _string("Short reminder or clock name, up to 100 characters")
-        seconds = _integer("Duration in whole seconds, e.g. 300 for five minutes")
-        at = _string("Next local HH:MM or an ISO date and time")
-        identifier = _integer("Clock ID returned when started")
+        seconds = _integer("Delay in seconds, e.g. 300 for five minutes", 1, 31622400)
+        at = _string("Next local HH:MM, 'today HH:MM', 'tomorrow HH:MM', or an ISO date and time")
+        identifier = _integer("Clock ID returned when started", 1)
         until_close = " Closing TranceLLM cancels it."
         if name == "set_timer":
-            return _function(name, "Start a countdown with an alert for the user." + until_close,
+            return _function(name, "Show the user a popup after a delay. No model callback. Do not wait or poll." + until_close,
                              {"seconds": seconds, "label": label}, ["seconds"])
         if name == "set_alarm":
-            return _function(name, "Alert the user at a specific time." + until_close, {"at": at, "label": label}, ["at"])
-        if name == "schedule_follow_up":
-            return _function(name, "Request approval for one automatic reply in this chat. Supply seconds OR at." + until_close,
-                             {"prompt": _string("Exact follow-up prompt, up to 500 characters"), "seconds": seconds,
-                              "at": at, "label": label}, ["prompt"])
+            return _function(name, "Show the user a popup at a specific time. No model callback." + until_close,
+                             {"at": at, "label": label}, ["at"])
+        if name == "schedule_task":
+            return _function(name, "Request approval to run a prompt in this chat. Read-only tools only, no web. "
+                             "Use exactly one of at or seconds. Repeats require at. Runs only while open. Missed runs are skipped.",
+                             {"prompt": _string("Exact task prompt, up to 4000 characters"), "seconds": seconds,
+                              "at": at, "label": label, "repeat": {"type":"string", "enum":list(time_tools.REPEATS)},
+                              "days": {"type":"array", "items":{"type":"string","enum":list(time_tools.DAYS)},
+                                       "description":"Weekdays for custom repeats"}}, ["prompt"],
+                             oneOf=[{"required": ["at"]}, {"required": ["seconds"]}])
         if name == "stopwatch":
-            return _function(name, "Measure elapsed time. Include id except for start." + until_close,
+            return _function(name, "Measure elapsed time on request. No alert or callback. Include id except for start." + until_close,
                              {"action": {"type": "string", "enum": ["start", "read", "pause", "resume", "reset", "stop"]},
-                              "id": identifier, "label": label}, ["action"])
-        return _function(name, "List this chat's clocks, cancel by id, or adjust a timer or alarm by signed seconds.",
+                              "id": identifier, "label": label}, ["action"],
+                             anyOf=[{"properties":{"action":{"const":"start"}}}, {"required":["id"]}])
+        return _function(name, "List clocks including tasks in this chat. Cancel requires id. Adjust a timer or alarm with id and signed seconds.",
                          {"action": {"type": "string", "enum": ["list", "cancel", "adjust"]}, "id": identifier,
-                          "seconds": _integer("Seconds to add or subtract")}, ["action"])
-    if name == "list_files":
-        return _function(name, "List the files in this chat's workspace folder.", {}, [])
-    if name == "search_files":
-        return _function(name, "Search workspace text, PDF and Office documents, and file names, for a word or phrase.",
-                         {"query": _string("Plain text to look for"), "case_sensitive": _boolean("Match capitals exactly")}, ["query"])
+                          "seconds": _integer("Seconds to add or subtract")}, ["action"],
+                         anyOf=[{"properties":{"action":{"const":"list"}}},
+                                {"properties":{"action":{"const":"cancel"}}, "required":["id"]},
+                                {"required":["id", "seconds"]}])
+    if name in ("list_files", "search"):
+        fields = {"path": _string("Relative folder or file" if name == "search" else "Relative folder"),
+                  "extensions": {"type":"array", "items":{"type":"string"}, "maxItems":24,
+                                 "description":"File suffixes such as py or md"},
+                  "offset": _integer("Result offset for continuation", 0),
+                  "limit": _integer("Results per page", 1, queries.MAX_LIMIT if name == "list_files" else queries.MAX_SEARCH_MATCHES)}
+        if name == "list_files":
+            fields["depth"] = _integer("1 for direct children, default recursive", 1, queries.EXTERNAL_DEPTH)
+            return _function(name, "List workspace files and folders. Keep filters when paging.", fields, [])
+        fields.update(query=_string("Literal phrase, one line, up to 500 characters"),
+                      text=_string("Supplied text instead of any workspace access"),
+                      case_sensitive=_boolean("Match case, default false"),
+                      names_only=_boolean("Search file names only"),
+                      context_lines=_integer("Lines on each side" + ("" if can_read else " (supplied text only)"), 0, queries.MAX_CONTEXT),
+                      file_offset=_integer("File index for the next scan batch", 0))
+        return _function(name, "Count literal matches with line numbers. Use text OR a file or folder path. Omit both for "
+                         "workspace names and contents. Folders include subfolders. Keep filters when paging.",
+                         fields, ["query"], **{"not":{"required":["text", "path"]}})
     if name == "create_folder":
         return _function(name, "Create a folder in the workspace. create_file already makes the folders it needs.",
                          {"path": _string("Folder path relative to the workspace, such as site/images")}, ["path"])
@@ -116,53 +184,65 @@ def _definition(name: str, can_read: bool, sees: bool = False, options=None) -> 
                           "PPTX: title on first line, one point per line, separate slides with --- on its own line. "
                           "XLSX: CSV with header row. Formula-like strings are stored literally.")}, ["path", "content"])
     if name == "read_file":
-        return _function(name, "Read workspace text or extract text from PDF, DOCX, PPTX or XLSX. Long files come in parts."
-                               + (" For a picture file, you are shown the picture." if sees else ""),
-                         {"path": _PATH, "start_line": _integer("First line to return, starting at 1")}, ["path"])
+        return _function(name, "Read text or extract PDF, DOCX, PPTX or XLSX text. Lines and columns start at 1. "
+                               "Keep any document selector when paging."
+                               + (" Use only path to view a picture." if sees else ""),
+                         {"path": _PATH, "start_line": _integer("First line, default 1", 1),
+                          "end_line": _integer("Last line inclusive", 1),
+                          "start_column": _integer("First character of start_line, default 1", 1),
+                          "max_chars": _integer("Page size", 1, READ_CHARS),
+                          "page": _integer("PDF page", 1), "slide": _integer("PPTX slide", 1),
+                          "sheet": _string("XLSX worksheet name")}, ["path"])
     if name == "create_file":
-        return _function(name, "Create a new text file in the workspace. It cannot replace an existing file.",
-                         {"path": _PATH, "content": _string("The complete text of the file")}, ["path", "content"])
+        return _function(name, "Create a new text file and missing parent folders. Never overwrites.",
+                         {"path": _PATH, "content": _string("Complete file text, up to 256 KiB")}, ["path", "content"])
     if name == "edit_file":
-        return _function(name, "Change an existing workspace file by replacing one passage with another.",
-                         {"path": _PATH, "old_text": _string("Text copied exactly from the file. It must appear only once."),
-                          "new_text": _string("The text to put there instead")}, ["path", "old_text", "new_text"])
+        pair = {"type":"object", "properties":{"old_text":_string("Unique exact passage in the original file"),
+                                                "new_text":_string("Replacement, empty to remove")},
+                "required":["old_text", "new_text"], "additionalProperties":False}
+        return _function(name, "Edit one text file. Batch non-overlapping replacements against the original. "
+                         "All edits apply together or none do.",
+                         {"path": _PATH, "edits":{"type":"array", "items":pair, "minItems":1, "maxItems":MAX_EDITS}},
+                         ["path", "edits"])
     if name == "calculate":
-        return _function(name, "Evaluate an arithmetic expression exactly. Use it for any calculation.",
+        return _function(name, "Evaluate arithmetic and math functions. Floating-point results are approximate.",
                          {"expression": _string("For example (1234 * 5.5) / 3 or sqrt(2) ** 10")}, ["expression"])
     if name == "convert_units":
         return _function(name, "Convert a measurement between units.",
                          {"value": _number("The amount"), "from_unit": _string("For example km, lb, F, GiB"), "to_unit": _string("For example mi, kg, C, GB")},
                          ["value", "from_unit", "to_unit"])
     if name == "date_math":
-        return _function(name, "Do date arithmetic. 'add' moves a date, 'difference' counts the time between two dates, 'info' gives the weekday.",
+        return _function(name, "Add signed offsets to date, compute difference (other_date minus date), or get weekday info.",
                          {"operation": {"type": "string", "enum": ["add", "difference", "info"]}, "date": _string("YYYY-MM-DD, or 'today'"),
-                          "other_date": _string("The second date, for 'difference'"),
+                          "other_date": _string("Required for difference"),
                           **{k: _integer(f"{k.capitalize()} to add (negative subtracts)") for k in ("years", "months", "weeks", "days", "hours", "minutes")}},
-                         ["operation", "date"])
+                         ["operation", "date"],
+                         **{"if":{"properties":{"operation":{"const":"difference"}}}, "then":{"required":["other_date"]}})
     if name == "random_number":
         return _function(name, "Draw random numbers from a range that includes both ends.",
-                         {"minimum": _number("Lowest possible"), "maximum": _number("Highest possible"), "count": _integer("How many, default 1"),
-                          "unique": _boolean("No repeats"), "decimals": _integer("Decimal places, default 0")}, ["minimum", "maximum"])
-    source = {"text": _string("The text to work on")}
-    if can_read: source["path"] = _string("A workspace file to use instead of 'text'")
+                         {"minimum": _number("Lowest possible"), "maximum": _number("Highest possible"), "count": _integer("How many, default 1", 1, 1000),
+                          "unique": _boolean("No repeats"), "decimals": _integer("Decimal places, default 0", 0, 10)}, ["minimum", "maximum"])
+    source = {"text": _string("Input text")}
+    rules = {}
+    if can_read:
+        source["path"] = _string("Workspace file instead of text")
+        rules["oneOf"] = [{"required": ["text"]}, {"required": ["path"]}]
     needed = [] if can_read else ["text"]
+    hint = " Give exactly one of text or path." if can_read else ""
     if name == "count_text":
-        return _function(name, "Count words, characters, lines and sentences.", source, needed)
+        return _function(name, "Count words, characters, lines and estimated sentences." + hint, source, needed, **rules)
     if name == "format_json":
-        return _function(name, "Check that JSON is valid and format it.", {**source, "indent": _integer("Spaces per level, default 2; 0 minifies")}, needed)
-    if name == "search_text":
-        return _function(name, "Find a word or phrase and report the matching line numbers.",
-                         {"query": _string("Plain text to look for"), **source, "case_sensitive": _boolean("Match capitals exactly")}, ["query", *needed])
+        return _function(name, "Validate and format JSON." + hint, {**source, "indent": _integer("Spaces, 0 minifies", 0, 8)}, needed, **rules)
     if name == "analyze_csv":
-        if can_read: source["sheet"] = _string("For an XLSX path, the worksheet name. Defaults to the first sheet.")
-        return _function(name, "Summarize CSV data: column types, sums, averages, and optionally totals per group.",
-                         {**source, "group_by": _string("Column to total by")}, needed)
+        if can_read: source["sheet"] = _string("XLSX worksheet name, default first")
+        return _function(name, "Summarize CSV" + (" or XLSX" if can_read else "") + " columns and group totals." + hint,
+                         {**source, "group_by": _string("Column to group by")}, needed, **rules)
     raise KeyError(name)
 
 
 def definitions(enabled, sees: bool = False, options=None) -> list[dict]:
     """The `tools` list for a request, in a fixed order. ``sees`` is whether the model can be shown pictures."""
-    return [_definition(name, "read_file" in enabled, sees, options) for name in (*WORKSPACE, *UTILITIES, *time_tools.TOOLS) if name in enabled]
+    return [_definition(name, "read_file" in enabled, sees, options) for name in (*WORKSPACE, *UTILITIES, *CHATS, *time_tools.TOOLS) if name in enabled]
 
 
 @dataclass(frozen=True)
@@ -178,6 +258,7 @@ class Outcome:
     status: str = "ok"              # "ok", "error", "approval" when `change` is waiting for the person, or "picture"
     change: Change | terminal.Command | None = None
     question: Question | None = None
+    chat_args: dict | None = None
     clock: time_tools.Request | None = None
     chat_title: str = ""            # a validated chat name for the UI to apply
     path: str = ""                  # for "picture": the workspace file the model is to be shown
@@ -232,7 +313,11 @@ def _question(arguments):
 def _source(arguments: dict, enabled, workspace, *, analyze=False) -> str:
     """The text a utility works on: given directly, or a workspace file if the model may read files."""
     path, text = arguments.get("path"), arguments.get("text")
-    if path:
+    if "read_file" in enabled and ("text" in arguments) == ("path" in arguments):
+        raise ToolError("Give exactly one source: 'text' or 'path'.")
+    if "sheet" in arguments and (not analyze or not isinstance(path, str) or not path.lower().endswith(".xlsx")):
+        raise ToolError("Use 'sheet' only with an XLSX path.")
+    if "path" in arguments:
         if "read_file" not in enabled: raise ToolError("Reading files is turned off. Pass the text itself as 'text'.")
         if analyze and isinstance(path, str) and path.strip().lower().endswith(".xlsx"):
             return workspace().read(path, csv_sheet=arguments.get("sheet") or "")
@@ -249,47 +334,32 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
 
     Never raises: whatever goes wrong becomes an answer the model can read and react to.
     """
-    title = {**WORKSPACE, **UTILITIES, **time_tools.TOOLS}.get(name, (None,))[0]
+    title = {**WORKSPACE, **UTILITIES, **CHATS, **time_tools.TOOLS}.get(name, (None,))[0]
     if title is None:
         return Outcome(f"Unknown tool {_short(name, 40)}", f"Error: there is no tool named '{_short(name, 40)}'.", "error")
     if name not in enabled:
         return Outcome(f"{title} is turned off", f"Error: the user has not turned on '{name}'.", "error")
     try:
         arguments = parse_arguments(raw_arguments)
+        if name in CHATS and name != "rename_chat": return Outcome(title, status="chat", chat_args=arguments)
         if name in time_tools.TOOLS:
             return Outcome(title, status="clock", clock=time_tools.request(name, arguments))
         if name == "ask_user": return _question(arguments)
         if name == "rename_chat":
             return Outcome("Naming chat", status="name", chat_title=clean_title(arguments.get("title")))
-        if name == "search_files":
-            query = arguments.get("query")
-            found, more = workspace().search(query, arguments.get("case_sensitive", False))
-            body = "\n".join(found) or "No matches."
-            return Outcome(f"Searched files for \u201c{_short(query, 30)}\u201d", _clip(body + ("\n(Stopped early; there may be more.)" if more else "")))
+        if name == "search":
+            body = queries.search(workspace, arguments, "read_file" in enabled)
+            return Outcome(f"Searched for “{_short(arguments['query'], 30)}”", body)
         if name == "list_files":
-            files, folders, more = workspace().scan()
-            empty = [f"{folder}/ (empty folder)" for folder in folders if not any(path.startswith(folder + "/") for path, _ in files)
-                     and not any(other.startswith(folder + "/") for other in folders)]
-            body = "\n".join([f"{path} ({size:,} bytes)" for path, size in files] + empty) or "The workspace is empty."
-            return Outcome(f"Listed {len(files)} file{'s' if len(files) != 1 else ''}", _clip(body + ("\n(More files not shown.)" if more else "")))
+            return Outcome("Listed workspace files", queries.listing(workspace(), arguments))
         if name == "read_file":
-            path, start = _need(arguments, "path"), utilities._whole(arguments.get("start_line", 1), "start_line")
+            path = _need(arguments, "path")
             if path.strip().lower().endswith(PICTURE_SUFFIXES):
                 if not sees: raise ToolError("That is a picture, and this model cannot see pictures.")
+                if set(arguments) != {"path"}: raise ToolError("For pictures provide only path.")
                 shown = workspace().picture(path)[1]
                 return Outcome(f"Viewed {_short(shown)}", status="picture", path=shown)
-            lines = workspace().read(path).split("\n")
-            start = max(1, start)
-            if start > len(lines): raise ToolError(f"The file has only {len(lines)} lines.")
-            taken, used = [], 0
-            for line in lines[start - 1:]:
-                if used + len(line) + 1 > READ_CHARS: break
-                taken.append(line); used += len(line) + 1
-            end = start + len(taken) - 1
-            if not taken: taken, end = [lines[start - 1][:READ_CHARS] + "\n[This line is too long to show in full.]"], start
-            body = "\n".join(taken)
-            if end < len(lines): body += f"\n[Lines {start}-{end} of {len(lines)}. Read again with start_line={end + 1} for more.]"
-            return Outcome(f"Read {_short(path)}", body or "(The file is empty.)")
+            return Outcome(f"Read {_short(path)}", queries.read_range(workspace(), path, arguments))
         if name == "terminal_command":
             command = terminal.prepare(workspace(), _need(arguments, "command"), _need(arguments, "action"),
                                        _need(arguments, "reason"), options)
@@ -298,7 +368,13 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
             path = _need(arguments, "path")
             if name == "create_document": change = workspace().plan_document(path, arguments.get("content"))
             elif name == "create_file": change = workspace().plan_create(path, arguments.get("content"))
-            elif name == "edit_file": change = workspace().plan_edit(path, arguments.get("old_text"), arguments.get("new_text"))
+            elif name == "edit_file":
+                if "edits" in arguments:
+                    if "old_text" in arguments or "new_text" in arguments:
+                        raise ToolError("Put all replacements inside 'edits'.")
+                    change = workspace().plan_edits(path, arguments["edits"])
+                else:  # Prior model turns can still contain a single replacement.
+                    change = workspace().plan_edit(path, arguments.get("old_text"), arguments.get("new_text"))
             elif name == "create_folder": change = workspace().plan_folder(path)
             else: change = workspace().plan_rename(path, _need(arguments, "new_path"))
             return Outcome(describe(change), status="approval", change=change)
@@ -309,6 +385,8 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
             result = utilities.convert_units(arguments.get("value"), arguments.get("from_unit"), arguments.get("to_unit"))
             return Outcome(f"Converted {_short(result)}", result)
         if name == "date_math":
+            if arguments.get("operation") == "difference" and not arguments.get("other_date"):
+                raise ToolError("Give 'other_date' as the second date for difference, e.g. 2026-06-30.")
             result = utilities.date_math(arguments.get("operation"), arguments.get("date"), arguments.get("other_date"),
                                          **{k: arguments[k] for k in ("years", "months", "weeks", "days", "hours", "minutes") if arguments.get(k) is not None})
             return Outcome("Worked out a date", result)
@@ -320,11 +398,7 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
         where = f" in {_short(arguments['path'], 40)}" if arguments.get("path") else ""
         if name == "count_text": return Outcome(f"Counted text{where}", utilities.count_text(text))
         if name == "format_json": return Outcome(f"Checked JSON{where}", _clip(utilities.format_json(text, arguments.get("indent", 2))))
-        if name == "search_text":
-            query = arguments.get("query")
-            return Outcome(f"Searched for \u201c{_short(query, 30)}\u201d{where}",
-                           _clip(utilities.search_text(text, query, arguments.get("case_sensitive", False))))
-        source = "sheet" if where.lower().endswith(".xlsx") else "CSV"
+        source = "sheet" if str(arguments.get("path", "")).lower().endswith(".xlsx") else "CSV"
         return Outcome(f"Analyzed {source}{where}", _clip(utilities.analyze_csv(text, arguments.get("group_by", ""))))
     except (ToolError, WorkspaceError) as error:
         return Outcome(f"{title} failed", f"Error: {error}", "error")
@@ -340,6 +414,7 @@ def renamed(title, problem):
 def describe(change: Change | terminal.Command) -> str:
     """"edit notes.md", "rename a.txt to b.txt": the change in words, for labels."""
     if change.kind == "command": return "run " + _short(change.command)
+    if change.kind == "edit" and len(change.edits) > 1: return f"edit {change.path} ({len(change.edits)} changes)"
     if change.kind == "rename": return f"rename {change.path} to {change.new_path}"
     return f"{'create folder' if change.kind == 'folder' else change.kind} {change.path}"
 
@@ -352,5 +427,6 @@ def apply(change: Change, workspace: Workspace) -> Outcome:
     elif change.kind == "folder": done, result = f"Created folder {change.path}", ""
     else:
         done = f"{'Created' if change.kind == 'create' else 'Edited'} {change.path}"
+        if len(change.edits) > 1: done += f" · {len(change.edits)} changes"
         result = f"{done} ({len(change.after):,} bytes)."
     return Outcome(done, result or done + ".")

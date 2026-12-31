@@ -136,6 +136,7 @@ class SecondaryPagesMixin:
         return self.tools_page
 
     def _save_tool_behavior(self, behavior):
+        self.preferences.pop("auto_approve_files", None)
         self.preferences.update(behavior)
         self.agent_tools.apply_behavior(self.preferences)
         self._save_preferences()

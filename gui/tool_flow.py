@@ -1,7 +1,7 @@
 """Runs the tool calls of the reply being written, inside the window: between one answer from the model and the next.
 
 The window owns the chats and the engine. This owns what happens when an answer ends in tool calls: run them, stop at
-each workspace change until the person decides (unless they chose to always approve), then ask the model to carry on.
+each workspace change for the selected approval policy, then ask the model to carry on.
 """
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ import json
 
 from PySide6.QtCore import QObject
 
-from . import agent_tools, terminal, tool_session
+from . import agent_tools, auto_review, terminal, tool_session
+from .tool_session import ApprovalMode
 from .activity import WorkLog
+from .chat_tools import ChatTools
 from .attachments import MAX_PICTURES, load_picture, picture_url
 from .storage import is_unnamed
 
@@ -54,14 +56,21 @@ class ToolFlow(QObject):
     def __init__(self, window):
         super().__init__(window)
         self.window = window
+        self.chats = ChatTools(window)
         self.session: tool_session.ToolSession | None = None
         self._reset()
 
     def _reset(self):
+        self.chats.pending = None
+        self.chats.consultations = 0
+        self._proposal_folder = None
+        self._rejected_paths = set()
+        self._clarifications = []
         self._command_running = False
         self._writing = self._stop_requested = self._close_after_write = False
         self._question = None
         self._schedule = None
+        self._schedule_tools = frozenset()
         self._work = None
         self._model = ""
         self._records, self._next, self._waiting = [], 0, None
@@ -88,6 +97,7 @@ class ToolFlow(QObject):
 
     def shutdown(self) -> bool:
         """Defer closing while a committed write finishes. Never wait on the GUI thread."""
+        self.chats.active = None
         if self._writing:
             self._close_after_write = True
             self.abort()
@@ -102,10 +112,11 @@ class ToolFlow(QObject):
         self._work = WorkLog(self.window._active_message())
         chat, panel = self.window.reply_chat, self.window.agent_tools
         self._options = panel.options
+        self._advertised = set(enabled)
         self._sees = bool(self.window.abilities["vision"])
         self.session = tool_session.ToolSession(
             prompt, settings, agent_tools.definitions(enabled, self._sees, self._options), enabled, limit=panel.limit,
-            auto_approve=panel.auto_approves(chat["id"]), naming="rename_chat" in enabled and is_unnamed(chat))
+            approval=panel.approval_mode(chat["id"]), naming="rename_chat" in enabled and is_unnamed(chat))
         return self.session.messages(), self.session.request_settings()
 
     def end(self):
@@ -115,7 +126,7 @@ class ToolFlow(QObject):
         if self._question is not None: self.window.question_prompt.finish()
         waiting = self._waiting is not None
         for record in self._records:
-            if record.pop("running", False):
+            if record.pop("running", False) and record["name"] == "terminal_command" and self._command_running:
                 record.update(status="cancelled", result="Stopped during execution. Changes may already have been made.", label="Command stopped")
             if record["status"] == "pending": record.update(status="cancelled", result=tool_session.NOT_RUN, label=record["label"] or record["name"])
         self.session = None
@@ -164,7 +175,9 @@ class ToolFlow(QObject):
     def _allowed(self) -> set[str]:
         """What was on when the reply began, less anything switched off since."""
         panel = self.window.agent_tools
-        enabled = self.session.enabled & panel.chosen(self.window.reply_chat["id"])
+        # A tool-free review can temporarily put a different model in the sidebar.
+        selected = panel.chosen if self.window.active_model == self._model else panel.configured
+        enabled = self.session.enabled & selected(self.window.reply_chat["id"])
         if self._options != panel.options: enabled.discard("terminal_command")
         return enabled
 
@@ -181,17 +194,22 @@ class ToolFlow(QObject):
                 continue
             name, args = record["name"], record["arguments"]
             allowed = self._allowed()
+            if name in agent_tools.WRITES or name == "terminal_command":
+                self._proposal_folder = self.window._workspace_name(self.window.reply_chat)[1]
             opener = self.window._workspace_opener(dict(self.window.reply_chat))
             work = partial(_run_tool, name, args, allowed, opener, self._sees, frozenset(session.pictures), self._options)
             self.window.statusBar().showMessage(f"Running {name.replace('_', ' ')}…")
-            self.window.jobs.submit("reply_tool", work, self._prepared)
+            self.window.jobs.submit("reply_tool", work, partial(self._prepared, allowed))
             return
         self._carry_on()
 
-    def _prepared(self, result):
+    def _prepared(self, allowed_at_start, result):
         outcome, picture = result
         record = self._records[self._next]
-        if outcome.status != "error" and record["name"] not in self._allowed():
+        allowed = self._allowed()
+        lost_read = ("read_file" in allowed_at_start and "read_file" not in allowed
+                     and record["name"] in (*agent_tools.TAKES_TEXT, "search"))
+        if outcome.status != "error" and (record["name"] not in allowed or lost_read):
             outcome = agent_tools.Outcome("Tool turned off", "Not run: the tool was turned off.", "error")
         elif picture:
             self.session.pictures[picture[0]] = picture[1]
@@ -203,21 +221,39 @@ class ToolFlow(QObject):
             self.session.named()
         else:
             self.session.calls += 1
+        approval_note = ""
+        approval = {}
+        if outcome.status == "chat":
+            try:
+                outcome, approval_note = self.chats.prepare(record["name"], outcome.chat_args, self._model)
+                if outcome.status == "consult":
+                    self._start_chat_request()
+                    return
+                approval = dict(heading="REVIEW CHAT REQUEST", confirm="Send prompt")
+            except agent_tools.ToolError as error:
+                outcome = agent_tools.Outcome("Chat request failed", str(error), "error")
         if outcome.status == "clock":
             if outcome.clock.prompt:
                 self._schedule = outcome.clock
-                question = (f"Send this prompt to {self.window._model_name(self._model)} {self._schedule.when()}? "
-                            "The model may reload and use enabled read-only tools. Closing TranceLLM cancels it."
-                            f"\n\n{self._schedule.prompt}")
-                outcome = agent_tools.Outcome("Requested a follow-up", status="question",
-                                              question=agent_tools.Question(question, ()))
+                self._schedule_tools = agent_tools.TASK_TOOLS & self._allowed()
+                names = [title for key, (title, _) in (agent_tools.WORKSPACE | agent_tools.UTILITIES).items()
+                         if key in self._schedule_tools]
+                access = "Read-only tools · " + ", ".join(names) if names else "No tools"
+                task = self._schedule
+                lifetime = ("Discarded with this temporary chat." if self.window.reply_chat.get("temporary")
+                            else "Saved across restarts. Missed runs are skipped.")
+                approval = dict(confirm="Schedule recurring task" if task.days else "Schedule once")
+                approval_note = (f"{task.frequency()} · {task.when()} · {self.window._model_name(self._model)} in this chat\n"
+                                 f"{access} · No web access\nThe model may reload. {lifetime}")
+                outcome = agent_tools.Outcome("Schedule task", status="question",
+                                              question=agent_tools.Question(self._schedule.prompt, ()))
             else:
                 outcome = self.window.clocks.apply(outcome.clock, self.window.reply_chat)
         if outcome.status == "question":
             record["label"] = outcome.label
             self._work.pause()
             self._question = outcome.question
-            self.window.question_prompt.ask(self._question, schedule=self._schedule is not None)
+            self.window.question_prompt.ask(self._question, approval_note=approval_note, **approval)
             self.sync_question()
             self.window._update_status()
             self.window.statusBar().showMessage(f"Waiting for your answer in “{self.window._reply_title()}”")
@@ -226,17 +262,95 @@ class ToolFlow(QObject):
         if outcome.status != "approval":
             self._complete(outcome)
             return
-        if outcome.change.kind != "command" and self._approves_itself():
-            self._apply(outcome.change)
+        change = outcome.change
+        mode = self._approval_mode()
+        if mode == ApprovalMode.REVIEW:
+            self._review(change)
+        elif mode == ApprovalMode.ALWAYS and change.kind != "command":
+            self._apply(change)
+        else:
+            self._ask_approval(change)
+
+    def _approval_mode(self):
+        # Tightening applies immediately. Relaxing takes effect on the next turn.
+        current = self.window.agent_tools.approval_mode(self.window.reply_chat["id"])
+        return min(self.session.approval, current)
+
+    def _review(self, change):
+        w = self.window
+        record = self._records[self._next]
+        # A previous delegation in this round may have left a different model loaded.
+        if w.active_model != self._model:
+            self._review_decision(change, "ask_user", "The requesting model is no longer loaded.")
             return
-        record["label"] = outcome.label
+        if change.kind != "command" and change.path in self._rejected_paths:
+            self._review_decision(change, "ask_user", "A change to this path was already rejected this turn.")
+            return
+        user = next((m for m in reversed(w.reply_chat["messages"]) if m.get("role") == "user"), {})
+        try:
+            request = auto_review.request(change, user.get("content"), self._clarifications, w._context_window())
+        except ValueError:
+            request = None
+        if request is None:
+            self._review_decision(change, "ask_user", "The request or proposal could not be reviewed in full.")
+            return
+        label = "Reviewing terminal command…" if change.kind == "command" else f"Reviewing {change.path}…"
+        record.update(label=label, running=True)
+        w.statusBar().showMessage(label)
+        w._render_active()
+        self.chats.generate(auto_review.Review(change), self._model, *request)
+
+    def review_done(self, change, answer, event, error):
+        if self.session is None: return
+        self._review_decision(change, *auto_review.verdict(answer, event, error))
+
+    def _review_decision(self, change, decision, reason):
+        record = self._records[self._next]
+        record.pop("running", None)
+        if record["name"] not in self._allowed() or self._proposal_folder != self.window._workspace_name(self.window.reply_chat)[1]:
+            self._complete(agent_tools.Outcome("Review cancelled", "Workspace or permissions changed.", "cancelled"))
+            return
+        if self._approval_mode() != ApprovalMode.REVIEW or self.window.active_model != self._model:
+            decision, reason = "ask_user", "Review settings or the loaded model changed."
+        command = change.kind == "command"
+        label = auto_review.DECISIONS[decision]
+        if command:
+            label = {"approve": "Recommends running", "ask_user": "Needs your judgment", "reject": "Recommends declining"}[decision]
+        record.update(review_decision=decision, review=f"{label} · {reason}")
+        if command or decision == "ask_user":
+            self._ask_approval(change)
+        elif decision == "reject":
+            self._rejected_paths.add(change.path)
+            self._complete(agent_tools.Outcome(f"Review rejected: {agent_tools.describe(change)}",
+                                              f"Auto Review declined this change. {reason} Do not retry it.", "declined"))
+        else:
+            record.update(label=f"Applying changes to {change.path}…", running=True)
+            self.window._render_active()
+            self._apply(change)
+
+    def _ask_approval(self, change):
+        record = self._records[self._next]
+        record["label"] = agent_tools.describe(change)
         self._work.pause()
-        self._waiting = outcome.change
+        self._waiting = change
         chat = self.window.reply_chat
         self.window._render_active()
         self.window.statusBar().showMessage("Waiting for your approval…")
-        self.window.approval_prompt.ask(outcome.change, chat_title=chat.get("title") or "Conversation",
-                                        folder=self.window._workspace_name(chat)[0], temporary=bool(chat.get("temporary")))
+        self.window.approval_prompt.ask(change, chat_title=chat.get("title") or "Conversation",
+                                        folder=self.window._workspace_name(chat)[0], temporary=bool(chat.get("temporary")),
+                                        review=record.get("review", ""))
+
+    def _start_chat_request(self):
+        proposal = self.chats.pending
+        model_name = self.window._model_name(proposal.model)
+        action = "Consulting" if proposal.action == "consult_model" else "Waiting for"
+        self._records[self._next].update(running=True, label=f"{action} {model_name}")
+        self.window._render_active()
+        self.chats.start()
+
+    def child_done(self, outcome):
+        if self.session is not None:
+            self._complete(outcome)
 
     def _complete(self, outcome):
         self._command_running = False
@@ -248,11 +362,10 @@ class ToolFlow(QObject):
         else:
             self._advance()
 
-    def _approves_itself(self) -> bool:
-        """"Always approve" was chosen when the reply began and still is: switching back to asking takes effect at once."""
-        return self.session.auto_approve and self.window.agent_tools.auto_approves(self.window.reply_chat["id"])
-
     def _apply(self, change):
+        if self._proposal_folder != self.window._workspace_name(self.window.reply_chat)[1]:
+            self._complete(agent_tools.Outcome("Request cancelled", "The workspace changed.", "cancelled"))
+            return
         opener = self.window._workspace_opener(dict(self.window.reply_chat))
         if change.kind == "command":
             record = self._records[self._next]
@@ -302,10 +415,21 @@ class ToolFlow(QObject):
         if self._records[self._next]["name"] not in self._allowed():
             self.sync_question()
             return
-        if self._schedule:
-            outcome = (self.window.clocks.apply(self._schedule, self.window.reply_chat, self._model, self._allowed())
-                       if text == "schedule" else agent_tools.Outcome("Declined follow-up", tool_session.DECLINED, "declined"))
+        if self.chats.pending:
+            if text == "approve":
+                self._work.resume()
+                self._question = None
+                self.window.question_prompt.finish()
+                self.window._update_status()
+                self._start_chat_request()
+                return
+            outcome = agent_tools.Outcome("Declined prompt", tool_session.DECLINED, "declined")
+        elif self._schedule:
+            outcome = (self.window.clocks.apply(self._schedule, self.window.reply_chat, self._model,
+                                                self._schedule_tools & self._allowed())
+                       if text == "approve" else agent_tools.Outcome("Declined task", tool_session.DECLINED, "declined"))
         elif text:
+            self._clarifications.append(dict(question=self._question.text, answer=text))
             outcome = agent_tools.Outcome("Answered a question", text)
         else:
             outcome = agent_tools.Outcome("Declined a question", tool_session.DECLINED, "declined")
@@ -313,8 +437,10 @@ class ToolFlow(QObject):
 
     def _finish_question(self, outcome):
         self._work.resume()
+        self.chats.pending = None
         self._question = None
         self._schedule = None
+        self._schedule_tools = frozenset()
         self.window.question_prompt.finish()
         self.window._update_status()
         self.window.statusBar().clearMessage()
@@ -336,6 +462,11 @@ class ToolFlow(QObject):
     def _carry_on(self):
         message, session = self.window._active_message(), self.session
         session.end_round(self._round_text, self._records, self._round_thinking)
+        # Descriptions also depend on Read files (paths and surrounding lines).
+        allowed = self._allowed()
+        if allowed != self._advertised:
+            self._advertised = allowed
+            session.definitions = agent_tools.definitions(allowed, self._sees, self._options)
         self._records, self._next = [], 0
         self._text_start, self._thinking_start = len(message.get("content", "")), len(message.get("thinking", ""))
         self._break_text = self._break_thinking = True

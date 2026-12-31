@@ -96,26 +96,91 @@ class TimerTests(Case):
             w.clocks._update()
             w.clocks._update()
             beep.assert_called_once()
-        w.clocks.cancel.click()
+        self.assertTrue(w.clocks.alert.isVisible())
+        self.assertEqual(w.clocks.alert.message.text(), "Tea")
+        w.clocks.alert.done.click()
         self.assertNotIn(1, items)
+        self.assertTrue(w.clocks.alert.isHidden())
         w.clocks.dismiss()
         w.close()
         self.assertFalse(items)
         self.assertFalse(w.clocks.tick.isActive())
 
-    def test_follow_up_requires_consent_and_preserves_another_chats_draft(self):
+    def test_simultaneous_reminders_snooze_and_dismiss_without_sending_a_turn(self):
         w = self.w
-        self.switch("schedule_follow_up", "calculate", "create_file")
+        self.switch("set_timer", "set_alarm")
+        self.send()
+        self.asks(call("set_timer", {"seconds": 60, "label": "Tea"}),
+                  call("set_alarm", {"at": "tomorrow 08:00", "label": "Morning walk"}))
+        self.answers()
+        calls = self.generate.call_count
+        w._new_chat()
+        w.composer.setPlainText("draft")
+        clocks = w.clocks
+        alert = clocks.alert
+        with patch("gui.timer_panel.QApplication.beep") as beep, patch("gui.time_tools.time.time", return_value=2000):
+            clocks.items[1].deadline = 1999
+            clocks.items[2].deadline = 1998
+            clocks._update()
+            self.assertTrue(alert.isVisible())
+            self.assertIn("ALARM", alert.heading.text())
+            self.assertEqual(alert.message.text(), "Morning walk")
+            self.assertFalse(clocks.tick.isActive())
+            alert.snooze.click()
+            self.assertEqual(clocks.items[2].deadline, 2300)
+            self.assertTrue(clocks.tick.isActive())
+            self.assertEqual(alert.message.text(), "Tea")
+            alert.done.click()
+            self.assertTrue(alert.isHidden())
+            clocks.items[2].deadline = 2000
+            clocks._update()
+            self.assertEqual(alert.current_id, 2)
+            self.assertEqual(beep.call_count, 3)
+            clocks.remove_chat(clocks.items[2].chat_id)
+            self.assertTrue(alert.isHidden())
+        self.assertFalse(clocks.items)
+        self.assertEqual(self.generate.call_count, calls)
+        self.assertEqual(w.composer.toPlainText(), "draft")
+
+    def test_reminder_waits_for_an_open_dialog_then_stays_until_acknowledged(self):
+        from gui.modal import ModalOverlay
+        w = self.w
+        dialog = ModalOverlay(w)
+        dialog.open()
+        clocks = w.clocks
+        clocks.apply(time_tools.request("set_timer", {"seconds": 60}), w.current_chat)
+        clocks.items[1].deadline = 0
+        with patch("gui.timer_panel.QApplication.beep") as beep:
+            clocks._update()
+            self.assertTrue(clocks.alert.isHidden())
+            self.assertTrue(clocks.tick.isActive())
+            dialog.dismiss()
+            clocks._update()
+            clocks.alert.dismiss()
+            self.assertTrue(clocks.alert.isVisible())
+            self.assertFalse(clocks.tick.isActive())
+            beep.assert_called_once()
+        w.close()
+        self.assertTrue(clocks.alert.isHidden())
+
+    def test_task_requires_consent_and_preserves_another_chats_draft(self):
+        w = self.w
+        self.switch("schedule_task", "calculate", "create_file")
         self.send()
         source = w.current_chat
-        request = call("schedule_follow_up", {"seconds": 60, "prompt": "Review the plan"})
+        request = call("schedule_task", {"seconds": 60, "prompt": "Review the plan"})
         self.asks(request)
         w.question_prompt.decline.click()
         self.assertFalse(w.clocks.items)
         self.asks(request)
         self.assertTrue(w.question_prompt.custom.isHidden())
+        summary = w.question_prompt.accessibleName()
+        for text in ("Review the plan", "1 minute after approval", "Calculator", "No web access"):
+            self.assertIn(text, summary)
+        self.assertNotIn("Create files", summary)
         w.question_prompt.submit.click()
         item = next(iter(w.clocks.items.values()))
+        self.assertEqual(item.tools, {"calculate"})
         item.deadline = 0
         w.clocks._update()
         self.assertTrue(w.clocks.items)
@@ -131,23 +196,27 @@ class TimerTests(Case):
         self.assertEqual([t["function"]["name"] for t in settings["tools"]], ["calculate"])
         self.assertFalse(w.clocks.items)
         self.answers()
+        self.assertTrue(w.clocks.result.isVisible())
+        w.clocks.result.click()
+        self.assertIs(w.current_chat, source)
+        self.assertFalse(w.clocks.unread)
 
-    def test_disabled_follow_up_does_not_run(self):
+    def test_disabled_task_does_not_run(self):
         w = self.w
-        self.switch("schedule_follow_up")
+        self.switch("schedule_task")
         self.send()
-        self.asks(call("schedule_follow_up", {"seconds": 60, "prompt": "Check back"}))
+        self.asks(call("schedule_task", {"seconds": 60, "prompt": "Check back"}))
         w.question_prompt.submit.click()
         self.answers()
-        self.switch("schedule_follow_up")
+        self.switch("schedule_task")
         self.assertFalse(w.clocks.tick.isActive())
         self.assertIn("cancelled", next(iter(w.clocks.items.values())).notice)
 
-    def test_close_cancels_a_queued_follow_up_and_does_not_restore_it(self):
+    def test_close_saves_future_tasks_and_stops_the_session_clock(self):
         w = self.w
-        self.switch("schedule_follow_up")
+        self.switch("schedule_task")
         self.send()
-        self.asks(call("schedule_follow_up", {"seconds": 120, "prompt": "Follow up later"}))
+        self.asks(call("schedule_task", {"seconds": 120, "prompt": "Follow up later"}))
         w.question_prompt.submit.click()
         self.answers()
         self.assertTrue(w.clocks.tick.isActive())
@@ -155,8 +224,10 @@ class TimerTests(Case):
         self.assertFalse(w.clocks.tick.isActive())
         self.assertFalse(w.clocks.items)
         other = self.window()
-        self.assertFalse(other.clocks.items)
-        self.assertFalse(other.clocks.tick.isActive())
+        self.assertEqual(len(other.clocks.items), 1)
+        self.assertTrue(other.clocks.tick.isActive())
+        self.assertIn("Follow up later", other.transcript.toPlainText())
+        self.assertIn("schedule_task", other.agent_tools.enabled_keys)
 
     def test_times_in_the_transcript(self):
         view = self.w.transcript
@@ -164,6 +235,256 @@ class TimerTests(Case):
         self.assertEqual(view._duration(3610), " for 1 hour 10 seconds")
         view.render([dict(role="assistant", status="complete", thinking="...", thinking_seconds=122, content="Done")])
         self.assertIn("Thought for 2 minutes 2 seconds", view.toPlainText())
+
+
+class ChatToolTests(Case):
+    def test_list_models_disambiguates_names_and_omits_speech_and_file_paths(self):
+        w = self.w
+        current, other = self.gguf
+        w.models = [current, dict(other, title=current["title"], size_label="4B"),
+                    dict(other, title="Whisper", architecture="whisper"),
+                    dict(other, title="Qwen3-TTS"), *self.trance]
+        self.switch("list_models", "consult_model", "create_chat", "send_message")
+        self.send()
+        self.assertNotIn(current["title"], json.dumps(self.sent()[1]["tools"]))
+        self.asks(call("list_models", {}))
+        result = self.sent()[0][-1]["content"]
+        self.assertNotIn(self.temp.name, result)
+        rows = json.loads(result)["models"]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(len({r["model_id"] for r in rows}), 4)
+        self.assertTrue(rows[0]["loaded"])
+        self.assertFalse(rows[1]["loaded"])
+        self.assertEqual(rows[1]["parameters"], "4B")
+        self.assertEqual(rows[0]["max_context"], 4096)
+        self.assertGreater(rows[0]["estimated_memory_mib"], 0)
+        self.assertIn("text", rows[0]["capabilities"])
+        self.asks(call("consult_model", {"model":current["title"], "prompt":"Review"}))
+        self.assertEqual(self.reply["tools"][-1]["status"], "error")
+        w.models.reverse()
+        self.asks(call("consult_model", {"model":rows[1]["model_id"], "prompt":"Review", "role":"Editor"}))
+        self.assertIn("Editor", w.question_prompt.accessibleName())
+        w.question_prompt.submit.click()
+        self.assertEqual(self.generate.call_args.args[0], other["path"])
+        self.answers("Check grammar")
+        self.answers()
+
+    def test_list_models_paginates_and_rejects_invalid_offsets(self):
+        w = self.w
+        self.switch("list_models")
+        w.models = [dict(self.gguf[0], path=f"/test/{i}.gguf", title=f"Model {i}") for i in range(13)]
+        self.send()
+        self.asks(call("list_models", {}))
+        page = json.loads(self.sent()[0][-1]["content"])
+        self.assertEqual(len(page["models"]), 10)
+        self.assertEqual(page["next_offset"], 10)
+        self.asks(call("list_models", {"offset":page["next_offset"]}))
+        page = json.loads(self.sent()[0][-1]["content"])
+        self.assertEqual([m["name"] for m in page["models"]], ["Model 10", "Model 11", "Model 12"])
+        self.assertIsNone(page["next_offset"])
+        self.asks(call("list_models", {"offset":-1}))
+        self.assertEqual(self.reply["tools"][-1]["status"], "error")
+        self.answers()
+
+    def test_stop_during_consultation_ends_caller_and_discards_partial_review(self):
+        w = self.w
+        self.switch("consult_model")
+        self.send()
+        self.asks(call("consult_model", {"prompt":"Check this"}))
+        w._delta("Unfinished review")
+        with patch.object(w.engine, "cancel") as cancel:
+            w._stop()
+            cancel.assert_called_once()
+        w._finished({"reason":"cancelled"})
+        self.assertEqual(self.reply["status"], "cancelled")
+        self.assertNotIn("Unfinished review", str(self.reply))
+        self.assertNotIn("Command stopped", str(self.reply))
+        self.assertIsNone(w.flow.chats.active)
+        self.assertFalse(w._busy)
+
+    def test_current_model_is_automatic_isolated_and_limited_per_turn(self):
+        w = self.w
+        w.models = [self.gguf[0]]
+        self.switch("consult_model")
+        self.send("Original context")
+        for i in range(3):
+            self.asks(call("consult_model", {"role":"Editor", "prompt":"Check grammar"}))
+            self.assertFalse(w.question_prompt.isVisible())
+            self.assertEqual(self.generate.call_args.args[0], self.gguf[0]["path"])
+            prompt, settings = self.sent()
+            self.assertEqual(prompt, [{"role":"user", "content":"Role: Editor\n\nCheck grammar"}])
+            self.assertNotIn("tools", settings)
+            self.assertEqual(w.flow.session.calls, i + 1)
+            self.answers("Review result")
+            self.assertEqual(self.sent()[0][-1]["content"], "Review result")
+        self.asks(call("consult_model", {"prompt":"Fourth"}))
+        self.assertIn("limit reached", self.sent()[0][-1]["content"])
+        self.assertEqual(len(w.chats), 1)
+        self.answers()
+        self.send("Next turn")
+        self.asks(call("consult_model", {"prompt":"New review"}))
+        self.assertIsNotNone(w.flow.chats.active)
+        self.answers("Feedback")
+        self.answers()
+
+    def test_consultation_counts_towards_general_limit_and_cannot_run_nested_calls(self):
+        w = self.w
+        self.switch("consult_model", "calculate")
+        w.agent_tools.limit_spin.setValue(1)
+        self.send()
+        self.asks(call("consult_model", {"prompt":"Check"}))
+        self.asks(call("calculate", {"expression":"3+5"}), text="Review")
+        self.assertEqual(len(self.reply["tools"]), 1)
+        self.assertEqual(self.sent()[1]["tool_choice"], "none")
+        self.assertEqual(self.sent()[0][-1]["content"], "Review")
+        self.answers()
+
+
+    def test_delegate_and_restore_caller_without_leaking_work_or_draft(self):
+        w = self.w
+        self.switch("consult_model")
+        self.send("Review")
+        source = w.current_chat
+        self.asks(call("consult_model", {"prompt":"Check this claim", "model":"Llama Tiny"}))
+        self.assertIn("Llama Tiny", w.question_prompt.accessibleName())
+        w.question_prompt.submit.click()
+        model, prompt, settings = self.generate.call_args.args
+        self.assertEqual(model, self.gguf[1]["path"])
+        self.assertEqual(prompt, [{"role":"user","content":"Check this claim"}])
+        self.assertNotIn("tools", settings)
+        w._new_chat()
+        w.composer.setPlainText("keep me")
+        self.load(self.gguf[1])
+        w._thinking_delta("Internal review")
+        self.answers("Independent verdict")
+        model, prompt, settings = self.generate.call_args.args
+        self.assertEqual(model, self.gguf[0]["path"])
+        self.assertEqual(prompt[-1]["content"], "Independent verdict")
+        self.assertNotIn("Internal review", str(source["messages"]))
+        self.assertEqual(len(w.chats), 1)
+        self.load(self.gguf[0])
+        self.answers("Final")
+        self.assertEqual(source["messages"][-1]["content"], "Final")
+        self.assertEqual(w.composer.toPlainText(), "keep me")
+
+    def test_create_list_send_and_read(self):
+        w = self.w
+        self.switch("list_chats", "create_chat", "send_message", "get_response")
+        self.send()
+        self.asks(call("create_chat", {"prompt":"Start a list", "title":"Groceries", "return_response":False,
+                                        "model":"Llama Tiny"}))
+        w.question_prompt.submit.click()
+        self.answers("Eggs")
+        self.assertEqual(self.generate.call_args.args[0], self.gguf[0]["path"])
+        self.assertNotIn("Eggs", self.sent()[0][-1]["content"])
+        chat = w.chats[0]
+        key = chat["id"]
+        self.assertEqual(chat["messages"][-1]["content"], "Eggs")
+        request = chat["messages"][-1]["request_id"]
+        self.asks(call("list_chats", {}))
+        self.assertIn(key, self.sent()[0][-1]["content"])
+        self.assertNotIn("Eggs", self.sent()[0][-1]["content"])
+        self.asks(call("send_message", {"chat_id":key, "prompt":"Add milk"}))
+        w.question_prompt.submit.click()
+        self.assertEqual([m["content"] for m in self.sent()[0]], ["Start a list","Eggs","Add milk"])
+        self.answers("Eggs and milk")
+        self.assertIn("Eggs and milk", self.sent()[0][-1]["content"])
+        self.asks(call("get_response", {"chat_id":key, "request_id":request}))
+        self.assertEqual(self.sent()[0][-1]["content"], "Eggs")
+        self.answers()
+
+    def test_chat_response_can_continue_past_the_output_limit(self):
+        w = self.w
+        self.switch("create_chat", "get_response")
+        self.send()
+        self.asks(call("create_chat", {"prompt":"Write a long answer", "return_response":False}))
+        w.question_prompt.submit.click()
+        self.answers("x" * agent_tools.RESULT_CHARS + "tail")
+        key = w.chats[0]["id"]
+        self.asks(call("get_response", {"chat_id":key}))
+        self.assertIn(f"offset={agent_tools.RESULT_CHARS}", self.sent()[0][-1]["content"])
+        self.asks(call("get_response", {"chat_id":key, "offset":agent_tools.RESULT_CHARS}))
+        self.assertEqual(self.sent()[0][-1]["content"], "tail")
+        self.answers()
+
+    def test_decline_and_failed_child_do_not_create_chats(self):
+        w = self.w
+        self.switch("create_chat")
+        self.send()
+        self.asks(call("create_chat", {"prompt":"Private"}))
+        w.question_prompt.decline.click()
+        self.assertEqual(len(w.chats), 1)
+        self.asks(call("create_chat", {"prompt":"Try again"}))
+        w.question_prompt.submit.click()
+        w._failed("Load failed")
+        self.assertEqual(self.reply["tools"][-1]["status"], "error")
+        self.assertEqual(len(w.chats), 1)
+        self.answers()
+
+
+class TaskTests(Case):
+    def test_virtual_message_controls_and_recurrence(self):
+        w = self.w
+        self.switch("schedule_task")
+        self.send()
+        self.asks(call("schedule_task", {"at":"tomorrow 08:00", "repeat":"daily", "prompt":"First prompt"}))
+        self.assertIn("Daily", w.question_prompt.accessibleName())
+        w.question_prompt.submit.click()
+        self.answers()
+        view, panel = w.transcript, w.clocks
+        self.assertEqual(len(w.current_chat["messages"]), 2)
+        self.assertIn("First prompt", view.toPlainText())
+        self.assertEqual(view._footers[-1][0], -2)
+        view._activate(-2, "copy")
+        self.assertEqual(self.app.clipboard().text(), "First prompt")
+        view._activate(-2, "edit")
+        self.assertTrue(panel.editor.isVisible())
+        panel.editor.prompt.setPlainText("Revised task")
+        panel.editor.save.click()
+        self.assertIn("Revised task", view.toPlainText())
+        panel.open()
+        panel.adjust.click()
+        self.assertTrue(panel.items[1].paused)
+        panel.adjust.click()
+        first = panel.items[1].deadline
+        panel.skip.click()
+        self.assertGreater(panel.items[1].deadline, first)
+        panel.dismiss()
+        panel.items[1].deadline = 1000
+        panel._update()
+        self.assertIn("Revised task", self.sent()[0][-1]["content"])
+        self.assertGreater(panel.items[1].seconds(), 0)
+        self.answers()
+        self.assertIn("Complete", panel.items[1].last_run)
+        view._activate(-2, "delete")
+        view._activate(-2, "delete")
+        self.assertFalse(panel.items)
+        self.assertFalse(view.task_messages)
+        self.assertEqual(len(w.current_chat["messages"]), 4)
+
+    def test_missed_runs_skipped_on_restart(self):
+        from datetime import datetime, timedelta
+        w = self.w
+        self.switch("schedule_task")
+        self.send()
+        self.asks(call("schedule_task", {"at":"tomorrow 08:00", "repeat":"custom", "days":["Mon","Fri"], "prompt":"Check in"}),
+                  call("schedule_task", {"seconds":60, "prompt":"One time"}))
+        w.question_prompt.submit.click()
+        self.wait_for_tools()
+        w.question_prompt.submit.click()
+        self.answers()
+        w.close()
+        now = datetime.now()+timedelta(days=14)
+        with patch("gui.time_tools.time.time", return_value=now.timestamp()):
+            other = self.window()
+            self.assertEqual(len(other.clocks.items), 1)
+            item = next(iter(other.clocks.items.values()))
+            self.assertEqual(item.request.prompt, "Check in")
+            self.assertGreater(item.seconds(), 0)
+            when = datetime.fromtimestamp(item.deadline)
+            self.assertIn(when.weekday(), (0,4))
+            self.assertEqual(when.hour, 8)
+
 
 
 class QuestionTests(Case):
@@ -179,7 +500,7 @@ class QuestionTests(Case):
 
     def test_explicit_choice_keeps_draft_and_counts_as_one_tool_call(self):
         w = self.w
-        w.agent_tools.approval.setCurrentIndex(1)
+        w.agent_tools.approval.setCurrentIndex(2)
         card = self.ask()
         self.assertTrue(card.isVisible())
         self.assertFalse(card.submit.isEnabled())
@@ -329,18 +650,18 @@ class SwitchTests(Case):
         self.assertNotIn("network", panel.options.protections)
         page.timeout.setValue(42)
         page.output.setValue(25000)
-        page.approval.setCurrentIndex(1)
-        self.assertEqual(panel.approval.currentIndex(), 1)
+        page.approval.setCurrentIndex(2)
+        self.assertEqual(panel.approval.currentIndex(), 2)
         panel.approval.setCurrentIndex(0)
         page.limit_spin.setValue(25)
         self.assertEqual(panel.limit, 25)
         panel.limit_spin.setValue(26)
         self.assertEqual(page.limit_spin.value(), 26)
-        self.assertFalse(panel.auto_approves(w.current_chat["id"]))
+        self.assertFalse(panel.approval_mode(w.current_chat["id"]))
         w._new_chat()
-        self.assertTrue(panel.auto_approves(w.current_chat["id"]))
+        self.assertEqual(panel.approval_mode(w.current_chat["id"]), tool_session.ApprovalMode.ALWAYS)
         panel.reset_approval(w.current_chat["id"])
-        self.assertFalse(panel.auto_approves(w.current_chat["id"]))
+        self.assertFalse(panel.approval_mode(w.current_chat["id"]))
         w.close()
         again = self.window()
         controls = again.tools_page
@@ -348,8 +669,8 @@ class SwitchTests(Case):
         controls.restore_protections.click()
         self.assertTrue(all(s.isChecked() for s in controls.protections.values()))
         self.assertEqual((controls.timeout.value(), controls.output.value()), (42, 25000))
-        self.assertEqual((controls.limit_spin.value(), controls.approval.currentIndex()), (26, 1))
-        self.assertTrue(again.agent_tools.auto_approves(again.current_chat["id"]))
+        self.assertEqual((controls.limit_spin.value(), controls.approval.currentIndex()), (26, 2))
+        self.assertEqual(again.agent_tools.approval_mode(again.current_chat["id"]), tool_session.ApprovalMode.ALWAYS)
 
     def test_visibility_and_defaults_persist_but_individual_overrides_do_not(self):
         w = self.w
@@ -380,19 +701,44 @@ class SwitchTests(Case):
         self.assertNotIn("terminal_command", w.agent_tools.enabled_keys)
         w.terminal_consent.confirm_button.click()
         self.assertEqual(w.agent_tools.enabled_keys, set(w.agent_tools.switches) - {"read_file", "calculate"})
-        self.assertFalse(w.agent_tools.auto_approves(w.current_chat["id"]))
+        self.assertFalse(w.agent_tools.approval_mode(w.current_chat["id"]))
         w.agent_tools.actions["tool_utilities"].none.click()
         self.assertTrue(time_tools.TOOLS.keys() <= w.agent_tools.enabled_keys)
         w.agent_tools.actions["tool_time"].none.click()
+        w.agent_tools.actions["tool_chats"].none.click()
         self.assertEqual(w.agent_tools.enabled_keys, set(agent_tools.WORKSPACE) - {"read_file"})
         w.tools.actions.none.click()
         self.assertFalse(w.tools.enabled_keys)
 
+    def test_universal_controls_precede_all_sections_and_fit_the_sidebar(self):
+        w = self.w
+        w.panel_tabs[1].click()
+        self.app.processEvents()
+        scroll = w.panel_stack.currentWidget()
+        self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+        top = w.agent_tools
+        controls = [top.limit_row, top.folder_button, top.approval_label, top.approval, top.approval_note]
+        for above, below in zip(controls, controls[1:]):
+            self.assertLess(above.geometry().bottom(), below.y())
+        for section in [w.tools.section, *top.sections.values()]:
+            self.assertGreater(section.mapTo(top, section.rect().topLeft()).y(), top.approval_note.geometry().bottom())
+            self.assertLess(section.mapTo(top, section.rect().topRight()).x(), scroll.viewport().width())
+
+    def test_approval_stays_above_collapsed_workspace_and_respects_hidden_tools(self):
+        panel = self.w.agent_tools
+        self.w.panel_tabs[1].click()
+        panel.sections["tool_workspace"].set_expanded(False)
+        for hidden in (set(), set(agent_tools.WORKSPACE), set()):
+            panel.configure(set(), hidden)
+            for widget in (panel.approval_label, panel.approval, panel.approval_note):
+                self.assertEqual(widget.isVisibleTo(panel), not hidden)
+        self.assertTrue(panel.folder_button.isVisibleTo(panel))
+
     def test_every_tool_starts_off_and_each_is_its_own_switch(self):
         w = self.w
         w.panel_tabs[1].click()
-        self.assertEqual(set(w.agent_tools.switches), set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES) | set(time_tools.TOOLS))
-        self.assertEqual(len(w.agent_tools.switches), 24)
+        self.assertEqual(set(w.agent_tools.switches), set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES) | set(time_tools.TOOLS) | set(agent_tools.CHATS))
+        self.assertEqual(len(w.agent_tools.switches), 29)
         self.assertFalse(any(s.isChecked() for s in w.agent_tools.switches.values()))
         self.send()
         self.assertNotIn("tools", self.sent()[1])
@@ -459,7 +805,7 @@ class FlowTests(Case):
     def test_command_requires_approval_for_each_call_even_on_auto_approve(self, run, available):
         w = self.w
         self.switch("terminal_command")
-        w.agent_tools.approval.setCurrentIndex(1)
+        w.agent_tools.approval.setCurrentIndex(2)
         self.send()
         command = call("terminal_command", {"action": "Show the result", "reason": "Check the output", "command": "echo 42"})
         self.asks(command, command)
@@ -715,6 +1061,39 @@ class FlowTests(Case):
             self.assertEqual(self.generate.call_count, calls)
             self.assertFalse((self.folder / "s.txt").exists())
 
+    def test_one_diff_and_one_write_for_an_edit_batch(self):
+        self.send()
+        self.folder.mkdir(parents=True, exist_ok=True)
+        path = self.folder / "test.txt"
+        path.write_text("first\nuntouched\nlast")
+        self.asks(call("edit_file", {"path":"test.txt", "edits":[
+            {"old_text":"first", "new_text":"one"}, {"old_text":"last", "new_text":"two"}]}))
+        prompt = self.w.approval_prompt
+        self.assertIn("2 edits", prompt.title.text())
+        diff = prompt.preview.toPlainText()
+        self.assertIn("+one", diff)
+        self.assertIn("+two", diff)
+        self.assertEqual(path.read_text(), "first\nuntouched\nlast")
+        prompt.approve_button.click()
+        self.wait_for_tools()
+        self.assertEqual(path.read_text(), "one\nuntouched\ntwo")
+        self.assertEqual(self.w.flow.session.calls, 1)
+        self.assertFalse(prompt.isVisible())
+        self.answers()
+
+    def test_definitions_track_revoked_access_between_calls(self):
+        self.switch("count_text", "search")
+        self.send()
+        self.switch("read_file")
+        self.asks(call("calculate", {"expression":"1+1"}))
+        definitions = {d["function"]["name"]: d["function"] for d in self.sent()[1]["tools"]}
+        self.assertNotIn("read_file", definitions)
+        self.assertNotIn("path", definitions["count_text"]["parameters"]["properties"])
+        self.switch("read_file")
+        self.asks(call("search", {"text":"one two three", "query":"two"}))
+        self.assertIn("read_file", [d["function"]["name"] for d in self.sent()[1]["tools"]])
+        self.answers()
+
     def test_a_tool_switched_off_while_a_reply_runs_no_longer_works(self):
         w = self.w
         self.create(path="a.txt")
@@ -801,8 +1180,8 @@ class FlowTests(Case):
         w.transcript.render(w.current_chat["messages"])
         shown = w.transcript.toPlainText()
         self.assertIn("Worked for", shown)
-        self.assertIn("2 tool calls", shown)
-        self.assertIn("1 failed", shown)
+        self.assertNotIn("tool call", shown)
+        self.assertNotIn("1 failed", shown)
         self.assertIn("It is 42.", shown)
         self.assertNotIn("6*7", shown)
         w.transcript.anchorClicked.emit(QUrl("work:1"))
@@ -1027,13 +1406,213 @@ class FlowTests(Case):
         self.assertTrue((self.folder / "notes.md").exists())
 
 
+class AutoReviewTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.switch("create_file", "edit_file", "rename_file", "create_folder")
+        self.w.agent_tools.approval.setCurrentIndex(1)
+        self.create = call("create_file", {"path": "notes.md", "content": "hello"})
+
+    def decide(self, decision="approve", reason="Fits the request."):
+        self.answers(json.dumps(dict(decision=decision, reason=reason)))
+        self.wait_for_tools()
+
+    def test_modes_saved_default_and_old_boolean(self):
+        w = self.w
+        mode = tool_session.ApprovalMode
+        self.assertEqual(mode.load({"auto_approve_files": True}), mode.ALWAYS)
+        self.assertEqual(mode.load({"workspace_approval": "unknown", "auto_approve_files": True}), mode.ASK)
+        self.assertEqual(w.agent_tools.approval.currentText(), "Auto Review")
+        w.tools_page.approval.setCurrentIndex(1)
+        w.agent_tools.approval.setCurrentIndex(0)
+        w.close()
+        again = self.window()
+        self.assertEqual(again.agent_tools.approval.currentText(), "Auto Review")
+        self.assertEqual(again.tools_page.approval.currentIndex(), 1)
+
+    def test_approved_change_is_isolated_and_free_even_at_the_turn_limit(self):
+        w = self.w
+        w.agent_tools.limit_spin.setValue(1)
+        self.send("Write hello in notes.md")
+        self.asks(self.create, text="My private draft")
+        self.assertFalse((self.folder / "notes.md").exists())
+        prompt, settings = self.sent()
+        self.assertEqual(len(prompt), 1)
+        self.assertIn("Write hello in notes.md", prompt[0]["content"])
+        self.assertNotIn("private draft", prompt[0]["content"])
+        self.assertNotIn("tools", settings)
+        self.assertFalse(settings["thinking"])
+        self.assertEqual(self.generate.call_args.args[0], w.active_model)
+        w._thinking_delta("private review reasoning")
+        self.decide()
+        self.assertEqual((self.folder / "notes.md").read_text(), "hello")
+        self.assertEqual(w.flow.chats.consultations, 0)
+        self.assertEqual(w.flow.session.calls, 1)
+        self.assertEqual(self.sent()[1]["tool_choice"], "none")
+        self.assertNotIn("Fits the request", str(self.sent()[0]))
+        self.assertNotIn("private review reasoning", str(self.reply))
+        record = self.reply["tools"][0]
+        record["open"] = True
+        detail = w.transcript._tool_html(1, 0, record)
+        self.assertIn("Auto-approved", detail)
+        self.assertIn("Auto Review", detail)
+        self.assertIn("Fits the request", detail)
+        self.answers()
+
+    def test_rejected_change_is_blocked_and_retry_escalates(self):
+        self.send("Make a folder only")
+        self.asks(self.create, self.create)
+        self.decide("reject", "Unrequested file.")
+        self.assertFalse((self.folder / "notes.md").exists())
+        self.assertEqual(self.reply["tools"][0]["status"], "declined")
+        self.assertIn("already rejected", self.w.approval_prompt.summary.text())
+        self.assertEqual(self.generate.call_count, 2)
+        self.w.approval_prompt.decline_button.click()
+        self.assertIn("Unrequested file", str(self.sent()[0]))
+        self.answers()
+
+    def test_ask_user_shows_original_change_and_can_be_approved(self):
+        self.send()
+        self.asks(self.create)
+        self.decide("ask_user", "Is this the correct folder?")
+        panel = self.w.approval_prompt
+        self.assertTrue(panel.isVisible())
+        self.assertIn("correct folder?", panel.summary.text())
+        self.assertEqual(panel.preview.toPlainText(), "hello")
+        panel.approve_button.click()
+        self.answers()
+        self.assertEqual((self.folder / "notes.md").read_text(), "hello")
+
+    def test_incomplete_reviews_do_not_write(self):
+        self.send()
+        for text, event in [
+            ('{"decision":"approve"}', {}),
+            ('{"decision":"reject","decision":"approve","reason":"fine"}', {}),
+            ('{"decision":"approve","reason":"ok"}', {"reason":"length"}),
+            ('{"decision":"approve","reason":"ok"}', {"tool_calls":[self.create]}),
+            ("approval", {}),
+            ("", {"error": True}),
+        ]:
+            self.asks(self.create)
+            self.w._delta(text)
+            if event.get("error"): self.w._failed("no context")
+            else: self.w._finished({"reason":"stop", **event})
+            self.assertTrue(self.w.approval_prompt.isVisible())
+            self.w.approval_prompt.decline_button.click()
+        self.answers()
+        self.assertFalse((self.folder / "notes.md").exists())
+
+    def test_large_request_never_truncated_into_an_approval(self):
+        self.send()
+        self.asks(call("create_file", {"path":"big.txt", "content":"x"*60000}))
+        self.assertEqual(self.generate.call_count, 1)
+        self.assertIn("in full", self.w.approval_prompt.summary.text())
+        self.w.approval_prompt.stop_button.click()
+
+    def test_review_includes_user_clarification_and_validates_commands_before_review(self):
+        self.switch("ask_user", "terminal_command")
+        self.send("Save a note in my preferred format")
+        self.asks(call("ask_user", {"question":"Which format?", "options":["Markdown", "Text"]}))
+        self.w.flow.answer("Markdown")
+        self.asks(call("terminal_command", {"command":"echo hello", "action":"Print text"}),
+                  call("terminal_command", {"command":"echo a && echo b", "action":"Print text", "reason":"Check"}),
+                  self.create)
+        self.assertEqual([r["status"] for r in self.reply["tools"][1:3]], ["error", "error"])
+        self.assertIn("Markdown", self.sent()[0][0]["content"])
+        self.decide()
+        self.answers()
+
+    def test_stop_wins_over_late_approval(self):
+        self.send()
+        self.asks(self.create)
+        with patch.object(self.w.engine, "cancel") as stop:
+            self.w._stop()
+            stop.assert_called_once()
+        self.decide()
+        self.assertEqual(self.reply["status"], "cancelled")
+        self.assertFalse((self.folder / "notes.md").exists())
+
+    def test_tightening_approval_and_disabling_tool_during_review(self):
+        self.send()
+        self.asks(self.create)
+        self.w.agent_tools.approval.setCurrentIndex(0)
+        self.decide()
+        self.assertTrue(self.w.approval_prompt.isVisible())
+        self.w.approval_prompt.stop_button.click()
+        self.w.agent_tools.approval.setCurrentIndex(1)
+        self.send()
+        self.asks(self.create)
+        self.switch("create_file")
+        self.decide()
+        self.assertFalse((self.folder / "notes.md").exists())
+        self.assertEqual(self.reply["tools"][0]["status"], "cancelled")
+        self.answers()
+
+    def test_auto_review_gets_every_edit_and_only_one_decision(self):
+        self.send("Replace both words")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        path = self.folder / "test.txt"
+        path.write_text("first last")
+        edits = [{"old_text":"first", "new_text":"one"}, {"old_text":"last", "new_text":"two"}]
+        self.asks(call("edit_file", dict(path="test.txt", edits=edits)))
+        payload = json.loads(self.sent()[0][0]["content"].splitlines()[-1])
+        self.assertEqual(payload["proposal"]["edits"], edits)
+        self.decide()
+        self.assertEqual(path.read_text(), "one two")
+        self.assertEqual(self.generate.call_count, 3)
+        self.assertEqual(self.w.flow.session.calls, 1)
+        self.answers()
+
+    def test_edit_and_rename_revalidate_the_file_after_review(self):
+        self.send()
+        self.folder.mkdir(parents=True, exist_ok=True)
+        file = self.folder / "notes.md"
+        file.write_text("earlier")
+        self.asks(call("edit_file", {"path":"notes.md", "old_text":"earlier", "new_text":"now"}),
+                  call("rename_file", {"path":"notes.md", "new_path":"later.md"}))
+        self.assertIn("earlier", str(self.sent()[0]))
+        file.write_text("another edit")
+        self.decide()
+        self.assertIn("later.md", str(self.sent()[0]))
+        file.write_text("edited again!")
+        self.decide()
+        self.assertEqual(file.read_text(), "edited again!")
+        self.assertEqual([r["status"] for r in self.reply["tools"]], ["error", "error"])
+        self.answers()
+
+    @patch("gui.terminal.run", return_value=(True, "ok"))
+    def test_command_reviews_are_advisory_and_only_apply_to_original(self, run):
+        self.switch("terminal_command")
+        self.send("Print 42")
+        args = dict(command="echo 42", action="Print a number", reason="Check the output")
+        for decision in ("approve", "ask_user", "reject"):
+            self.asks(call("terminal_command", args))
+            for value in args.values(): self.assertIn(value, self.sent()[0][0]["content"])
+            self.decide(decision, "A <test>.")
+            run.assert_not_called()
+            panel = self.w.approval_prompt
+            self.assertTrue(panel.isVisible())
+            self.assertIn("A &lt;test&gt;.", panel.summary.text())
+            if decision != "approve": panel.decline_button.click()
+            else:
+                panel.preview.setPlainText("echo 43")
+                self.assertIn("has not been reviewed", panel.summary.text())
+                self.assertNotIn("A &lt;test&gt;", panel.summary.text())
+                panel.decline_button.click()
+        self.asks(call("terminal_command", args))
+        self.decide()
+        self.w.approval_prompt.approve_button.click()
+        self.answers()
+        run.assert_called_once()
+
+
 class ApprovalChoiceTests(Case):
     def setUp(self):
         super().setUp()
-        self.switch(*WORKSPACE, "create_folder", "rename_file", "search_files")
+        self.switch(*WORKSPACE, "create_folder", "rename_file", "search")
 
     def pick(self, always):
-        self.w.agent_tools.approval.setCurrentIndex(int(always))
+        self.w.agent_tools.approval.setCurrentIndex(2 if always else 0)
 
     def test_asking_is_the_default_and_covers_folders_and_renames(self):
         w = self.w
@@ -1054,7 +1633,7 @@ class ApprovalChoiceTests(Case):
         self.asks(call("rename_file", {"path": "a.txt", "new_path": "site/b.txt"}))
         w.approval_prompt.approve_button.click(); self.wait_for_tools()
         self.assertEqual((self.folder / "site" / "b.txt").read_text(), "hi")
-        self.asks(call("search_files", {"query": "HI"}))
+        self.asks(call("search", {"query": "HI"}))
         self.assertIn("site/b.txt:1: hi", self.sent()[0][-1]["content"])
         self.answers()
 
@@ -1079,7 +1658,7 @@ class ApprovalChoiceTests(Case):
         w._new_chat()
         self.assertEqual(w.agent_tools.approval.currentIndex(), 0)
         w.current_chat = first; w._display_chat()
-        self.assertEqual(w.agent_tools.approval.currentIndex(), 1)
+        self.assertEqual(w.agent_tools.approval.currentIndex(), 2)
         w.close()
         again = self.window()
         again.current_chat = next(c for c in again.chats if c["id"] == first["id"]); again._display_chat()
@@ -1129,7 +1708,7 @@ class NamingTests(Case):
 
     def test_an_unnamed_chat_is_asked_for_a_name_and_the_folder_follows(self):
         w = self.w
-        w.agent_tools.approval.setCurrentIndex(1)
+        w.agent_tools.approval.setCurrentIndex(2)
         self.send("help me plan a trip to Kyoto")
         folder = self.folder
         self.asks(call("create_file", {"path": "plan.md", "content": "x"}))
@@ -1179,7 +1758,7 @@ class NamingTests(Case):
 
     def test_renaming_by_hand_moves_the_folder_and_keeps_the_id(self):
         w = self.w
-        w.agent_tools.approval.setCurrentIndex(1)
+        w.agent_tools.approval.setCurrentIndex(2)
         self.send("first words"); self.asks(call("create_file", {"path": "a.txt", "content": "x"})); self.answers()
         chat = w.current_chat
         w._apply_rename(chat["id"], "Renamed: by hand?")
@@ -1206,6 +1785,98 @@ class NamingTests(Case):
 class ServerTests(WindowCase):
     """The whole way through: a server that streams tool calls in pieces, the real backend and the real window."""
     use_fakes = True
+
+    def test_search_and_multi_edit_through_local_server(self):
+        log = Path(self.temp.name) / "requests.jsonl"
+        script = [{"calls":[("create_file", {"path":"guide.md", "content":"first entry\nlast entry"})]},
+                  {"calls":[("search", {"path":"guide.md", "query":"entry"})]},
+                  {"calls":[("edit_file", {"path":"guide.md", "edits":[{"old_text":"first", "new_text":"one"},
+                                                                       {"old_text":"last", "new_text":"two"}]})]},
+                  {"calls":[("read_file", {"path":"guide.md", "start_line":2, "end_line":2})]},
+                  {"text":"Done."}]
+        with patch.dict(os.environ, {"FAKE_TOOL_SCRIPT": json.dumps(script), "FAKE_REQUEST_LOG": str(log)}):
+            w = self.window()
+            w._load_model(self.gguf[0]["path"])
+            self.idle(w)
+            for tool in ("create_file", "edit_file", "search", "read_file"):
+                w.agent_tools.switches[tool].click()
+            w.agent_tools.approval.setCurrentIndex(2)
+            w.composer.setPlainText("Update both entries")
+            w._send_chat()
+            self.idle(w)
+        requests = list(map(json.loads, log.read_text().splitlines()))
+        self.assertIn("2 matches", requests[2]["messages"][-1]["content"])
+        self.assertEqual(requests[-1]["messages"][-1]["content"], "two entry")
+        self.assertEqual((w.workspace_dir / w.current_chat["workspace"] / "guide.md").read_text(), "one entry\ntwo entry")
+
+    def test_auto_review_uses_same_server_without_consult_tool(self):
+        log = Path(self.temp.name) / "requests.jsonl"
+        script = [{"calls": [("create_file", {"path":"notes.md", "content":"hello"})]},
+                  {"text":json.dumps({"decision":"approve", "reason":"As requested."})}, {"text":"Saved."}]
+        with patch.dict(os.environ, {"FAKE_TOOL_SCRIPT": json.dumps(script), "FAKE_REQUEST_LOG": str(log)}):
+            w = self.window()
+            w._load_model(self.gguf[0]["path"])
+            self.idle(w)
+            pid = w.engine.llama.process.processId()
+            w.agent_tools.switches["create_file"].click()
+            w.agent_tools.approval.setCurrentIndex(1)
+            w.composer.setPlainText("Write hello to notes.md")
+            w._send_chat()
+            self.idle(w)
+        self.assertEqual(w.engine.llama.process.processId(), pid)
+        self.assertEqual(w.current_chat["messages"][-1]["content"], "Saved.")
+        self.assertEqual((w.workspace_dir / w.current_chat["workspace"] / "notes.md").read_text(), "hello")
+        first, review, resumed = map(json.loads, log.read_text().splitlines())
+        self.assertNotIn("tools", review)
+        self.assertIn("schema", review["response_format"])
+        self.assertNotIn("response_format", resumed)
+        self.assertEqual(resumed["messages"][0], first["messages"][0])
+
+    def test_consult_current_reuses_loaded_server_and_resumes_original_prompt(self):
+        log = Path(self.temp.name) / "requests.jsonl"
+        script = [{"calls": [("consult_model", {"prompt":"Check this draft"})]},
+                  {"text":"Reviewed"}, {"text":"Final response"}]
+        with patch.dict(os.environ, {"FAKE_TOOL_SCRIPT": json.dumps(script), "FAKE_REQUEST_LOG": str(log)}):
+            w = self.window()
+            w._load_model(self.gguf[0]["path"])
+            self.idle(w)
+            pid = w.engine.llama.process.processId()
+            w.agent_tools.switches["consult_model"].click()
+            w.composer.setPlainText("Original question")
+            w._send_chat()
+            self.idle(w)
+        self.assertEqual(w.engine.llama.process.processId(), pid)
+        self.assertEqual(w.current_chat["messages"][-1]["content"], "Final response")
+        first, review, resumed = map(json.loads, log.read_text().splitlines())
+        self.assertNotIn("tools", review)
+        self.assertEqual(review["messages"], [{"role":"user", "content":"Check this draft"}])
+        self.assertEqual(resumed["messages"][0], first["messages"][0])
+        self.assertEqual(resumed["messages"][-1]["content"], "Reviewed")
+
+    def test_an_independent_review_switches_servers_then_returns_to_caller(self):
+        log = Path(self.temp.name) / "requests.jsonl"
+        script = [{"calls": [("consult_model", {"prompt":"Check the draft", "model":"Llama Tiny"})]}]
+        with patch.dict(os.environ, {"FAKE_TOOL_SCRIPT": json.dumps(script), "FAKE_REQUEST_LOG": str(log)}):
+            w = self.window()
+            w._load_model(self.gguf[0]["path"])
+            self.idle(w)
+            w.agent_tools.switches["consult_model"].click()
+            w.composer.setPlainText("go")
+            w._send_chat()
+            self.assertTrue(pump(self.app, lambda: w.question_prompt.isVisible(), 20))
+            os.environ["FAKE_TOOL_SCRIPT"] = json.dumps([{"text":"Reviewed"}])
+            def switch_back(info):
+                if info["model"] == self.gguf[1]["path"]:
+                    os.environ["FAKE_TOOL_SCRIPT"] = json.dumps([{"text":"My answer"}])
+            w.engine.loaded.connect(switch_back)
+            w.question_prompt.submit.click()
+            self.idle(w)
+        self.assertEqual(w.active_model, self.gguf[0]["path"])
+        self.assertEqual(w.current_chat["messages"][-1]["content"], "My answer")
+        first, review, resumed = map(json.loads, log.read_text().splitlines())
+        self.assertNotIn("tools", review)
+        self.assertEqual(review["messages"][-1]["content"], "Check the draft")
+        self.assertEqual(resumed["messages"][-1]["content"], "Reviewed")
 
     def test_a_reply_uses_tools_and_finishes(self):
         log = Path(self.temp.name) / "requests.jsonl"

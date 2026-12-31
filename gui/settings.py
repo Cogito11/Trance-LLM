@@ -638,7 +638,8 @@ class ToolsPage(QWidget):
         ("Shared context", "Include these details with each message so the model can use them without asking.", OPTIONS),
         ("Workspace", "Let the model work with files in the chat’s workspace. File changes still follow your approval setting.", GROUPS["tool_workspace"][1]),
         ("Utilities", "Give the model local tools for calculations, text, data and conversation tasks.", GROUPS["tool_utilities"][1]),
-        ("Time & scheduling", "Clocks run only while TranceLLM is open. Scheduled replies always ask first.", GROUPS["tool_time"][1]),
+        ("Chats & models", "List chats and models or get a fresh answer. Using the loaded model is automatic. Switching models or sending messages to chats asks first.", GROUPS["tool_chats"][1]),
+        ("Time & scheduling", "Timers and alarms show reminders. Scheduled tasks need approval and run while the app is open.", GROUPS["tool_time"][1]),
     )
 
     def __init__(self, preferences):
@@ -737,9 +738,9 @@ class ToolsPage(QWidget):
         low, high = tool_session.LIMIT_RANGE
         self.limit_spin = spin("Tool calls per turn", tool_session.LIMIT_RANGE,
                                limit if type(limit) is int and low <= limit <= high else tool_session.DEFAULT_LIMIT)
-        self.approval = combo("File changes", APPROVAL, int(preferences.get("auto_approve_files") is True))
-        box.addWidget(self._label("The limit is shared across chats. Override file approval for one chat in the sidebar. "
-                                  "Auto-approved file edits cannot be undone.", "muted"))
+        self.approval = combo("Workspace approval", APPROVAL, tool_session.ApprovalMode.load(preferences))
+        box.addWidget(self._label("Override approval for one chat in the sidebar. Auto Review uses the loaded model to decide on file changes. "
+                                  "It can make mistakes. Edits cannot be undone. Terminal commands always ask first.", "muted"))
         divider = QFrame()
         divider.setObjectName("setupDivider")
         divider.setFixedHeight(1)
@@ -806,7 +807,7 @@ class ToolsPage(QWidget):
         self._update_count()
         self.behavior_changed.emit(dict(terminal_protections={key: switch.isChecked() for key, switch in self.protections.items()},
                                         terminal_timeout=self.timeout.value(), terminal_output=self.output.value(),
-                                        auto_approve_files=self.approval.currentIndex() == 1))
+                                        workspace_approval=tool_session.ApprovalMode(self.approval.currentIndex()).name))
 
     def _default_clicked(self, key, on):
         if key != "terminal_command" or not on:

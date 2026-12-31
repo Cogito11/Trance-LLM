@@ -103,6 +103,8 @@ class ChatActionsMixin:
             self._draft_memos.pop(previous, None)
             self._collect_media()
         self._refresh_reply_marks()
+        self.clocks.mark_read(self.current_chat["id"])
+        self.clocks.sync_messages(render=False)
         self.transcript.follow_end()                  # opening a chat shows its latest messages
         self.transcript.render(self.current_chat.get("messages",[]))
         self._show_chat_content()
@@ -166,7 +168,7 @@ class ChatActionsMixin:
 
     def _delete_chat(self, chat_id, *, files=None):
         """Delete a chat. ``files`` says whether its workspace folder goes too; None asks first if there is anything in it."""
-        if chat_id == self._replying_chat_id():
+        if chat_id == self._replying_chat_id() or (self.flow.chats.active and chat_id == self.flow.chats.active.chat_id):
             self.statusBar().showMessage("Stop the current response before deleting this chat"); return
         index = next((i for i,chat in enumerate(self.chats) if chat["id"] == chat_id),None)
         doomed = self._chat_by_id(chat_id)
@@ -227,6 +229,9 @@ class ChatActionsMixin:
     def _message_action(self, action, index):
         chat = self.current_chat
         if action == "speaker": self.speech.read_aloud(index); return
+        if index < -1:
+            self.clocks.task_action(-index - 1, action)
+            return
         if action == "save_audio": self._save_audio(index); return           # copying a file out changes nothing, so it works while a reply is written
         if not chat or self._actions_locked(): return                   # in the chat a reply is being written into, these wait until it has finished
         messages = chat["messages"]
@@ -338,6 +343,9 @@ class ChatActionsMixin:
             self.chats.pop(0); chat["temporary"] = True; chat["title"] = previous
             return
         self._temporary_id = None
+        for item in self.clocks.items.values():
+            if item.chat_id == chat["id"]: item.temporary = False
+        self.clocks._refresh()
         if not (self._busy and self.reply_chat is chat) and any(m.get("images") or m.get("files") for m in chat["messages"]):
             self._save_attachments(chat); self._save_chats(chat)
         self._refresh_chats(); self._show_page(0)

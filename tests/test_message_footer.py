@@ -145,10 +145,10 @@ class FooterTests(FooterCase):
         w = self.window([saved_chat()])
         self.assertEqual([i for i, _ in w.transcript._footers], [0, 1, 2, 3], "your messages have a footer too")
         parts = self.parts(w, 1)
-        self.assertEqual(list(parts), ["copy", "edit", "branch", "delete", "speed"], "the speed comes after Delete")
+        self.assertEqual(list(parts), ["copy", "speaker", "edit", "branch", "delete", "speed"], "the speed comes after Delete")
         self.assertTrue(all(enabled for _, _, enabled in parts.values()))
         xs = [parts[name][0].left() for name in parts]; self.assertEqual(xs, sorted(xs), "left to right, in that order")
-        between = parts["edit"][0].left() - parts["copy"][0].right()
+        between = parts["edit"][0].left() - parts["speaker"][0].right()
         apart = parts["speed"][0].left() - parts["delete"][0].right()
         self.assertLessEqual(abs(apart - between), 2, "the speed follows Delete at the buttons' own spacing, with no extra room")
 
@@ -460,7 +460,7 @@ class RegenerateTests(FooterCase):
         w = self.window([saved_chat()])
         self.assertNotIn("regenerate", self.parts(w, 1)); self.assertIn("regenerate", self.parts(w, 3))
         self.assertNotIn("regenerate", self.parts(w, 0), "it belongs to replies, not to your messages")
-        names = list(self.parts(w, 3)); self.assertEqual(names[:3], ["copy", "regenerate", "edit"])
+        names = list(self.parts(w, 3)); self.assertEqual(names[:4], ["copy", "speaker", "regenerate", "edit"])
 
     def test_regenerate_replaces_the_reply_and_leaves_the_rest_of_the_chat(self):
         w = self.loaded([saved_chat()]); w.composer.setPlainText("a draft I have not sent")
@@ -538,7 +538,7 @@ class YourMessageTests(FooterCase):
     def test_your_message_has_copy_edit_branch_and_delete_under_its_bubble_lined_up_on_the_right(self):
         w = self.window([saved_chat(exchanges=1)]); t = w.transcript
         parts = self.parts(w, 0)
-        self.assertEqual(list(parts), ["copy", "edit", "branch", "delete"])
+        self.assertEqual(list(parts), ["copy", "speaker", "edit", "branch", "delete"])
         self.assertTrue(all(enabled for _, _, enabled in parts.values()))
         bubble = next(iter(t._bubble_rects())); reply = self.parts(w, 1)
         self.assertGreater(parts["copy"][0].top(), bubble.bottom() - 4, "below the bubble")

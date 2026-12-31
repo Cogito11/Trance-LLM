@@ -5,13 +5,15 @@ from PySide6.QtCore import QEvent, Qt, Signal, QSignalBlocker
 from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout
 
 from . import agent_tools, terminal, tool_session, time_tools
+from .tool_session import ApprovalMode
 from .shared_context import GroupActions, ToolSelection
 from .widgets import CollapsibleSection, LinkedSlider, NoWheelComboBox, NoWheelSpinBox, SettingRow
 
-APPROVAL = ("Always ask for approval", "Always approve")
+APPROVAL = ("Always ask for approval", "Auto Review", "Always approve")
 
 GROUPS = {"tool_workspace": ("WORKSPACE", agent_tools.WORKSPACE), "tool_utilities": ("UTILITIES", agent_tools.UTILITIES),
-          "tool_time": ("TIME & SCHEDULING", time_tools.TOOLS)}
+          "tool_chats": ("CHATS & MODELS", agent_tools.CHATS),
+          "tool_time": ("TIMERS & TASKS", time_tools.TOOLS)}
 
 
 class ToolSwitches(ToolSelection):
@@ -20,11 +22,11 @@ class ToolSwitches(ToolSelection):
     limit_changed = Signal(int)
     confirm_terminal = Signal(str, object)
 
-    def __init__(self, limit: int = tool_session.DEFAULT_LIMIT):
+    def __init__(self, limit: int = tool_session.DEFAULT_LIMIT, shared=None):
         super().__init__()
         self.setObjectName("generationContent")
         self._approvals = {}
-        self._default_approval = False
+        self._default_approval = ApprovalMode.ASK
         self.options = terminal.Options()
         self._blocked = self._terminal_problem = ""
         layout = QVBoxLayout(self)
@@ -46,6 +48,33 @@ class ToolSwitches(ToolSelection):
         self.limit_spin.setFixedWidth(72)         # two digits; the usual field width would push this long label off the panel
         self.limit_spin.valueChanged.connect(self.limit_changed)
         layout.addWidget(self.limit_row)
+        self.folder_label = QLabel("Workspace folder")
+        self.folder_label.setObjectName("parameterDescription")
+        layout.addWidget(self.folder_label)
+        self.folder_button = QPushButton()
+        self.folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.folder_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)      # a long name must not widen the panel
+        self.folder_button.clicked.connect(self.workspace_requested)
+        self.folder_button.installEventFilter(self)
+        layout.addWidget(self.folder_button)
+        self._folder = ""
+        self.set_folder("")
+        self.approval_label = QLabel("Workspace approval")
+        self.approval_label.setObjectName("parameterDescription")
+        layout.addWidget(self.approval_label)
+        self.approval = NoWheelComboBox()
+        self.approval.setSizeAdjustPolicy(NoWheelComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.approval.setMinimumContentsLength(12)          # or its longest choice makes the whole panel wider
+        self.approval.addItems(APPROVAL)
+        self.approval.setAccessibleName("Workspace approval")
+        self.approval.currentIndexChanged.connect(self._approval_picked)
+        layout.addWidget(self.approval)
+        self.approval_note = QLabel()
+        self.approval_note.setObjectName("parameterDescription")
+        self.approval_note.setWordWrap(True)
+        layout.addWidget(self.approval_note)
+        self._describe_approval()
+        if shared is not None: layout.addWidget(shared)
         self.sections = {}
         self.actions = {}
         for group, (heading, tools) in GROUPS.items():
@@ -54,44 +83,20 @@ class ToolSwitches(ToolSelection):
             layout.addWidget(section)
             for key, (name, hint) in tools.items():
                 self._add_switch(section, key, name, hint)
-        note = QLabel("Closing TranceLLM cancels all timers, alarms, stopwatches and follow-ups.")
+        note = QLabel("Timers and alarms show a popup. Scheduled tasks run a prompt in this chat. Nothing runs while TranceLLM is closed.")
         note.setObjectName("parameterDescription")
         note.setWordWrap(True)
         self.sections["tool_time"].body.addWidget(note)
-        self.clocks_button = QPushButton("View active timers")
+        self.clocks_button = QPushButton("View timers && schedules")
         self.clocks_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sections["tool_time"].body.addWidget(self.clocks_button)
-        self.sections["tool_workspace"].body.addWidget(QLabel("File changes"))
-        self.approval = NoWheelComboBox()
-        self.approval.setSizeAdjustPolicy(NoWheelComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.approval.setMinimumContentsLength(12)          # or its longest choice makes the whole panel wider
-        self.approval.addItems(APPROVAL)
-        self.approval.setAccessibleName("Approval for file changes")
-        self.approval.currentIndexChanged.connect(self._approval_picked)
-        self.sections["tool_workspace"].body.addWidget(self.approval)
-        self.approval_note = QLabel()
-        self.approval_note.setObjectName("parameterDescription")
-        self.approval_note.setWordWrap(True)
-        self.sections["tool_workspace"].body.addWidget(self.approval_note)
-        self._describe_approval()
-        self.folder_label = QLabel("Workspace folder")
-        self.folder_label.setObjectName("parameterDescription")
-        self.sections["tool_workspace"].body.addWidget(self.folder_label)
-        self.folder_button = QPushButton()
-        self.folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.folder_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)      # a long name must not widen the panel
-        self.folder_button.clicked.connect(self.workspace_requested)
-        self.folder_button.installEventFilter(self)
-        self.sections["tool_workspace"].body.addWidget(self.folder_button)
-        self._folder = ""
-        self.set_folder("")
         self._changed()
 
     # ---- which tools are on ------------------------------------------------------------------------------------------
     def select_chat(self, chat_id):
         self._chat_id = chat_id
         with QSignalBlocker(self.approval):
-            self.approval.setCurrentIndex(int(self.auto_approves(chat_id)))
+            self.approval.setCurrentIndex(self.approval_mode(chat_id))
         self._describe_approval()
         self._sync()
 
@@ -99,21 +104,24 @@ class ToolSwitches(ToolSelection):
     def limit(self) -> int:
         return self.limit_spin.value()
 
-    def auto_approves(self, chat_id) -> bool:
+    def approval_mode(self, chat_id) -> ApprovalMode:
         return self._approvals.get(chat_id, self._default_approval)
 
     def _approval_picked(self, index):
-        self._approvals[self._chat_id] = index == 1
+        self._approvals[self._chat_id] = ApprovalMode(index)
         self._describe_approval()
 
     def _describe_approval(self):
-        self.approval_note.setText("Files and folders change without asking. Edits cannot be undone. Terminal commands still ask every time."
-                                   if self.approval.currentIndex() == 1 else
-                                   "You are shown each new file, folder, edit and rename before it happens.")
+        self.approval_note.setText({
+            ApprovalMode.ASK: "You are shown each new file, folder, edit and rename before it happens.",
+            ApprovalMode.REVIEW: "The loaded model can approve file changes, ask you or reject them. "
+                                 "It can make mistakes. You always approve terminal commands yourself.",
+            ApprovalMode.ALWAYS: "Files and folders change without asking. Edits cannot be undone. Terminal commands still ask every time.",
+        }[self.approval.currentIndex()])
 
     def apply_behavior(self, preferences):
         self.options = terminal.Options.load(preferences)
-        self._default_approval = preferences.get("auto_approve_files") is True
+        self._default_approval = ApprovalMode.load(preferences)
         self._terminal_problem = terminal.unavailable()
         switch = self.switches["terminal_command"]
         switch.setEnabled(not self._blocked and not self._terminal_problem)
@@ -147,6 +155,11 @@ class ToolSwitches(ToolSelection):
         """The tools switched on for a chat, which need not be the open one."""
         return set() if self._blocked else self._selection(chat_id)
 
+    def restore_task(self, chat_id):
+        # Only restore the scheduling switch. Other per-chat tools still start from user defaults.
+        if "schedule_task" not in self._hidden:
+            self._overrides.setdefault(chat_id, {})["schedule_task"] = True
+
     def configured(self, chat_id):
         """Saved switches even while the model is unloaded."""
         return self._selection(chat_id)
@@ -161,6 +174,8 @@ class ToolSwitches(ToolSelection):
     def _changed(self):
         for group, (_, tools) in GROUPS.items():
             self.sections[group].setVisible(bool(tools.keys() - self._hidden))
+        for widget in (self.approval_label, self.approval, self.approval_note):
+            widget.setVisible(not self.sections["tool_workspace"].isHidden())
         self.limit_row.setVisible(bool(self.switches.keys() - self._hidden))
         self.count_changed.emit()
 
@@ -200,7 +215,7 @@ class ToolSwitches(ToolSelection):
 
     def reset_approval(self, chat_id):
         """A chat that changes folders asks before changing files again."""
-        self._approvals[chat_id] = False
+        self._approvals[chat_id] = ApprovalMode.ASK
         if chat_id == self._chat_id:
             with QSignalBlocker(self.approval): self.approval.setCurrentIndex(0)
             self._describe_approval()

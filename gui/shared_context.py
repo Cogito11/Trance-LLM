@@ -208,7 +208,7 @@ class SharedContext(ToolSelection):
         self.setObjectName("generationContent")
         self._preview = preview
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 0)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
         self.scope = QLabel("This chat only")
         self.scope.setObjectName("settingsScope")

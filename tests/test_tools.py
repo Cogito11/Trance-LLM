@@ -1,6 +1,7 @@
 """Tools without a window: the workspace boundary, the utilities, what runs when, and how a tool exchange is sent."""
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ from gui.storage import completed_context, is_unnamed, prompt_messages
 from gui.utilities import ToolError
 from gui.workspace import MAX_FOLDERS, MAX_READ_BYTES, MAX_WRITE_BYTES, Workspace, WorkspaceError, folder_for, folder_name, rename_folder
 
-EVERY = set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES) | set(time_tools.TOOLS)
+EVERY = set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES) | set(time_tools.TOOLS) | set(agent_tools.CHATS)
 
 
 class WorkspaceCase(unittest.TestCase):
@@ -179,18 +180,19 @@ class OrganizeTests(WorkspaceCase):
         if os.name != "nt":
             (self.ws.root / "link.txt").symlink_to(self.outside)
             os.link(self.outside, self.ws.root / "hard.txt")
-        found, more = self.ws.search("milk")
-        self.assertFalse(more)
-        self.assertEqual([line.split(": ")[0] for line in found], ["milk.txt (file name)", "notes/Plan.md:2", "notes/Plan.md:3"])
-        self.assertLess(len(found[-1]), 240)
-        self.assertEqual(self.ws.search("private")[0], [])
-        self.assertEqual(self.ws.search("milk", True)[0][-1].split(":")[0], "notes/Plan.md")
+        def search(query, **args):
+            return agent_tools.prepare("search", json.dumps(dict(query=query, **args)), {"search"}, lambda: self.ws)
+
+        found = search("milk").result.splitlines()
+        self.assertEqual([line.split(": ")[0] for line in found[1:4]], ["milk.txt (file name)", "notes/Plan.md:2", "notes/Plan.md:3"])
+        self.assertLess(len(found[3]), 240)
+        self.assertIn("No matches", search("private").result)
+        self.assertNotIn("MILK", search("milk", case_sensitive=True).result)
         self.make("many.txt", "milk\n" * 500)
-        found, more = self.ws.search("milk")
-        self.assertTrue(more)
-        self.assertEqual(len(found), 60)
-        with self.assertRaises(WorkspaceError):
-            self.ws.search("  ")
+        found = search("milk").result
+        self.assertIn("offset=60", found)
+        self.assertIn("503 matches", found)
+        self.assertEqual(search("  ").status, "error")
 
     def test_folders_are_listed_and_copied_even_when_empty(self):
         self.ws.apply(self.ws.plan_folder("a/b"))
@@ -298,7 +300,131 @@ class RunTests(WorkspaceCase):
             self.assertNotIn("1000", denied.result)
             self.assertIn("path", agent_tools.definitions({name, "read_file"})[-1]["function"]["parameters"]["properties"])
         self.assertIn("sum 1200", self.run_tool("analyze_csv", {"path": "data.csv"}).result)
-        self.assertIn("1 match", self.run_tool("search_text", {"path": "data.csv", "query": "rent"}).result)
+        self.assertIn("1 match", self.run_tool("search", {"path": "data.csv", "query": "rent"}).result)
+
+    def test_search_supplied_text_never_opens_a_workspace(self):
+        def search(**args):
+            opener = self.fail
+            return agent_tools.prepare("search", json.dumps(args), {"search"}, opener)
+
+        sample = "Cat cat\ndog\ncatalog"
+        found = search(text=sample, query="cat", context_lines=1)
+        self.assertIn("3 matches", found.result)
+        self.assertIn("Line 3: catalog", found.result)
+        self.assertIn("2 | dog", found.result)
+        self.assertIn("1 match ", search(text=sample, query="Cat", case_sensitive=True).result)
+        self.assertIn("No matches", search(text=sample, query="(a+)+$").result)
+        self.assertEqual(search(text=sample, path="x", query="Cat").status, "error")
+
+    def test_search_scope_names_filters_context_and_scan_budget(self):
+        self.make("a/cat.md", "start\nCAT cat\nfinish")
+        self.make("a/deep/b.txt", "cat")
+        self.make("other.txt", "cat")
+        query = dict(query="cat", path="a", extensions=[".MD"])
+        result = self.run_tool("search", query).result
+        self.assertIn("3 matches", result)
+        self.assertIn("a/cat.md:2: CAT cat", result)
+        self.assertNotIn("finish", result)
+        self.assertNotIn(".txt", result)
+        self.assertNotIn("CAT cat", self.run_tool("search", dict(query, names_only=True)).result)
+        scoped = dict(query="cat", path="a/cat.md", context_lines=1)
+        self.assertEqual(self.run_tool("search", scoped, {"search"}).status, "error")
+        result = self.run_tool("search", scoped).result
+        self.assertIn("2 matches", result)
+        self.assertIn("3 | finish", result)
+        for path in ("../", "a/../../", str(self.outside), "missing"):
+            self.assertEqual(self.run_tool("search", dict(query="private", path=path)).status, "error")
+            self.assertEqual(self.run_tool("list_files", dict(path=path)).status, "error")
+        with patch("gui.workspace_queries.MAX_SEARCH_BYTES", 4):
+            first = self.run_tool("search", {"query":"cat", "extensions":["txt"]}).result
+            self.assertIn("file_offset=1", first)
+            second = self.run_tool("search", {"query":"cat", "extensions":["txt"], "file_offset":1}).result
+            self.assertIn("a/deep/b.txt", second)
+            self.assertNotIn("other.txt", second)
+
+    def test_listing_depth_and_continuations_do_not_drop_rows(self):
+        self.make("src/one.py", "one")
+        self.make("src/inner/second.py", "two")
+        self.make("src/file.txt", "text")
+        self.make("outside.py", "x")
+        first = self.run_tool("list_files", {"path":"src", "depth":1}).result
+        self.assertIn("src/inner/", first)
+        self.assertNotIn("second.py", first)
+        args = dict(path="src", extensions=["py"], limit=1)
+        first = self.run_tool("list_files", args).result
+        self.assertIn("offset=1", first)
+        second = self.run_tool("list_files", dict(args, offset=1)).result
+        self.assertIn("src/inner/second.py", second)
+        self.assertNotIn("outside.py", first + second)
+        self.assertNotIn(".txt", first + second)
+        long = "hit " + "x"*220
+        args = dict(query="hit", text="\n".join([long]*95), context_lines=2)
+        numbers = []
+        for _ in range(20):
+            body = self.run_tool("search", args).result
+            self.assertLessEqual(len(body), agent_tools.RESULT_CHARS)
+            numbers.extend(map(int,re.findall(r"Line (\d+):", body)))
+            more = re.search(r"offset=(\d+)", body)
+            if not more: break
+            args["offset"] = int(more[1])
+        self.assertEqual(numbers, list(range(1,96)))
+
+    def test_pages_across_the_scan_file_limit(self):
+        for name in ("one", "two", "three"): self.make(name, "hay")
+        with patch("gui.workspace.MAX_FILES", 2):
+            first = self.run_tool("list_files", {}).result
+            self.assertIn("offset=2", first)
+            self.assertNotIn("two (", first)
+            second = self.run_tool("list_files", {"offset":2}).result
+            self.assertEqual(second, "two (3 bytes)")
+            first = self.run_tool("search", {"query":"hay"}).result
+            self.assertIn("file_offset=2", first)
+            second = self.run_tool("search", {"query":"hay", "file_offset":2}).result
+            self.assertIn("two:1: hay", second)
+            self.assertNotIn("one:", second)
+
+    def test_read_resumes_in_the_middle_of_a_unicode_line(self):
+        content = "abcdefgh🐈" * 3000
+        self.make("long.md", "before\n" + content + "\nafter")
+        args = dict(path="long.md", start_line=2, end_line=2)
+        chunks = []
+        for _ in range(4):
+            page = self.run_tool("read_file", args).result
+            chunks.append(page.split("\n[Continue")[0])
+            more = re.search(r"start_column=(\d+)", page)
+            if not more: break
+            args["start_column"] = int(more[1])
+        self.assertEqual("".join(chunks), content)
+        self.assertEqual(self.run_tool("read_file", {"path":"long.md","start_line":3}).result, "after")
+        for bad in ({"start_line":0}, {"end_line":1,"start_line":2}, {"start_column":-1}, {"max_chars":0}):
+            self.assertEqual(self.run_tool("read_file", dict(path="long.md", **bad)).status, "error")
+
+    def test_edit_batch_uses_original_spans_and_preserves_unedited_bytes(self):
+        self.ws.root.mkdir(parents=True)
+        path = self.ws.root / "a.txt"
+        path.write_bytes(b"\xef\xbb\xbfalpha\r\nbeta\ngamma\r\n")
+        pair = lambda old, new: {"old_text":old, "new_text":new}
+        args = {"path":"a.txt", "edits":[pair("gamma", "alpha"), pair("alpha", "gamma")]}
+        change = self.run_tool("edit_file", args).change
+        self.assertEqual(change.after, b"\xef\xbb\xbfgamma\r\nbeta\nalpha\r\n")
+        for invalid in ([], [pair("alpha", "z"),pair("missing", "a")], [pair("alpha", "z"),pair("pha","k")],
+                        [pair("beta", "x"),pair("x","a")], [pair("beta","y")]*33, [None]):
+            self.assertEqual(self.run_tool("edit_file", dict(args, edits=invalid)).status, "error")
+        self.assertEqual(self.run_tool("edit_file", dict(args, old_text="a")).status, "error")
+        self.assertEqual(path.read_bytes(), change.before)
+        self.ws.apply(change)
+        self.assertEqual(path.read_bytes(), change.after)
+
+    def test_new_schemas_and_old_selections(self):
+        names = {d["function"]["name"]: d["function"]["parameters"] for d in agent_tools.definitions(EVERY)}
+        self.assertEqual(set(names) & {"search","search_text","search_files"}, {"search"})
+        self.assertEqual(agent_tools.migrated_keys(["search_files","search_text"]), ["search"])
+        self.assertEqual(agent_tools.migrated_keys(["search_text"]), [])
+        self.assertIn("edits", names["edit_file"]["required"])
+        for name in agent_tools.TAKES_TEXT:
+            self.assertIn("oneOf", names[name])
+            self.assertEqual(self.run_tool(name, {"path":"x", "text":"y"}).status, "error")
+        self.assertIn("other_date", self.run_tool("date_math", {"date":"today", "operation":"difference"}).result)
 
     def test_writes_wait_for_approval(self):
         outcome = self.run_tool("create_file", {"path": "x.md", "content": "hi"})
@@ -323,7 +449,7 @@ class RunTests(WorkspaceCase):
             for raw in junk:
                 with self.subTest(tool=name, raw=raw[:40]):
                     outcome = self.run_tool(name, raw)
-                    self.assertIn(outcome.status, ("ok", "error", "approval"))
+                    self.assertIn(outcome.status, ("ok", "error", "approval", "chat"))
                     self.assertNotIn("could not run", outcome.result)
 
 
@@ -355,10 +481,16 @@ class ClockTests(unittest.TestCase):
         with patch("gui.time_tools.time.time", return_value=datetime(2026, 1, 1, 15).timestamp()):
             alarm = time_tools.request("set_alarm", {"at": "14:30"})
             self.assertEqual(alarm.at, datetime(2026, 1, 2, 14, 30).timestamp())
+            tomorrow = time_tools.request("schedule_task", {"prompt": "Check in", "at": "tomorrow 18:00"})
+            self.assertEqual(tomorrow.at, datetime(2026, 1, 2, 18).timestamp())
+            self.assertIn("18:00", tomorrow.when())
+            self.assertEqual(time_tools.request("set_alarm", {"at": "today 18:00"}).at, datetime(2026, 1, 1, 18).timestamp())
             for name, args in [("set_alarm", {"at": "2025-12-01T08:00"}), ("set_alarm", {"at": "29:00"}),
+                               ("set_alarm", {"at": "today 14:30"}),
+                               ("schedule_task", {"prompt": "test", "at": "08:00", "repeat": "custom"}),
                                ("set_timer", {"seconds": True}), ("set_timer", {"seconds": -5}),
-                               ("schedule_follow_up", {"prompt": "test", "seconds": 60, "at": "15:05"}),
-                               ("schedule_follow_up", {"seconds": 10})]:
+                               ("schedule_task", {"prompt": "test", "seconds": 60, "at": "15:05"}),
+                               ("schedule_task", {"seconds": 10})]:
                 with self.assertRaises(ToolError): time_tools.request(name, args)
 
 
@@ -412,15 +544,9 @@ class UtilityTests(unittest.TestCase):
             self.assertIn(expected, counted)
         self.assertIn('"a": 1', utilities.format_json('{"a":1}'))
         self.assertIn('{"a":1}', utilities.format_json('{ "a" : 1 }', 0))
-        for bad in ('{"a":1,}', "NaN", "{'a': 1}"):
+        for bad in ('{"a":1,}', '{"a":1,"a":2}', "NaN", "{'a': 1}"):
             with self.assertRaises(ToolError):
                 utilities.format_json(bad)
-        found = utilities.search_text("Cat\ndog\ncatalog", "cat")
-        self.assertIn("2 matches", found)
-        self.assertIn("Line 3: catalog", found)
-        self.assertIn("1 match ", utilities.search_text("Cat\ncat", "cat", True))
-        self.assertIn("No matches", utilities.search_text("abc", "(a+)+$"))
-
     def test_csv(self):
         out = utilities.analyze_csv('month;cost;tag\nJan;"$1,200.50";home\nFeb;800;home\nMar;;car', "tag")
         for expected in ("3 data rows, 3 columns", "cost: numbers, sum 2000.5", "1 empty", "home: 2 rows, cost sum 2000.5", "car: 1 rows, cost sum 0"):

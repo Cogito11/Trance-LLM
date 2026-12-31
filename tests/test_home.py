@@ -336,7 +336,7 @@ def verify():
     card = w.runtimes_page.speech_card
     assert card.isVisible()
     for feature, engine in (('dictation', 'moonshine'), ('read_aloud', 'piper')):
-        assert not card.checks[feature].isChecked() and not w.preferences.get(feature)
+        assert card.checks[feature].isChecked() and w.preferences.get(feature, True)
         assert card.engines[feature].currentData() == engine
         assert card.models[feature].isEnabled()
         assert card.models[feature].currentData() == w.preferences[engine + '_model']

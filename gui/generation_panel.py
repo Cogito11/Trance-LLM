@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QWidget, QHBoxLayout, QVBoxLayout, QFrame, QStacke
 from . import shared_context, tool_session
 from . import memory_use
 from .backends.router import backend_kind
-from .gguf import GENERIC_SAMPLING, model_sampling_defaults, read_chat_template
+from .gguf import GENERIC_SAMPLING, model_sampling_defaults
 from .tool_panel import ToolSwitches
 from .widgets import (
     CollapsibleSection, DropdownButton, LinkedSlider, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox,
@@ -30,7 +30,7 @@ class GenerationPanelMixin:
         self.panel_tabs[0].setChecked(True)
         content = QWidget(); content.setObjectName("generationContent")
         self.tools = shared_context.SharedContext(self._context_preview)
-        self.agent_tools = ToolSwitches(self.preferences.get("tool_call_limit", tool_session.DEFAULT_LIMIT))
+        self.agent_tools = ToolSwitches(self.preferences.get("tool_call_limit", tool_session.DEFAULT_LIMIT), self.tools)
         self._apply_tool_preferences()
         if not self.home_overlay: self.agent_tools.confirm_terminal.connect(self.terminal_consent.ask)
         self.agent_tools.limit_changed.connect(self._tool_limit_changed)
@@ -41,7 +41,7 @@ class GenerationPanelMixin:
         self.agent_tools.workspace_requested.connect(self._choose_workspace)
         tools_page = QWidget(); tools_page.setObjectName("generationContent")
         tools_box = QVBoxLayout(tools_page); tools_box.setContentsMargins(0,0,0,0); tools_box.setSpacing(0)
-        tools_box.addWidget(self.tools); tools_box.addWidget(self.agent_tools); tools_box.addStretch()
+        tools_box.addWidget(self.agent_tools); tools_box.addStretch()
         for page in (content, tools_page):
             scroll = QScrollArea(); scroll.setObjectName("generationScroll"); scroll.setWidgetResizable(True)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -327,10 +327,9 @@ class GenerationPanelMixin:
         self.agent_tools.set_model_support(blocked, warning)
 
     def _template_has_tools(self, model):
-        if model not in self._tool_templates:
-            try: self._tool_templates[model] = "tools" in read_chat_template(Path(model))
-            except (ValueError, OSError): self._tool_templates[model] = True          # unreadable: no grounds to warn
-        return self._tool_templates[model]
+        self._thinking_info(model)
+        cached = self._think_cache.get(model)
+        return cached is None or cached.mentions_tools is not False
 
     # -- thinking, mirrored from the Think button under the message box
     def _sync_thinking_combo(self):
@@ -368,6 +367,20 @@ class GenerationPanelMixin:
         self.max_tokens.setMaximum(maximum); self._max_kind = kind
         self.max_tokens.setValue(min(self._max_values[kind], maximum))
         self.max_tokens.blockSignals(False)
+
+    def _sampling_for(self, model):
+        """Use the destination's settings even before its server is loaded."""
+        if model == self.active_model: return self.sampling()
+        kind = backend_kind(model)
+        if kind == "gguf":
+            key, info = self._gguf_info(model)
+            defaults = model_sampling_defaults(Path(key), info)
+            saved = self._model_sampling.get(key, {})
+            values = {k: saved.get(k, defaults[k]) for k in self._sampling_widgets()}
+        else:
+            values = self._current_trance_values()
+        return dict(values, max_new_tokens=self._max_values[kind],
+                    seed=self.seed.value() if self._sampling_kind == kind else self._seed_values[kind])
 
     def _generation_settings(self, model, base=None, *, preview=False):
         """Sampling settings for one request, adapted to the kind of model."""
