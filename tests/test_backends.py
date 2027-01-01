@@ -61,6 +61,12 @@ class AppCase(unittest.TestCase):
 
 
 class StreamProtocolTests(AppCase):
+    def test_oversized_stream_line_stops_the_request(self):
+        with patch("gui.backends.openai_stream.MAX_EVENT_BYTES", 64):
+            rec = self.read_stream({"choices": [{"delta": {"content": "x" * 100}}]}, "[DONE]")
+        self.assertIn("oversized", rec.payload("failed"))
+        self.assertNotIn("done", rec.names())
+
     def read_stream(self, *events, structured=False):
         with patch("gui.backends.openai_stream.http.client.HTTPConnection") as connection:
             response = connection.return_value.getresponse.return_value

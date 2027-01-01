@@ -137,6 +137,7 @@ class ChatMediaMixin:
         menu.addAction("Choose a clip\u2026", self._choose_reference)
         if self._speech_settings().get("ref_file"): menu.addAction("Remove the reference clip", self._clear_reference)
         menu.exec(self.reference_button.mapToGlobal(self.reference_button.rect().bottomLeft()))
+        menu.deleteLater()
 
     def _choose_reference(self):
         start = self._speech_settings().get("ref_file") or str(Path.home())

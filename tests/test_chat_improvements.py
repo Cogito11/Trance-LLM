@@ -6,12 +6,14 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
-from PySide6.QtCore import QPoint, Qt, QUrl
+from PySide6.QtCore import QEvent, QPoint, Qt, QUrl
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QMenu, QMessageBox
 
 from gui import agent_tools
 from gui.backends.llama_server import _HealthWaiter, _count_prompt, loading_progress
+from gui.models_pages import ModelRow
 from gui.presented_files import checked_file, save_files
 from gui.transcript import Transcript
 from gui.workspace import Workspace, WorkspaceError
@@ -217,6 +219,18 @@ class ChatTests(Case):
             engine._read()
         self.assertEqual(seen, [32])
 
+    def test_unterminated_engine_output_cannot_grow_forever(self):
+        engine = self.w.engine.trance
+        with patch("gui.engine.MAX_EVENT_BYTES", 64), patch.object(engine, "_fail") as fail, \
+             patch.object(engine.process, "kill") as kill, \
+             patch.object(engine.process, "readAllStandardOutput", side_effect=[b"x" * 64, b"y"]):
+            engine._read()
+            fail.assert_not_called()
+            engine._read()
+            fail.assert_called_once()
+            kill.assert_called_once()
+            self.assertFalse(engine._buffer)
+
     def test_current_meter_live_and_history_invalidation(self):
         w = self.w
         self.send("long question " * 200)
@@ -316,23 +330,60 @@ class ChatTests(Case):
             self.assertEqual(show.call_count, 1)
             self.assertIn("no longer available", w.statusBar().currentMessage())
 
-    def test_opening_source_is_read_only(self):
+    def test_source_and_unknown_extensions_use_desktop_associations(self):
         self.switch("present_files")
         self.send()
         self.folder.mkdir(parents=True, exist_ok=True)
-        source = self.folder / "demo.py"
-        source.write_text("print('hello')")
-        self.asks(call("present_files", dict(files=["demo.py"])))
+        names = ["main & utils.rs", "design.unknown"]
+        for name in names: (self.folder / name).write_bytes(b"\x00" * 1050000)
+        self.asks(call("present_files", dict(files=names)))
         self.answers()
-        with patch("gui.workspace_management.QDesktopServices.openUrl") as show:
-            self.w.transcript.anchorClicked.emit(QUrl("presented:1:0:open"))
+        with patch("gui.workspace_management.QDesktopServices.openUrl", side_effect=[True, False]) as show:
+            for i, name in enumerate(names):
+                self.w.transcript.anchorClicked.emit(QUrl(f"presented:1:{i}:open"))
+                show.assert_called_with(QUrl.fromLocalFile(str(self.folder / name)))
+        self.assertIn("default application", self.w.statusBar().currentMessage())
+
+    def test_launcher_requires_confirmation_and_rechecks_the_file(self):
+        self.switch("present_files")
+        self.send()
+        self.folder.mkdir(parents=True, exist_ok=True)
+        launcher = self.folder / "app.desktop"
+        launcher.write_text("test")
+        self.asks(call("present_files", dict(files=[launcher.name])))
+        self.answers()
+        with patch("gui.workspace_management.QDesktopServices.openUrl") as show, \
+             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel) as ask:
+            self.w._presented_action(1, 0, "open")
             show.assert_not_called()
-        preview = self.w.source_preview
-        self.assertTrue(preview.isVisible())
-        self.assertTrue(preview.text.isReadOnly())
-        self.assertEqual(preview.text.toPlainText(), source.read_text())
-        preview.dismiss()
-        self.assertEqual(preview.text.toPlainText(), "")
+            ask.return_value = QMessageBox.StandardButton.Yes
+            self.w._presented_action(1, 0, "open")
+            show.assert_called_once_with(QUrl.fromLocalFile(str(launcher)))
+            def change_file(*args):
+                launcher.write_text("changed during confirmation")
+                return QMessageBox.StandardButton.Yes
+            ask.side_effect = change_file
+            self.w._presented_action(1, 0, "open")
+            self.assertEqual(show.call_count, 1)
+            self.assertIn("changed", self.w.statusBar().currentMessage())
+
+    def test_temporary_menus_are_released(self):
+        class Dismissed(QMenu):
+            def exec(self, *_): return None
+
+        w = self.w
+        row = ModelRow(dict(title="Tiny", format="GGUF", size=42, summary=[], source="local", path="demo.gguf"), False, w)
+        w.think_button.set_levels(("low", "high"), "low")
+        w.reference_button.setEnabled(True)
+        with patch("gui.widgets.QMenu", Dismissed), patch("gui.models_pages.QMenu", Dismissed), \
+             patch("gui.chat_media.QMenu", Dismissed), patch.object(w, "_speech_settings", return_value={}):
+            for _ in range(5):
+                w.think_button._clicked()
+                row._open_menu()
+                w._reference_menu()
+            self.assertEqual(len(w.findChildren(Dismissed)), 15)
+            self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertFalse(w.findChildren(Dismissed))
 
     def test_tool_indentation_does_not_shift_scroll(self):
         w = self.w

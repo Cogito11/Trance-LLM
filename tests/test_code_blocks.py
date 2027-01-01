@@ -5,6 +5,8 @@ import html
 import os
 import re
 import unittest
+from unittest.mock import patch
+from collections import OrderedDict
 from urllib.parse import unquote
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -39,6 +41,17 @@ class LanguageTests(unittest.TestCase):
 
 
 class HighlightTests(unittest.TestCase):
+    def test_cache_bounds_expanded_html_and_skips_oversized_blocks(self):
+        with patch.multiple(highlight, _cache=OrderedDict(), _cache_bytes=0, _CACHE_BYTES=4096):
+            highlight.highlight_html(">" * (highlight.MAX_HIGHLIGHT + 1), "python")
+            self.assertFalse(highlight._cache)
+            for i in range(50):
+                highlight.highlight_html(f"print({i})\n" * 10, "python")
+            self.assertGreater(len(highlight._cache), 0)
+            self.assertLess(len(highlight._cache), 50)
+            self.assertEqual(highlight._cache_bytes, sum(size for _, size in highlight._cache.values()))
+            self.assertLessEqual(highlight._cache_bytes, 4096)
+
     SAMPLES = {
         "python": 'def f(x: int) -> str:\n    """doc"""\n    # note\n    return f"a{x}" + str(0x1F)  # tail\n',
         "json": '{"name": "x", "n": 3, "ok": true, "u": "http://a.b/c"}',

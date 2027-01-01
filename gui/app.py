@@ -54,7 +54,7 @@ from .icons import LineIconButton, sidebar_icon
 from .transcript import Transcript
 from .widgets import (
     COMPOSER_CONTROL_SIZE, ContextRing, DropdownButton, NoWheelComboBox, PageStack, PaneToggle, ReflowRow, SendStopButton, ShrinkableLabel,
-    ThinkButton, round_popup, style_combo_popup, STYLE
+    SlidingPane, ThinkButton, round_popup, style_combo_popup, STYLE
 )
 from .modal import ModalOverlay
 from .model_picker import ModelPicker
@@ -369,7 +369,8 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self.gpu_status = label("CUDA engine", "muted"); self.gpu_status.setWordWrap(True)
         status_text.addWidget(self.status_title); status_text.addWidget(self.model_status); status_text.addWidget(self.gpu_status); card_layout.addLayout(status_text,1)
         left.addWidget(card)
-        layout.addWidget(sidebar)
+        self.left_pane = SlidingPane(sidebar, left=True)
+        layout.addWidget(self.left_pane)
         self.pages = PageStack(); layout.addWidget(self.pages, 1)
         self._build_chat()
         if not self.home_overlay:
@@ -684,19 +685,18 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         sidebar = 0 if self._pane_hidden("left") else COMPACT_SIDEBAR
         return self.width() - sidebar - GENERATION_WIDTH < PageStack.MIN_WIDTH
 
-    def _fit_generation_panel(self):
+    def _fit_panes(self, *, animate=False):
         # Keep the original compact layout on half-width screens.
         available = self.width() - GENERATION_WIDTH - PageStack.MIN_WIDTH
         width = max(COMPACT_SIDEBAR, min(SIDEBAR_WIDTH, available))
-        if self.sidebar.maximumWidth() != width: self.sidebar.setMaximumWidth(width)
+        self.left_pane.reveal(not self._pane_hidden("left"), width, animate=animate)
         shown = self.pages.currentIndex() in GENERATION_PAGES and not self._pane_hidden("right") and not self._generation_squeezed()
-        if shown != self.settings.isVisibleTo(self): self.settings.setVisible(shown)
+        self.right_pane.reveal(shown, GENERATION_WIDTH, animate=animate)
         squeezed = self.pages.currentIndex() in GENERATION_PAGES and self.preferences.get(PANES["right"]) is not True and self._generation_squeezed()
         for toggle in self.generation_toggles: toggle.set_open(not squeezed and self.preferences.get(PANES["right"]) is not True)
 
-    def _apply_panes(self):
-        self.sidebar.setVisible(not self._pane_hidden("left"))
-        self._fit_generation_panel()
+    def _apply_panes(self, *, animate=False):
+        self._fit_panes(animate=animate)
         sets = ((("left", "sidebar", toggle) for toggle in (self.sidebar_toggle, *self.page_toggles)),
                 (("right", "generation settings", toggle) for toggle in self.generation_toggles))
         for side, name, toggle in (entry for group in sets for entry in group):
@@ -710,7 +710,10 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         if side == "right" and self._generation_squeezed() and self.preferences.get(PANES[side]) is not True:
             self.statusBar().showMessage("The window is too narrow for the generation settings. Make it wider to show them.", 4000); return
         self.preferences[PANES[side]] = not self.preferences.get(PANES[side])
-        self._save_preferences(); self._apply_panes()
+        self._save_preferences()
+        hints = QGuiApplication.styleHints()
+        reduced = hasattr(hints, "accessibility") and hints.accessibility().motionPreference() == Qt.MotionPreference.ReducedMotion
+        self._apply_panes(animate=self.isVisible() and not reduced)
 
     def _update_chat_actions(self):
         """The ⋯ menu and Save Chat only make sense once a chat has messages; Save Chat only for temporary chats."""
@@ -951,7 +954,8 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "settings"): self._fit_generation_panel()          # the generation panel steps aside when the window is too narrow for it
+        if hasattr(self, "right_pane") and event.size().width() != event.oldSize().width():
+            self._fit_panes()
         for overlay in self.findChildren(ModalOverlay, options=Qt.FindChildOption.FindDirectChildrenOnly):
             overlay.setGeometry(self.rect())
         if hasattr(self, "suggestion_row") and self._welcome_active: self._fill_suggestions()

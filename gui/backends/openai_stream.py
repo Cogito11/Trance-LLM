@@ -20,6 +20,7 @@ from PySide6.QtCore import QThread, Signal
 from ..tool_session import LIMIT_RANGE, MAX_ARGUMENT_CHARS
 
 MAX_TOOL_CALLS = LIMIT_RANGE[1] + 1  # The initial naming call can be free.
+MAX_EVENT_BYTES = 16 * 1024 * 1024  # Allow a full tool call including JSON-escaped Unicode.
 
 
 def build_payload(model: str, messages: list[dict], settings: dict) -> dict:
@@ -144,8 +145,10 @@ class ChatStream(QThread):
                 self.failed.emit(_error_text(response.read(8192), response.status)); return
             last_progress = -1
             while not self._cancelled.is_set():
-                line = response.readline()
+                line = response.readline(MAX_EVENT_BYTES + 1)
                 if not line: break
+                if len(line) > MAX_EVENT_BYTES:
+                    raise ValueError("The server sent an oversized stream event.")
                 line = line.decode("utf-8", "replace").strip()
                 if not line.startswith("data:"): continue
                 data = line[5:].strip()

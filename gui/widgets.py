@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left, bisect_right
-from PySide6.QtCore import QEvent, Qt, Signal, QPoint, QPointF, QRectF, QSize
+from PySide6.QtCore import QEvent, QEasingCurve, Qt, Signal, QPoint, QPointF, QRectF, QSize, QVariantAnimation
 from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QSlider, QVBoxLayout, QComboBox, QDoubleSpinBox, QSpinBox, QFrame, QGridLayout, QHBoxLayout,
@@ -360,6 +360,7 @@ class ThinkButton(QPushButton):
             picked[action] = level
         height = menu.sizeHint().height()
         chosen = menu.exec(self.mapToGlobal(QPoint(0, -height - 6)))           # opens upward from the button
+        menu.deleteLater()
         level = picked.get(chosen)
         if level is not None:
             self.set_level(level); self.level_changed.emit(level)
@@ -450,6 +451,64 @@ class ShrinkableLabel(QLabel):
         painter = QPainter(self)
         painter.setPen(self.palette().color(self.foregroundRole())); painter.setFont(self.font())
         painter.drawText(self.contentsRect(), int(self.alignment()), QFontMetrics(self.font()).elidedText(self.text(), Qt.TextElideMode.ElideRight, room))
+
+
+class SlidingPane(QWidget):
+    """Clip a full-sized panel as the main layout gives space to or takes space from it."""
+
+    def __init__(self, panel, *, left=False):
+        super().__init__()
+        self.panel = panel
+        self.left = left
+        self.full_width = panel.maximumWidth()
+        self.target = self.full_width
+        panel.setParent(self)
+        self.animation = QVariantAnimation(self)
+        self.animation.valueChanged.connect(self._step)
+        self.animation.finished.connect(self._finish)
+        self.setMinimumWidth(panel.minimumWidth())
+        self.setMaximumWidth(self.full_width)
+
+    def sizeHint(self):
+        return QSize(self.full_width, self.panel.sizeHint().height())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position()
+
+    def _position(self):
+        x = self.width() - self.full_width if self.left else 0
+        self.panel.setGeometry(x, 0, self.full_width, self.height())
+
+    def _step(self, width):
+        if self.animation.state() == QVariantAnimation.State.Running:
+            self.setMaximumWidth(width)
+
+    def _finish(self):
+        self.setMaximumWidth(self.target)
+        self.setMinimumWidth(min(self.panel.minimumWidth(), self.target))
+        self.setVisible(bool(self.target))
+        self._position()
+
+    def reveal(self, shown, width, *, animate):
+        target = width if shown else 0
+        if animate and target == self.target and width == self.full_width: return
+        self.animation.stop()
+        start = 0 if self.isHidden() else self.width()
+        self.target, self.full_width = target, width
+        if not animate or start == target:
+            self._finish()
+            return
+        self.setMinimumWidth(0)
+        self.setMaximumWidth(start)
+        self._position()
+        self.show()
+        # Reversing mid-slide starts at the current width and covers only the remaining distance.
+        self.animation.setDuration(max(60, round((220 if shown else 180) * abs(target-start) / width)))
+        self.animation.setEasingCurve(QEasingCurve.Type.OutCubic if shown else QEasingCurve.Type.InOutCubic)
+        self.animation.setStartValue(start)
+        self.animation.setEndValue(target)
+        self.animation.start()
 
 
 class SidePanel(QFrame):

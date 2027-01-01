@@ -142,6 +142,7 @@ class Transcript(QTextBrowser):
         self.setUndoRedoEnabled(False)
         self._rendering = False                    # true while `render` is replacing the document: the viewport resizes itself then, and that is not the reader resizing it
         self._reflow = QTimer(self); self._reflow.setSingleShot(True); self._reflow.timeout.connect(self._reflow_if_needed)
+        self._resize_anchor = None
         self._players = []                         # (message index, document position of its audio player line), in order
         self._audio = None                         # the window's AudioPlayback; without one a reply's audio is not drawn (the comparison view has none)
         self._media_state: Path | None = None      # the folder that holds pictures and audio (see gui.media)
@@ -307,6 +308,7 @@ class Transcript(QTextBrowser):
     def _value_changed(self, value):
         if not self._rendering: self._refresh_copy_hover()
         if self._programmatic: return
+        self._resize_anchor = None
         # The playback controls can resize the viewport while the first clip is loading.
         if self._spoken_word is not None: self._follow_words = False
         self._restore = None                                   # the reader moved: forget any position we were holding for them
@@ -840,8 +842,14 @@ class Transcript(QTextBrowser):
             cursor.endEditBlock()
 
     def render(self, messages: list[dict], empty_title="", empty_text="", *, streaming=False):
-        if self._raw_tools and messages is not getattr(self, "_last", (None,))[0]:
-            self._raw_tools.clear()
+        self._resize_anchor = None
+        if self._raw_tools:
+            if messages is not getattr(self, "_last", (None,))[0]:
+                self._raw_tools.clear()
+            elif not streaming:
+                # A deletion or retry can replace tool records inside the same list.
+                self._raw_tools = {id(r): r for m in messages for r in m.get("tools") or []
+                                   if id(r) in self._raw_tools}
         self._last = (messages, empty_title, empty_text)
         order, players = [], []                                # the replies that get a footer; the replies that get an audio player
         bar = self.verticalScrollBar()
@@ -1294,13 +1302,41 @@ class Transcript(QTextBrowser):
                 or (self._file_cards and width != self._file_width))
 
     def _reflow_if_needed(self):
-        if self._needs_reflow(): self.restyle()
+        anchor, self._resize_anchor = self._resize_anchor, None
+        if self._needs_reflow():
+            self.restyle()
+            self._restore_line(anchor)
+
+    def _restore_line(self, anchor):
+        if not anchor or self._stick: return
+        number, offset, y = anchor
+        block = self.document().findBlockByNumber(number)
+        if not block.isValid(): return
+        cursor = QTextCursor(block)
+        cursor.setPosition(block.position() + min(offset, block.length()-1))
+        bar = self.verticalScrollBar()
+        self._programmatic = True
+        try:
+            self._restore = None
+            bar.setValue(bar.value() + self.cursorRect(cursor).top() - y)
+        finally:
+            self._programmatic = False
 
     def _queue_reflow(self, delay=0):
         if self._needs_reflow(): self._reflow.start(delay)
 
     def resizeEvent(self, event):
+        # Keep the same text in view through every frame of a slide. A fixed
+        # pixel offset drifts by paragraphs as lines above the viewport wrap.
+        anchor = None
+        if (not self._rendering and not self._programmatic and not self._stick
+                and event.oldSize().width() != event.size().width() and self.verticalScrollBar().value()):
+            if self._resize_anchor is None:
+                cursor = self.cursorForPosition(QPoint(PAGE_SIDE, 12))
+                self._resize_anchor = cursor.blockNumber(), cursor.positionInBlock(), self.cursorRect(cursor).top()
+            anchor = self._resize_anchor
         super().resizeEvent(event)
+        self._restore_line(anchor)
         self._position_controls()
         # While `render` swaps the document the scroll bar briefly goes away and comes back, which resizes the viewport
         # twice. Reacting to that started another render, whose own swap started another, and so on forever: the
@@ -1311,7 +1347,8 @@ class Transcript(QTextBrowser):
             width = self.width()
             delay = 60 if getattr(self, "_outer_width", width) != width else 0
             self._outer_width = width
-            self._queue_reflow(delay)
+            if anchor: self._reflow.start(60)
+            else: self._queue_reflow(delay)
             self._refresh_copy_hover()
 
     # ---- the audio player under a spoken reply ---------------------------------------------------------------------

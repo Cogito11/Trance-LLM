@@ -1,14 +1,14 @@
 """Chat workspace selection, management and export."""
 from __future__ import annotations
 
+import html
 import os
 from functools import partial
 from pathlib import Path
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QFontDatabase, QGuiApplication
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtWidgets import QFileDialog, QMessageBox
 from .presented_files import presented_files, checked_file, save_files
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout
-from .modal import ModalOverlay
 from .library import format_size
 from . import storage
 from .workspace import (
@@ -25,35 +25,15 @@ def _resolve_workspace(base, name, external, protected):
     return Workspace(base, name)
 
 
-class SourcePreview(ModalOverlay):
-    """Read-only text view for scripts and other files with executable associations."""
-    CARD_WIDTH, CARD_HEIGHT = 820, 640
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        box = QVBoxLayout(self.card)
-        box.setContentsMargins(20, 14, 20, 20)
-        row = QHBoxLayout()
-        self.name = QLabel()
-        self.name.setTextFormat(Qt.TextFormat.PlainText)
-        self.name.setWordWrap(True)
-        row.addWidget(self.name, 1)
-        close = QPushButton("Close")
-        close.clicked.connect(self.dismiss)
-        row.addWidget(close)
-        box.addLayout(row)
-        self.text = QPlainTextEdit()
-        self.text.setReadOnly(True)
-        self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.text.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        box.addWidget(self.text)
-        self.closed.connect(self.text.clear)
-
-    def preview(self, name, text):
-        self.name.setText(name)
-        self.text.setPlainText(text)
-        self.open()
-        self.text.setFocus()
+def _may_launch(path):
+    """Prompt before handing a launcher or executable to the desktop."""
+    suffix = path.suffix.casefold()
+    if suffix in {".desktop", ".appimage", ".command", ".exe", ".msi", ".bat", ".cmd", ".lnk", ".url"}:
+        return True
+    if os.name == "nt":
+        return suffix in {".com", ".cpl", ".hta", ".jar", ".js", ".jse", ".msc", ".msp", ".ps1",
+                          ".py", ".pyw", ".reg", ".scr", ".vbe", ".vbs", ".wsf", ".wsh"}
+    return bool(path.stat().st_mode & 0o111)
 
 
 class WorkspaceManagementMixin:
@@ -103,23 +83,17 @@ class WorkspaceManagementMixin:
             elif action == "folder":
                 self._open_folder(path.parent)
             elif action == "open":
-                # Opening a script, shortcut or application may execute it.
-                allowed = {".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".md", ".csv", ".json",
-                           ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".wav", ".mp3", ".mp4"}
-                if path.suffix.lower() not in allowed or (os.name != "nt" and path.stat().st_mode & 0o111):
-                    try:
-                        if item["size"] > 1 << 20: raise WorkspaceError("Too large to preview")
-                        text = workspace.read(item["path"])
-                    except WorkspaceError:
-                        self._open_folder(path.parent)
-                        self.statusBar().showMessage("Opened the folder so you can choose how to open this file.", 6000)
-                        return
-                    if not hasattr(self, "source_preview"):
-                        self.source_preview = SourcePreview(self)
-                        self.source_preview.setGeometry(self.rect())
-                    self.source_preview.preview(path.name, text)
-                elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-                    raise WorkspaceError(f"Could not open {path.name}.")
+                if _may_launch(path):
+                    answer = QMessageBox.question(
+                        self, "Open with the system",
+                        f"Opening <b>{html.escape(path.name)}</b> may run code on your computer. "
+                        "Open it only if you trust the file. Continue?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                        QMessageBox.StandardButton.Cancel)
+                    if answer != QMessageBox.StandardButton.Yes or chat is not self.current_chat: return
+                    path = checked_file(opener(), item)
+                if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                    raise WorkspaceError(f"Could not open {path.name}. Check the default application for this file type.")
             elif action in ("save", "all"):
                 if self.jobs.pending("save-presented"):
                     self.statusBar().showMessage("A file is already being saved.")

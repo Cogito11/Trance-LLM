@@ -147,6 +147,10 @@ class WindowCase(unittest.TestCase):
         return w
 
     def settle(self):
+        for w in self.windows:
+            for pane in (w.left_pane, w.right_pane):
+                if pane.animation.state() == pane.animation.State.Running:
+                    pane.animation.setCurrentTime(pane.animation.duration())
         for _ in range(2): QTest.qWait(30); self.app.processEvents()
 
     def chat(self, w, *, temporary=False):
@@ -220,6 +224,75 @@ class ThemeSwitchingTests(WindowCase):
 
 
 class PanelToggleTests(WindowCase):
+    def test_slides_clip_at_the_outside_edges_and_reverse_without_jumping(self):
+        w = self.window(); self.chat(w)
+        hints = self.enterContext(patch("gui.app.QGuiApplication")).styleHints.return_value
+        hints.accessibility.return_value.motionPreference.return_value = Qt.MotionPreference.NoPreference
+        for side, pane in (("left", w.left_pane), ("right", w.right_pane)):
+            before = w.pages.width()
+            animation = pane.animation
+            w._toggle_pane(side)
+            animation.setCurrentTime(animation.duration() // 2)
+            w.centralWidget().layout().activate()
+            self.assertGreater(pane.width(), 0)
+            self.assertLess(pane.width(), pane.panel.width())
+            self.assertEqual(w.pages.width(), before + pane.panel.width() - pane.width())
+            self.assertEqual(pane.panel.x(), pane.width() - pane.panel.width() if side == "left" else 0)
+            partial = pane.width()
+            w._toggle_pane(side)
+            self.assertIs(pane.animation, animation)
+            self.assertEqual(animation.startValue(), partial)
+            self.settle()
+            self.assertEqual(w.pages.width(), before)
+            self.assertTrue(pane.isVisible())
+
+    def test_reduced_motion_applies_both_choices_immediately(self):
+        w = self.window(); self.chat(w)
+        with patch("gui.app.QGuiApplication") as app:
+            hints = app.styleHints.return_value
+            hints.accessibility.return_value.motionPreference.return_value = Qt.MotionPreference.ReducedMotion
+            for side, pane in (("left", w.left_pane), ("right", w.right_pane)):
+                w._toggle_pane(side)
+                self.assertTrue(pane.isHidden())
+                self.assertEqual(pane.animation.state(), pane.animation.State.Stopped)
+
+    def test_resizing_and_switching_pages_settle_interrupted_slides(self):
+        w = self.window(); self.chat(w)
+        w._toggle_pane("left")
+        w.resize(768, w.height())
+        self.assertFalse(w.sidebar.isVisibleTo(w))
+        self.assertTrue(w.settings.isVisibleTo(w))
+        w._toggle_pane("left")
+        w._show_page(5)
+        self.assertTrue(w.sidebar.isVisibleTo(w))
+        self.assertFalse(w.settings.isVisibleTo(w))
+        w._show_page(0)
+        self.assertFalse(w.settings.isVisibleTo(w))
+        self.assertFalse(w.preferences.get("hide_generation"))
+        w.resize(1300, w.height())
+        self.assertTrue(w.settings.isVisibleTo(w))
+
+    def test_sliding_keeps_latest_or_the_paragraph_being_read(self):
+        w = self.window()
+        chat = self.chat(w)
+        chat["messages"][1]["content"] = "\n\n".join(f"Paragraph {i}. " + "Additional notes. " * 30 for i in range(50))
+        w._display_chat()
+        self.settle()
+        view = w.transcript
+        bar = view.verticalScrollBar()
+        w._toggle_pane("right")
+        QTest.qWait(360)
+        self.assertEqual(bar.value(), bar.maximum())
+        bar.setValue(bar.maximum() // 2)
+        def paragraph():
+            return view.cursorForPosition(view.viewport().rect().topLeft()).block().text()
+        before = paragraph()
+        self.assertTrue(before.startswith("Paragraph"))
+        w._toggle_pane("right")
+        QTest.qWait(400)
+        self.assertEqual(paragraph(), before)
+        self.assertFalse(view._stick)
+
     def test_both_panels_start_visible_with_a_button_for_each(self):
         w = self.window(); self.chat(w)
         self.assertTrue(w.sidebar.isVisibleTo(w) and w.settings.isVisibleTo(w))

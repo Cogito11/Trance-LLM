@@ -10,7 +10,7 @@ from .gguf import GENERIC_SAMPLING, model_sampling_defaults
 from .tool_panel import ToolSwitches
 from .widgets import (
     CollapsibleSection, DropdownButton, LinkedSlider, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox,
-    SettingRow, SidePanel, ThinkButton
+    SettingRow, SidePanel, SlidingPane, ThinkButton
 )
 from .loading_prompt import LoadingFields, CONTEXT_HELP, context_mapping
 from .ui_helpers import label, button, segmented_bar
@@ -119,7 +119,8 @@ class GenerationPanelMixin:
         self.settings_help = label(self.DEFAULT_HELP,"parameterDescription"); self.settings_help.setWordWrap(True); self.settings_help.setAlignment(Qt.AlignmentFlag.AlignTop)
         help_box = QFrame(); help_box.setObjectName("settingsHelp"); help_layout = QVBoxLayout(help_box); help_layout.setContentsMargins(20,12,20,14)
         help_layout.addWidget(self.settings_help); help_box.setFixedHeight(106); outer.addWidget(help_box)
-        layout.addWidget(self.settings)
+        self.right_pane = SlidingPane(self.settings)
+        layout.addWidget(self.right_pane)
         self._restore_sections()
 
     # ---- the generation panel -----------------------------------------------------------------------------------------

@@ -59,6 +59,16 @@ class ToolPreviewTests(unittest.TestCase):
         self.assertIn("Your answer", self.view.toPlainText())
         self.assertEqual(before, first)
 
+    def test_replacing_a_reply_releases_its_raw_tool_record(self):
+        messages = [dict(role="assistant", content="Done", status="complete", work_open=True,
+                         tools=[call("calculate", dict(expression="6*7"), "42")])]
+        self.view.render(messages)
+        self.click("Raw")
+        self.assertTrue(self.view._raw_tools)
+        messages[0] = dict(role="assistant", content="New reply", status="complete")
+        self.view.render(messages)
+        self.assertFalse(self.view._raw_tools)
+
     def test_multiple_replacements_and_legacy_deletion(self):
         edits = [dict(old_text="keep\nold", new_text="keep\nnew"), dict(old_text="<abc>", new_text="")]
         text = self.render(call("edit_file", dict(path="a.py", edits=edits), "Edited a.py (5 bytes)."))

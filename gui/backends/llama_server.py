@@ -295,11 +295,10 @@ class LlamaServerBackend(QObject):
     def _retire_waiter(self):
         waiter, self._waiter = self._waiter, None
         if waiter is None: return
+        # A worker can finish during cancellation or between the state check and connection.
+        waiter.finished.connect(waiter.deleteLater)
         waiter.cancel()
-        if waiter.isFinished():
-            waiter.deleteLater()
-        else:
-            waiter.finished.connect(waiter.deleteLater)
+        if waiter.isFinished(): waiter.deleteLater()
 
     def release(self, *, background=False):
         """Free GPU memory (before training or when another backend needs it); callers must be idle."""

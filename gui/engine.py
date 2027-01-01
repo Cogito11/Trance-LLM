@@ -13,6 +13,8 @@ from PySide6.QtCore import QObject, QProcess, Signal
 from . import storage
 from .runtime import ENGINE
 
+MAX_EVENT_BYTES = 1024 * 1024  # Native stdout carries one small JSON object per line.
+
 
 class EngineClient(QObject):
     load_progress = Signal(int, str)
@@ -115,10 +117,16 @@ class EngineClient(QObject):
         self._buffer += bytes(self.process.readAllStandardOutput())
         lines = self._buffer.split(b"\n")
         self._buffer = lines.pop()
+        if len(self._buffer) > MAX_EVENT_BYTES or any(len(line) > MAX_EVENT_BYTES for line in lines):
+            self._buffer = b""
+            self._fail("Engine returned an oversized protocol message.")
+            self.process.kill()
+            return
         for line in lines:
             try:
                 event = json.loads(line)
-            except (ValueError, UnicodeError):
+                if not isinstance(event, dict): raise ValueError("Expected an object")
+            except (ValueError, RecursionError):
                 self._fail("Engine returned an invalid protocol message. Rebuild the native binary.")
                 self.process.kill()
                 return

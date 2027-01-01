@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import html
 import re
+import sys
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -517,16 +519,35 @@ def _diff(code: str, colors: dict[str, str]) -> str:
     return "\n".join(out)
 
 
+# Streamed code can produce hundreds of distinct versions of the same block.
+# Limit the retained source and expanded HTML by size as well as entry count.
+_CACHE_BYTES = 8 * 1024 * 1024
+_cache = OrderedDict()
+_cache_bytes = 0
+
+
 def highlight_html(code: str, key: str = "") -> str:
     """The code as HTML for a ``<pre>`` (newlines kept as they are; the caller sets ``white-space:pre-wrap``)."""
-    return _highlight(code.expandtabs(4), key, tuple(sorted(_colors().items())))
-
-
-@lru_cache(maxsize=256)
-def _highlight(code: str, key: str, color_items: tuple) -> str:
-    colors = dict(color_items)
+    global _cache_bytes
+    code = code.expandtabs(4)
     if key in _PLAIN or len(code) > MAX_HIGHLIGHT:
         return html.escape(code, quote=False)
+    cache_key = (code, key, tuple(sorted(_colors().items())))
+    if cache_key in _cache:
+        _cache.move_to_end(cache_key)
+        return _cache[cache_key][0]
+    result = _highlight(*cache_key)
+    size = sys.getsizeof(code) + sys.getsizeof(key) + sys.getsizeof(result)
+    if size <= _CACHE_BYTES:
+        while len(_cache) >= 256 or _cache_bytes + size > _CACHE_BYTES:
+            _cache_bytes -= _cache.popitem(last=False)[1][1]
+        _cache[cache_key] = result, size
+        _cache_bytes += size
+    return result
+
+
+def _highlight(code: str, key: str, color_items: tuple) -> str:
+    colors = dict(color_items)
     if key in _DIFF:
         return _diff(code, colors)
     light = key == ""                                     # unlabelled: strings, numbers and comments only
