@@ -46,17 +46,19 @@ def build_payload(model: str, messages: list[dict], settings: dict) -> dict:
     return payload
 
 
-def _gather_tool_calls(calls: dict, pieces) -> None:
+def _gather_tool_calls(calls: dict, pieces) -> list[tuple[int, str, str]]:
     """Tool calls arrive in fragments, told apart by their index: the id and name once, the arguments a bit at a time."""
     if not isinstance(pieces, list):
         raise ValueError("Expected a list of tool calls.")
+    updates = []
     for piece in pieces:
         if not isinstance(piece, dict):
             raise ValueError("Expected a tool call object.")
         index = piece.get("index", 0)
         if type(index) is not int or not 0 <= index < MAX_TOOL_CALLS:
             raise ValueError("Invalid tool call index or too many tool calls.")
-        if index not in calls:
+        first = index not in calls
+        if first:
             calls[index] = {"id": "", "name": "", "arguments": io.StringIO()}
         call = calls[index]
         function = piece.get("function", {})
@@ -76,6 +78,9 @@ def _gather_tool_calls(calls: dict, pieces) -> None:
         if isinstance(arguments, str): call["arguments"].write(arguments)
         if call["arguments"].tell() > MAX_ARGUMENT_CHARS:
             raise ValueError("The model sent too much data in one tool call.")
+        if first or arguments or function.get("name"):
+            updates.append((index, call["name"][:80], arguments or ""))
+    return updates
 
 
 def _error_text(body: bytes, status: int) -> str:
@@ -97,6 +102,7 @@ class ChatStream(QThread):
     started_stream = Signal()
     delta = Signal(str)
     thinking = Signal(str)      # the model's reasoning, kept apart from its answer
+    tool_delta = Signal(int, str, str)  # index, name so far, new argument text
     calling = Signal(str)       # the model has begun writing a call to this tool
     done = Signal(dict)
     failed = Signal(str)
@@ -188,7 +194,8 @@ class ChatStream(QThread):
                     if piece.get("reasoning_content"): self.thinking.emit(piece["reasoning_content"])
                     if piece.get("tool_calls"):
                         named = sum(bool(c["name"]) for c in calls.values())
-                        _gather_tool_calls(calls, piece["tool_calls"])
+                        for update in _gather_tool_calls(calls, piece["tool_calls"]):
+                            self.tool_delta.emit(*update)
                         names = [c["name"] for c in calls.values() if c["name"]]
                         if len(names) > named: self.calling.emit(names[-1])     # a long file takes a while to write: say so
                     text = piece.get("content")

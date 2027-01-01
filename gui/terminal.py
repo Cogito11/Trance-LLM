@@ -156,7 +156,7 @@ def _linux_process(request, folder):
             except ProcessLookupError: pass
 
 
-def _collect(process, options, cancelled):
+def _collect(process, options, cancelled, on_output=None):
     from codecs import getincrementaldecoder
     deadline = monotonic() + options.timeout
     output, remaining = [], options.output
@@ -169,6 +169,7 @@ def _collect(process, options, cancelled):
             if chunk is None: continue
             text = decode.decode(chunk, final=not chunk).replace("\x00", "�")
             output.append(text[:remaining])
+            if on_output and output[-1]: on_output(output[-1])
             remaining -= len(text)
             if remaining < 0:
                 return False, "".join(output) + "\n[Stopped at output limit.]"
@@ -179,7 +180,7 @@ def _collect(process, options, cancelled):
                 return code == 0, f"Exit code {code}\n{''.join(output)}"
 
 
-def run(request, workspace, cancelled):
+def run(request, workspace, cancelled, *, on_output=None):
     """Only execute the command and policy that were shown for approval."""
     options = request.options
     validate(request.command, options)
@@ -199,4 +200,4 @@ def run(request, workspace, cancelled):
         runner = process(request, request.root, _environment(options))
     else:
         runner = _linux_process(request, request.root)
-    return _collect(runner, options, cancelled)
+    return _collect(runner, options, cancelled, on_output)

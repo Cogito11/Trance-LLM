@@ -799,6 +799,9 @@ class ToolsPage(QWidget):
             return widget
 
         box.addWidget(self._label("Tool defaults", "findHeading"))
+        self.live_previews = field("Live tool previews", _DefaultSwitch())
+        self.live_previews.setChecked(preferences.get("live_tool_previews") is not False)
+        self.live_previews.setToolTip("Show tool arguments as they are generated and terminal output while commands run.")
         limit = preferences.get("tool_call_limit", tool_session.DEFAULT_LIMIT)
         low, high = tool_session.LIMIT_RANGE
         self.limit_spin = spin("Tool calls per turn", tool_session.LIMIT_RANGE,

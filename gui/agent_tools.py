@@ -18,6 +18,7 @@ WORKSPACE = {
     "list_files": ("List files", "See the files and folders in this workspace"),
     "search": ("Search", "Find names and matching excerpts in workspace files, or search supplied text"),
     "read_file": ("Read files", "Read text, PDF and Office documents or view images with a vision model"),
+    "present_files": ("Present files", "Show finished workspace files in chat for you to open or save"),
     "create_folder": ("Create folders", "Organize workspace files in new subfolders"),
     "create_file": ("Create files", "Save a new text file without overwriting existing files"),
     "edit_file": ("Edit files", "Apply one or more replacements to a file in a single change"),
@@ -178,6 +179,10 @@ def _definition(name: str, can_read: bool, sees: bool = False, options=None) -> 
                           "action": _string("Explain what this command does, including side effects, in up to 300 characters."),
                           "reason": _string("Explain why it is needed for this request in up to 300 characters.")},
                          ["command", "action", "reason"])
+    if name == "present_files":
+        return _function(name, "Present finished files to the user as clickable cards in chat. "
+                         "Use existing workspace paths, including outputs from commands. Does not create files.",
+                         {"files": {"type": "array", "items": _PATH, "minItems": 1, "maxItems": 20}}, ["files"])
     if name == "create_document":
         return _function(name, "Create a new PDF, DOCX, PPTX or XLSX document. Never overwrites.",
                          {"path": _PATH, "content": _string("PDF/DOCX: plain text with # headings and - bullets. "
@@ -261,6 +266,7 @@ class Outcome:
     chat_args: dict | None = None
     clock: time_tools.Request | None = None
     chat_title: str = ""            # a validated chat name for the UI to apply
+    presented: tuple[dict, ...] = ()
     path: str = ""                  # for "picture": the workspace file the model is to be shown
 
 
@@ -352,6 +358,16 @@ def prepare(name: str, raw_arguments: str, enabled, workspace, sees: bool = Fals
             return Outcome(f"Searched for “{_short(arguments['query'], 30)}”", body)
         if name == "list_files":
             return Outcome("Listed workspace files", queries.listing(workspace(), arguments))
+        if name == "present_files":
+            paths = arguments.get("files")
+            if not isinstance(paths, list) or not 1 <= len(paths) <= 20:
+                raise ToolError("Give 'files' as a list of 1 to 20 workspace paths.")
+            folder, files = workspace(), {}
+            for item in paths:
+                _, entry = folder.presented_file(item)
+                files[entry["path"]] = entry
+            label = f"Presented {len(files)} files" if len(files) != 1 else "Presented " + _short(next(iter(files)))
+            return Outcome(label, "Presented in chat: " + ", ".join(files), presented=tuple(files.values()))
         if name == "read_file":
             path = _need(arguments, "path")
             if path.strip().lower().endswith(PICTURE_SUFFIXES):

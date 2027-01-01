@@ -738,7 +738,7 @@ class SwitchTests(Case):
         w = self.w
         w.panel_tabs[1].click()
         self.assertEqual(set(w.agent_tools.switches), set(agent_tools.WORKSPACE) | set(agent_tools.UTILITIES) | set(time_tools.TOOLS) | set(agent_tools.CHATS))
-        self.assertEqual(len(w.agent_tools.switches), 29)
+        self.assertEqual(len(w.agent_tools.switches), 30)
         self.assertFalse(any(s.isChecked() for s in w.agent_tools.switches.values()))
         self.send()
         self.assertNotIn("tools", self.sent()[1])
@@ -836,7 +836,7 @@ class FlowTests(Case):
 
     def test_turning_off_running_command_cancels_worker_and_drops_late_output(self):
         entered, stopped = threading.Event(), threading.Event()
-        def slow(request, workspace, cancelled):
+        def slow(request, workspace, cancelled, *, on_output=None):
             entered.set()
             if cancelled.wait(3): stopped.set()
             return True, "late output"

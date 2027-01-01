@@ -21,6 +21,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <functional>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -600,7 +601,8 @@ static void save_file(const char*path,Model*m,const Config*c,uint64_t step,int o
 }
 static void save_model(const char*p,Model*m,const Config*c,uint64_t step){save_file(p,m,c,step,0);}
 static void save_checkpoint(const char*p,Model*m,const Config*c,uint64_t step){save_file(p,m,c,step,1);}
-static int load_file(const char*path,Model*m,Config*c,uint64_t*step,int want_opt){
+static int load_file(const char*path,Model*m,Config*c,uint64_t*step,int want_opt,
+                     const std::function<void(int)> &progress = {}){
     DiskHeader h;Tensor**a;int n,i;FILE*f=fopen(path,"rb");if(!f)return 0;
     CHECK(read_model_header(f,h),"invalid model header or file size in %s",path);
     // The training buffers were sized from the config. Never resize the architecture underneath them.
@@ -608,10 +610,18 @@ static int load_file(const char*path,Model*m,Config*c,uint64_t*step,int want_opt
     CHECK(!want_opt || h.f.step<UINT64_MAX-(uint64_t)c->steps,"checkpoint step budget overflows");
     c->vocab=h.f.vocab;c->ctx=h.f.ctx;c->d=h.f.d;c->layers=h.f.layers;c->heads=h.f.heads;c->ff=h.f.ff;
     model_init(m,c,nullptr,want_opt!=0);n=tensors(m,&a);
+    uint64_t total=0,loaded=0;
+    int last=-1;
+    if(progress) for(i=0;i<n;i++) total+=a[i]->n;
     for(i=0;i<n;i++){
         float *buf=(float*)xmalloc(a[i]->n*sizeof(float));
         CHECK(fread(buf,4,a[i]->n,f)==a[i]->n,"truncated weights in %s",path);
         CUDA_CHECK(cudaMemcpy(a[i]->w,buf,a[i]->n*sizeof(float),cudaMemcpyHostToDevice));
+        if(progress && total){
+            loaded+=a[i]->n;
+            int percent=(int)(100*loaded/total);
+            if(percent!=last) { progress(percent); last=percent; }
+        }
         if(h.f.has_optimizer && !want_opt){
             // Seek over Adam moments without copying them to the GPU.
             long long bytes=2LL*a[i]->n*sizeof(float);

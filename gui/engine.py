@@ -15,6 +15,7 @@ from .runtime import ENGINE
 
 
 class EngineClient(QObject):
+    load_progress = Signal(int, str)
     delta = Signal(str)
     prompt_progress = Signal(int, int, int)
     token_progress = Signal(int)
@@ -89,7 +90,7 @@ class EngineClient(QObject):
         if self._loaded != self._pending["model"]:
             self._phase = "loading"
             self.state_changed.emit("Loading model…")
-            self._send("load", model=self._pending["model"])
+            self._send("load", model=self._pending["model"], load_progress=1)
         elif self._pending.get("load_only"):
             self._finish_load({"model": self._loaded})
         else:
@@ -140,6 +141,10 @@ class EngineClient(QObject):
                 else:
                     self.loaded.emit(event)
                     self._generate()
+            elif kind == "load_progress":
+                percent = event.get("percent")
+                if type(percent) is int and 0 <= percent <= 100:
+                    self.load_progress.emit(percent, "Loading weights")
             elif kind == "generation_started":
                 self._phase = "generating"
                 self.started.emit(event)

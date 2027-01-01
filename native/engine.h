@@ -140,7 +140,13 @@ static void engine_loop() {
                 if(!tokenizer_load(tokpath,&next_tok) || next_tok.n!=header.f.vocab) throw std::runtime_error("Missing or incompatible tokenizer: "+std::string(tokpath));
                 if(m.tok.w) { cache_free(&z); model_free(&m); }
                 defaults(&c); c.batch=1;
-                if(!load_model(path.c_str(),&m,&c,&step)) throw std::runtime_error("Cannot load model");
+                std::function<void(int)> progress;
+                if(request.getnum("load_progress",0)) progress=[&](int percent){
+                    tj::Value update=engine_event("load_progress",id);
+                    update.object["percent"]=percent;
+                    tj::emit(update);
+                };
+                if(!load_file(path.c_str(),&m,&c,&step,0,progress)) throw std::runtime_error("Cannot load model");
                 tok=next_tok; z=inference_cache(&c);
                 tj::Value loaded=engine_event("loaded",id);
                 loaded.object["model"]=path; loaded.object["parameters"]=(double)parameter_count(&m);

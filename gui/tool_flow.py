@@ -8,12 +8,15 @@ from __future__ import annotations
 from dataclasses import replace
 from functools import partial
 import json
+from queue import SimpleQueue
+from time import monotonic
 
-from PySide6.QtCore import QObject
+from PySide6.QtCore import QObject, QTimer
 
 from . import agent_tools, auto_review, terminal, tool_session
 from .tool_session import ApprovalMode
 from .activity import WorkLog
+from .live_tools import LiveCall
 from .chat_tools import ChatTools
 from .attachments import MAX_PICTURES, load_picture, picture_url
 from .storage import is_unnamed
@@ -36,9 +39,9 @@ def _run_tool(name, arguments, enabled, workspace, sees, pictures, options):
         return agent_tools.Outcome(f"Could not run {name}", f"Error: {error}", "error"), None
 
 
-def _command(request, workspace, cancelled):
+def _command(request, workspace, output, cancelled):
     try:
-        ok, result = terminal.run(request, workspace(), cancelled)
+        ok, result = terminal.run(request, workspace(), cancelled, on_output=output.put)
     except Exception as error:
         ok, result = False, f"Error: {error}"
     title = ("Ran " if ok else "Command failed: ") + agent_tools._short(request.command)
@@ -58,6 +61,9 @@ class ToolFlow(QObject):
         self.window = window
         self.chats = ChatTools(window)
         self.session: tool_session.ToolSession | None = None
+        self._preview_timer = QTimer(self, interval=80)
+        self._preview_timer.timeout.connect(self._tick)
+        self._live = {}  # record identity -> display-only buffer
         self._reset()
 
     def _reset(self):
@@ -66,6 +72,11 @@ class ToolFlow(QObject):
         self._proposal_folder = None
         self._rejected_paths = set()
         self._clarifications = []
+        self._preview_timer.stop()
+        self._live.clear()
+        self._drafts = {}
+        self._command_output = None
+        self._keep_open = []
         self._command_running = False
         self._writing = self._stop_requested = self._close_after_write = False
         self._question = None
@@ -119,15 +130,107 @@ class ToolFlow(QObject):
             approval=panel.approval_mode(chat["id"]), naming="rename_chat" in enabled and is_unnamed(chat))
         return self.session.messages(), self.session.request_settings()
 
+    def tool_delta(self, index, name, fragment):
+        """Publish display records only. No ID, tool budget or execution until finished()."""
+        if (self.session is None or self.session.exhausted or self.chats.active or self._records
+                or not 0 <= index <= tool_session.LIMIT_RANGE[1]): return
+        if index not in self._drafts:
+            record = dict(name=name, arguments="", label="", status="pending", result="",
+                          at=len(self._work.message.get("content", "")))
+            draft = self._drafts[index] = LiveCall(record)
+            self._live[id(record)] = draft
+            self._work.calls([record])
+            self._start_preview()
+        draft = self._drafts[index]
+        if name: draft.record["name"] = name
+        draft.append(fragment)
+        if self._previews_enabled(): self.window._request_render()
+
+    def draft_chars(self):
+        return sum(call.buffer.tell() for call in self._drafts.values())
+
+    def _previews_enabled(self):
+        return self.window.preferences.get("live_tool_previews") is not False
+
+    def _start_preview(self):
+        self.window.transcript.live_tools = self._live
+        self._last_animation = monotonic()
+        self._preview_timer.start()
+        self.update_previews()
+
+    def update_previews(self):
+        self.window.transcript.live_tool_previews = self._previews_enabled()
+        if self._live: self.window._request_render()
+
+    def _tick(self):
+        # The worker owns only its private queue. Late writes after a stop or a
+        # permission change cannot update this chat or a subsequent command.
+        changed = self._drain_output()
+        if not self._previews_enabled() or not self.window._viewing_reply(): return
+        if changed or monotonic() - self._last_animation >= .24:
+            self._last_animation = monotonic()
+            self.window._request_render()
+
+    def _drain_output(self):
+        if self._command_output is None: return False
+        live, queue = self._command_output
+        changed = False
+        while not queue.empty():
+            live.append(queue.get_nowait())
+            changed = True
+        return changed
+
+    def _stop_output(self):
+        if self._command_output is None: return ""
+        self._drain_output()
+        live, _ = self._command_output
+        self._command_output = None
+        self._preview_timer.stop()
+        self._live.pop(id(live.record), None)
+        if live.record.get("open"): self._keep_open.append(live.record)
+        return live.buffer.getvalue()
+
+    def _settle_drafts(self, records, *, interrupted=False):
+        """Match the backend's sorted final calls without trusting the preview parser."""
+        self._preview_timer.stop()
+        indices = sorted(self._drafts)
+        for n, index in enumerate(indices):
+            draft = self._drafts[index]
+            record = draft.record
+            self._live.pop(id(record), None)
+            if record.get("open"): self._keep_open.append(record)
+            if n < len(records):
+                # Retain the same object so expanded and Raw selections survive.
+                record.update(records[n])
+                records[n] = record
+            else:
+                record.update(arguments=draft.buffer.getvalue(), status="cancelled" if interrupted else "error",
+                              label="Unfinished " + (record["name"] or "tool call"),
+                              result="Not run. The tool call was interrupted.", incomplete=True)
+        if records and indices != list(self._drafts):
+            # First fragments can arrive out of order. Keep the final cards and
+            # future conversation history in the same order as execution.
+            self._work.message["tools"][-len(indices):] = [self._drafts[i].record for i in indices]
+        if len(records) > len(self._drafts):
+            self._work.calls(records[len(self._drafts):])
+        self._drafts.clear()
+
     def end(self):
         """Forget the exchange. Anything still waiting is marked as not run."""
         self.window.jobs.cancel("reply_tool")
-        if self._work is not None: self._work.finish()
+        output = self._stop_output()
+        if self._work is not None:
+            self._settle_drafts([], interrupted=True)
+            message = self._work.message
+            keep = message.get("work_open") is not False and any(r.get("open") for r in self._keep_open)
+            self._work.finish()
+            if keep: message["work_open"] = True
         if self._question is not None: self.window.question_prompt.finish()
         waiting = self._waiting is not None
         for record in self._records:
             if record.pop("running", False) and record["name"] == "terminal_command" and self._command_running:
-                record.update(status="cancelled", result="Stopped during execution. Changes may already have been made.", label="Command stopped")
+                note = "Stopped during execution. Changes may already have been made."
+                record.update(status="cancelled", result=note + ("\n" + output if output else ""), label="Command stopped")
             if record["status"] == "pending": record.update(status="cancelled", result=tool_session.NOT_RUN, label=record["label"] or record["name"])
         self.session = None
         self._reset()
@@ -154,11 +257,11 @@ class ToolFlow(QObject):
         self._last_event = event
         content, thinking = message.get("content", ""), message.get("thinking", "")
         records = session.begin_round(calls, len(content))
-        self._work.calls(records)
+        self._settle_drafts(records)
         self.window._request_render()
         if reason == "length":                      # the arguments were cut off part way; running them would do the wrong thing
             for record in records:
-                record.update(status="error", label="Tool request cut off by the reply limit", result="Not run: the reply limit cut this request off.")
+                record.update(status="error", incomplete=True, label="Tool request cut off by the reply limit", result="Not run: the reply limit cut this request off.")
             return self._close(event)
         self._records, self._next = records, 0
         self._round_text = content[self._text_start:].strip()
@@ -198,7 +301,10 @@ class ToolFlow(QObject):
                 self._proposal_folder = self.window._workspace_name(self.window.reply_chat)[1]
             opener = self.window._workspace_opener(dict(self.window.reply_chat))
             work = partial(_run_tool, name, args, allowed, opener, self._sees, frozenset(session.pictures), self._options)
-            self.window.statusBar().showMessage(f"Running {name.replace('_', ' ')}…")
+            verb = "Checking" if name in agent_tools.WRITES or name == "terminal_command" else "Running"
+            record.update(running=True, label=f"{verb} {name.replace('_', ' ')}…")
+            self.window._request_render()
+            self.window.statusBar().showMessage(record["label"])
             self.window.jobs.submit("reply_tool", work, partial(self._prepared, allowed))
             return
         self._carry_on()
@@ -206,6 +312,7 @@ class ToolFlow(QObject):
     def _prepared(self, allowed_at_start, result):
         outcome, picture = result
         record = self._records[self._next]
+        record.pop("running", None)
         allowed = self._allowed()
         lost_read = ("read_file" in allowed_at_start and "read_file" not in allowed
                      and record["name"] in (*agent_tools.TAKES_TEXT, "search"))
@@ -353,8 +460,13 @@ class ToolFlow(QObject):
             self._complete(outcome)
 
     def _complete(self, outcome):
+        output = self._stop_output()
+        if output and outcome.status == "error" and outcome.result.startswith("Error:"):
+            outcome = replace(outcome, result=outcome.result + "\n" + output)
         self._command_running = False
         self._records[self._next].pop("running", None)
+        if outcome.presented:
+            self._records[self._next]["presented"] = list(outcome.presented)
         self._records[self._next].update(status=outcome.status, result=outcome.result, label=outcome.label)
         self._next += 1
         if self._stop_requested:
@@ -379,11 +491,17 @@ class ToolFlow(QObject):
             change = replace(change, command=edited, reviewed=self.window.approval_prompt.reviewed)
             record.update(running=True, label=f"Running {agent_tools._short(edited)}")
             self._command_running = True
+            queue = SimpleQueue()
+            live = self._live[id(record)] = LiveCall(record, terminal=True)
+            self._command_output = live, queue
+            self._start_preview()
             self.window._render_active()
             self.window.statusBar().showMessage("Running approved terminal command…")
-            self.window.jobs.submit("reply_tool", partial(_command, change, opener), self._complete, cancellable=True)
+            self.window.jobs.submit("reply_tool", partial(_command, change, opener, queue), self._complete, cancellable=True)
             return
         self._writing = True
+        self._records[self._next].update(running=True, label=f"Saving {change.path}…")
+        self.window._request_render()
         self.window.statusBar().showMessage("Saving workspace changes…")
         self.window.jobs.submit("reply_tool", partial(_write, change, opener), partial(self._written, change))
 
@@ -472,7 +590,9 @@ class ToolFlow(QObject):
         self._break_text = self._break_thinking = True
         self.window._save_chats(self.window.reply_chat)
         try:
-            self.window.engine.generate(self._model, session.messages(), session.request_settings())
+            prompt, settings = session.messages(), session.request_settings()
+            self.window._begin_context(prompt, settings)
+            self.window.engine.generate(self._model, prompt, settings)
         except (OSError, RuntimeError) as error:
             self.window._failed(str(error))
             return

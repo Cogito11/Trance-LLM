@@ -259,12 +259,23 @@ class ModelManagementMixin:
         self.preferences["favorite_models"] = list(paths)
         self._save_preferences()
 
+    def _model_load_progress(self, percent, stage):
+        if self.operation != "load" or not self._loading_model or not 0 <= percent <= 100: return
+        if self.load_meter.maximum() and percent < self.load_meter.value(): return
+        self.load_meter.setRange(0, 100)
+        self.load_meter.setValue(percent)
+        self.load_stage = f"{stage} · {percent}%" if percent < 100 else "Weights loaded · Initializing…"
+        self.load_meter.setToolTip(self.load_stage)
+        self._update_loading_feedback()
+
     def _update_loading_feedback(self):
         active = bool(self._loading_model and self.operation == "load")
         self.load_cancel.setVisible(active)
         self.load_meter.setVisible(active)
         if not active:
             self.load_timer.stop()
+            self.load_meter.setRange(0, 0)
+            self.load_meter.setToolTip("")
             return
         if not self.load_timer.isActive():
             self.load_start = time.monotonic()

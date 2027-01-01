@@ -398,6 +398,16 @@ class Workspace:
                 raise WorkspaceError(f"Could not save '{candidate}': {error.strerror or error}") from error
         raise WorkspaceError(f"There are too many files named like '{wanted}'.")
 
+    def presented_file(self, relative):
+        """Return display metadata for an existing ordinary file, never its contents."""
+        path, shown = self._locate(relative)
+        try: info = os.lstat(path)
+        except OSError: raise WorkspaceError(f"'{shown}' is no longer available in this workspace.") from None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise WorkspaceError(f"'{shown}' must be a regular, unlinked file.")
+        return path, dict(path=shown, size=info.st_size, modified=info.st_mtime_ns,
+                          device=info.st_dev, inode=info.st_ino)
+
     def has_file(self, relative) -> bool:
         """Whether ``relative`` is an ordinary file the workspace tools could be pointed at."""
         try:

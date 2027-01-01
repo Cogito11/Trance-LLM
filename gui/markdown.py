@@ -346,7 +346,7 @@ def _tool_preview(text: str):
     return text, "text"
 
 
-def tool_field_html(title: str, text: str, target: str, copied: bool, *, empty: str, name: str = "") -> str:
+def tool_field_html(title: str, text: str, target: str, copied: bool, *, empty: str, name: str = "", streaming=False) -> str:
     """Display a bounded preview. The link identifies the field, not a copy of its contents."""
     action = ""
     if text:
@@ -361,7 +361,7 @@ def tool_field_html(title: str, text: str, target: str, copied: bool, *, empty: 
             f'<td><p align="right" style="margin:0;font-size:12px">{action}</p></td></tr></table>')
     if not text:
         return head + f'<p style="margin:0;font-size:12px;color:{C["text_muted"]}">{empty}</p>'
-    preview, language = _tool_preview(text[:_TOOL_PREVIEW + 1])
+    preview, language = (text[-_TOOL_PREVIEW:], "text") if streaming else _tool_preview(text[:_TOOL_PREVIEW + 1])
     body = highlight_html(preview[:_TOOL_PREVIEW], language)
     more = (f'<p style="margin:0;color:{C["text_muted"]};font-size:11px">Preview shortened. Copy for full text.</p>'
             if len(preview) > _TOOL_PREVIEW else "")

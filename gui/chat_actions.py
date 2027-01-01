@@ -10,6 +10,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QFileDialog
 from .export import chat_markdown
+from .context_usage import invalidate
 from .storage import atomic_json, atomic_text, new_chat
 from .workspace import WorkspaceError, delete_workspace, folder_for, measure, rename_folder
 from .conversation_list import KIND_ROLE
@@ -253,7 +254,9 @@ class ChatActionsMixin:
             if not 0 <= target < len(choices): return
             selected = choices.pop(target)
             messages[index] = dict(selected, alternatives=choices, version_index=target)
+            changed = invalidate(messages, index + 1)
             if not chat.get("temporary") and not self._save_chats(chat):
+                for version in changed: version.pop("context_stale")
                 messages[index] = original
                 return
             self.speech.message_changed(original)
@@ -293,7 +296,9 @@ class ChatActionsMixin:
             # Edited text replaces all output spans. The original thoughts and calls keep their order.
             message["activity"] = [s for s in activity if s["kind"] != "content"]
             message["activity"].append({"kind": "content", "start": 0, "end": len(text)})
+        changed = invalidate(chat["messages"], index)
         if any(c is chat for c in self.chats) and not self._save_chats(chat):
+            for version in changed: version.pop("context_stale")
             message["content"] = previous[0]
             for record, at in zip(records, offsets): record["at"] = at
             if activity: message["activity"] = activity
@@ -301,7 +306,9 @@ class ChatActionsMixin:
             else: message["edited"] = previous[1]
             return
         if self._filter_active: self._apply_chat_filter()
-        if chat is self.current_chat: self.transcript.render(chat["messages"])
+        if chat is self.current_chat:
+            self.transcript.render(chat["messages"])
+            self._update_context()
 
     def _suffixed_title(self, title, word):
         """\"Title (word)\", or \"Title (word 2)\" and so on when that name is taken; doing it to a copy does not stack suffixes."""
@@ -358,7 +365,9 @@ class ChatActionsMixin:
             self._delete_chat(chat["id"]); return    # nothing else would be left, so the whole chat goes
         removed = messages.pop(index)
         self.speech.message_changed(removed)
+        changed = invalidate(messages, index)
         if any(c is chat for c in self.chats) and not self._save_chats(chat):
+            for version in changed: version.pop("context_stale")
             messages.insert(index, removed); return
         self._update_context()
         self.transcript.render(messages); self._show_chat_content(); self._update_chat_actions()

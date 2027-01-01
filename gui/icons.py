@@ -39,6 +39,11 @@ def line_icon(kind: str) -> QPainterPath:
         p.moveTo(8, 13); p.lineTo(8, 2.5); p.moveTo(3.5, 7); p.lineTo(8, 2.5); p.lineTo(12.5, 7)
     elif kind == "arrow":                                                                # points right
         p.moveTo(2.5, 8); p.lineTo(13, 8); p.moveTo(8.6, 3.6); p.lineTo(13, 8); p.lineTo(8.6, 12.4)
+    elif kind == "open":
+        p.moveTo(9, 2); p.lineTo(14, 2); p.lineTo(14, 7)
+        p.moveTo(14, 2); p.lineTo(7, 9)
+        p.moveTo(6, 3); p.lineTo(3, 3); p.quadTo(2, 3, 2, 4); p.lineTo(2, 13)
+        p.quadTo(2, 14, 3, 14); p.lineTo(12, 14); p.quadTo(13, 14, 13, 13); p.lineTo(13, 10)
     elif kind == "download":                                                             # an arrow into a tray
         p.moveTo(8, 2); p.lineTo(8, 10.2); p.moveTo(4.8, 7.2); p.lineTo(8, 10.4); p.lineTo(11.2, 7.2)
         p.moveTo(2.5, 11.5); p.lineTo(2.5, 13.5); p.lineTo(13.5, 13.5); p.lineTo(13.5, 11.5)

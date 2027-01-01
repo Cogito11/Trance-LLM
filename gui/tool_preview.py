@@ -77,7 +77,7 @@ def _fields(args, skip=()):
     return _rows(pairs)
 
 
-def toolbar(target, raw, record, copied):
+def toolbar(target, raw, record, copied, live=None):
     def tab(mode, label, active):
         bg, fg = ("accent", "on_accent") if active else ("control", "text_subtle")
         return (f'<td width="{94 if mode == "formatted" else 52}" bgcolor="{C[bg]}"><p align="center" style="margin:0;font-size:12px">'
@@ -87,7 +87,7 @@ def toolbar(target, raw, record, copied):
     actions = []
     if not raw:
         for field, label in (("arguments", "input"), ("review", "review"), ("result", "result")):
-            if not record.get(field): continue
+            if not record.get(field) and not (live and live.field == field and live.tail): continue
             done = copied == (id(record), field)
             text = "✓&nbsp;Copied" if done else "⧉&nbsp;Copy&nbsp;" + label
             color = C["success" if done else "text_subtle"]
@@ -282,6 +282,8 @@ def _clock(args, text, ok):
 def _format(name, args, text, status, original):
     """Return the summary and whether it already includes the recorded result."""
     ok = status == "ok"
+    if name == "present_files":
+        return _label("Files in chat" if ok else "Requested files") + "".join(_line(path) for path in args["files"][:20]), ok
     if name == "ask_user":
         return _question(args, text, ok), ok
     if name == "edit_file":
@@ -345,12 +347,18 @@ def _format(name, args, text, status, original):
     return _fields(args), False
 
 
-def formatted(record):
+def formatted(record, *, include_result=True):
     """Keep previews bounded even for incomplete, old or malformed history."""
     raw = record.get("arguments") or "{}"
     result = str(record.get("result") or "")
     status = record.get("status")
     name = str(record.get("name") or "")
+    if record.get("incomplete") and isinstance(raw, str):
+        from .live_tools import PartialArguments
+        partial = PartialArguments()
+        partial.feed(raw)
+        body = _label("Incomplete request · Not run") + draft_body(name, partial.read(), raw[-LIMIT:])
+        return tool_divider_html() + body + _note(result[:LIMIT])
     try:
         if not isinstance(raw, str) or len(raw) > 1_600_000: raise ValueError
         args = json.loads(raw)
@@ -367,7 +375,7 @@ def formatted(record):
         if size:
             body += _note("Saved  ·  " + size[1])
             shown = True
-    if not shown:
+    if not shown and include_result:
         title, color = {"error": ("Error", "danger"), "declined": ("Declined", "warning"),
                         "cancelled": ("Cancelled", "text_subtle"), "pending": ("Pending", "text_subtle")
                         }.get(status, ("Result", "text_subtle"))
@@ -376,3 +384,58 @@ def formatted(record):
         body += _line(result[:LIMIT] or ("Waiting for result…" if status == "pending" else "No result"))
     if len(result) > LIMIT: body += _note(MORE)
     return tool_divider_html() + body
+
+
+def draft_body(name, args, tail):
+    """Show only values already received. In particular a missing replacement is not a deletion."""
+    try:
+        if not args: return _code(tail, "json") if tail else _note("Waiting for parameters…")
+        if name == "present_files":
+            return _label("Workspace files") + "".join(_line(path) for path in args.get("files", [])[:20])
+        if name == "edit_file":
+            edits = args.get("edits", [args])
+            body = _line(args.get("path", ""), bold=True)
+            if not edits: return body + _note("Waiting for the first change…")
+            edit = edits[-1]
+            body += _label(f"Change {len(edits)} · In progress")
+            if "old_text" not in edit: return body + _fields(edit)
+            if "new_text" not in edit: return body + _label("Original text") + _code(edit["old_text"])
+            return body + _diff(edit["old_text"], edit["new_text"])
+        if name in ("create_file", "create_document"):
+            path = args.get("path", "")
+            body = _line(path, bold=True)
+            if not args.get("content"): return body + _note("Waiting for content…")
+            language = path.rsplit(".", 1)[-1].lower()
+            content = args["content"]
+            if name == "create_document":
+                return body + _document("\n".join(content.splitlines()[-50:]), language)
+            return body + _code(content, language)
+        if name == "ask_user" and args.get("question"):
+            return _question(args, "", False)
+        if name == "terminal_command":
+            body = _fields(args, ("command",))
+            if "command" in args: body += _label("Command") + _code(args["command"], "bash")
+            return body
+        if name in ("consult_model", "create_chat", "send_message", "schedule_task", "search",
+                    "count_text", "format_json", "analyze_csv"):
+            body = _fields(args, ("prompt", "text"))
+            if "prompt" in args: body += _label("Prompt") + _line(args["prompt"])
+            if "text" in args: body += _code(args["text"], "json" if name == "format_json" else "text")
+            return body
+        if name == "calculate" and "expression" in args:
+            return _line(args["expression"], "accent", 16, bold=True)
+        return _fields(args)
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError):
+        return _code(tail, "json")
+
+
+def streaming(live):
+    record = live.record
+    if live.terminal:
+        body = formatted(record, include_result=False)
+        body += _label("Live output")
+        body += _code(live.tail) if live.tail else _note("Waiting for output…")
+    else:
+        body = tool_divider_html() + draft_body(record["name"], live.arguments.read(), live.tail)
+    if live.buffer.tell() > LIMIT: body += _note("Showing recent text. Copy for the full stream so far.")
+    return body

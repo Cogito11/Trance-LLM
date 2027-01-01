@@ -15,7 +15,7 @@ from PySide6.QtGui import (
     QTextTable, QTextOption
 )
 from PySide6.QtWidgets import QPushButton, QTextBrowser, QTextEdit, QToolTip
-from . import media, tool_preview
+from . import file_cards, media, tool_preview
 from .activity import elapsed_text, final_output, steps_for
 from .storage import has_user_input, audio_clips
 from .markdown import (
@@ -23,6 +23,7 @@ from .markdown import (
     tool_field_html, tool_divider_html, to_html as to_markdown_html
 )
 from .library import format_size
+from .presented_files import presented_files
 from .speech_text import ReadingGuide
 from .theme import COLORS as C
 from .icons import draw_line_icon
@@ -115,6 +116,7 @@ class Transcript(QTextBrowser):
     for it, so it scrolls and wraps with the text; `message_action` reports Edit, Branch, Delete, Regenerate and Generate
     response, and Copy is handled here. Without ``actions`` a reply's note is shown as plain text instead (the comparison page does this).
     """
+    presented_action = Signal(int, int, str)
     save_clip = Signal(int, int)
     message_action = Signal(str, int)              # "edit" / "branch" / "delete" / "regenerate" / "respond", and the index of the message in the list given to render
 
@@ -156,6 +158,7 @@ class Transcript(QTextBrowser):
         self._think_pages: dict[int, int] = {}     # id(message) -> pages of its reasoning being shown
         self._mores = []                           # (message index, document position) under partly shown reasoning
         self._codes = []                           # document positions of the code blocks' top bars
+        self._file_cards, self._file_width = [], 0
         self._tables = []                          # document positions inside the other tables that are outlined
         self._page_timer = QTimer(self, singleShot=True)
         self._page_timer.timeout.connect(self._load_page)
@@ -169,6 +172,8 @@ class Transcript(QTextBrowser):
         # they scroll up. Qt lays a redrawn document out lazily, so the scroll range changes *after* setHtml returns;
         # position is therefore decided by remembered intent (_stick) and re-applied whenever the range changes.
         self._stick, self._programmatic, self._restore = True, False, None
+        self.live_tools = {}
+        self.live_tool_previews = True
         self._raw_tools = {}  # view preference per call, never written to history
         self._copied_tool = None
         self._tool_copy_timer = QTimer(self)
@@ -522,6 +527,9 @@ class Transcript(QTextBrowser):
                 step["open"] = not step.get("open")
                 message["activity"] = steps
             self.restyle()
+        elif url.scheme() == "presented":
+            match = re.fullmatch(r"([0-9]{1,9}):([0-9]{1,6}):(open|save|folder|copy|all)", url.path())
+            if match: self.presented_action.emit(int(match[1]), int(match[2]), match[3])
         elif url.scheme() == "toolcopy":
             self._copy_tool_field(url.path())
         elif url.scheme() in ("tool", "toolview"):
@@ -560,8 +568,11 @@ class Transcript(QTextBrowser):
         tools = message.get("tools") or []
         if not self._work_open(message) or int(number) >= len(tools): return
         record = tools[int(number)]
-        if not record.get("open") or not record.get(field): return
-        QGuiApplication.clipboard().setText(str(record[field]))
+        if not record.get("open"): return
+        live = self.live_tools.get(id(record)) if self.live_tool_previews else None
+        value = live.buffer.getvalue() if live and field == live.field else record.get(field)
+        if not value: return
+        QGuiApplication.clipboard().setText(str(value))
         self._copied_tool = (id(record), field)
         self._tool_copy_timer.start(1600)
         self.restyle()
@@ -588,7 +599,7 @@ class Transcript(QTextBrowser):
         return message.get("thinking_open") is True
 
     @staticmethod
-    def _preview_lines(thinking: str, font: QFont, width: int, limit: int = THINK_PREVIEW_LINES) -> list[str]:
+    def _preview_lines(thinking: str, font: QFont, width: int, limit: int = THINK_PREVIEW_LINES, *, literal=False) -> list[str]:
         """The last few lines of what the model is writing, as plain text without markdown marks, wrapped to ``width`` as
         the open block would wrap them."""
         option = QTextOption(); option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
@@ -597,10 +608,13 @@ class Transcript(QTextBrowser):
             start = thinking.rfind("\n", 0, end) + 1
             # A very long paragraph is wrapped from a point that moves only now and then, so its lines hold still.
             begin = start + max(0, end - start - 4000) // 2000 * 2000
-            line = re.sub(r"^\s*(?:#{1,6}\s+|>+\s*|[-*+]\s+|\d+[.)]\s+)", "", thinking[begin:end])
-            plain = " ".join(re.sub(r"(?<!\w)[*_]+|[*_]+(?!\w)|[`$]+", "", line).split())
+            if literal:
+                plain = thinking[begin:end].expandtabs(4)
+            else:
+                line = re.sub(r"^\s*(?:#{1,6}\s+|>+\s*|[-*+]\s+|\d+[.)]\s+)", "", thinking[begin:end])
+                plain = " ".join(re.sub(r"(?<!\w)[*_]+|[*_]+(?!\w)|[`$]+", "", line).split())
             end = start - 1
-            if not plain: continue
+            if not plain or (literal and not plain.strip()): continue
             layout = QTextLayout(plain, font); layout.setTextOption(option); layout.beginLayout()
             units, rows = plain.encode("utf-16-le", "surrogatepass"), []          # Qt counts in UTF-16
             while (row := layout.createLine()).isValid():
@@ -675,7 +689,14 @@ class Transcript(QTextBrowser):
         mark, color = {"ok": ("\u2713", C["success"]), "error": ("\u2715", C["danger"]), "declined": ("\u2715", C["warning"]),
                        "cancelled": ("\u25a0", C["text_muted"])}.get(status, ("\u2026", C["text_muted"]))
         label = self._strip(str(record.get("label") or record.get("name") or "Tool"))
-        if status == "pending" and record.get("label") and not record.get("running"):
+        live = self.live_tools.get(id(record))
+        if live and not self.live_tool_previews:
+            if not live.terminal: return ""
+            live = None
+        if live:
+            label, mark = live.header()
+            label, color = self._strip(label), C["accent"]
+        elif status == "pending" and record.get("label") and not record.get("running"):
             label = "Waiting for your answer" if record.get("name") == "ask_user" else f"Waiting for your approval: {label}"
         if record.get("review_decision") == "approve" and status == "ok" and record.get("name") != "terminal_command":
             label += " · Auto-approved"
@@ -683,17 +704,33 @@ class Transcript(QTextBrowser):
         arrow = "▾" if opened else "▸"
         link = (f'<a href="tool:{index}:{number}" style="color:{C["text_muted"]};text-decoration:none">{arrow} {html.escape(label)}</a>'
                 f'&nbsp; <span style="color:{color}">{mark}</span>')
+        if live and not opened:
+            room = max(40, self.viewport().width() - 2 * PAGE_SIDE - 2 * THINK_PAD - 16)
+            font = QFont("DejaVu Sans Mono")
+            font.setPixelSize(12)
+            lines = self._preview_lines(self._strip(live.recent()), font, room, literal=True)
+            # Qt drops a trailing blank line in <pre> and can wrap the same
+            # line twice. Use the already measured rows and keep a stable height
+            # across indentation, field boundaries and partial escape sequences.
+            lines += [""] * (THINK_PREVIEW_LINES - len(lines))
+            preview = "<br>".join(html.escape(line) or "&nbsp;" for line in lines)
+            inner = (f'<p style="margin:0;white-space:pre;font-size:12px;color:{C["text_subtle"]};'
+                     f'font-family:{tool_preview.MONO}">{preview}</p>')
+            return self._outlined_step(link, inner, 4)
         if not opened: return self._folded_step(link)
 
         raw = id(record) in self._raw_tools
-        toolbar = tool_preview.toolbar(f"{index}:{number}", raw, record, self._copied_tool)
+        toolbar = tool_preview.toolbar(f"{index}:{number}", raw, record, self._copied_tool, live)
         if not raw:
-            return self._outlined_step(link, self._strip(toolbar + tool_preview.formatted(record)))
+            body = tool_preview.streaming(live) if live else tool_preview.formatted(record)
+            return self._outlined_step(link, self._strip(toolbar + body))
 
         def section(field, title, empty, name=""):
-            text = str(record.get(field) or "")
+            streaming = live is not None and field == live.field
+            text = live.tail if streaming else str(record.get(field) or "")
+            if streaming and live.buffer.tell() > len(text): title += " · Recent text"
             return tool_field_html(title, text, f"toolcopy:{index}:{number}:{field}",
-                                   self._copied_tool == (id(record), field), empty=empty, name=name)
+                                   self._copied_tool == (id(record), field), empty=empty, name=name, streaming=streaming)
 
         name = str(record.get("name") or "Tool")
         if name == "terminal_command":
@@ -702,7 +739,8 @@ class Transcript(QTextBrowser):
         if record.get("review"):
             title = "Auto Review · Original command" if record.get("proposed_command") else "Auto Review"
             inner += section("review", title, "") + tool_divider_html()
-        inner += section("result", "Result", "Waiting for result…" if status == "pending" else "No result")
+        if not live or live.terminal:
+            inner += section("result", "Live output" if live else "Result", "Waiting for result…" if status == "pending" else "No result")
         return self._outlined_step(link, self._strip(inner))
 
     @staticmethod
@@ -762,6 +800,16 @@ class Transcript(QTextBrowser):
                     parts.append(self._activity_text(index, n, message, step, live and n == len(steps) - 1))
         return "".join(parts), to_markdown_html(answer, live=live) if answer.strip() else ""
 
+    def _presented_html(self, index, message):
+        files = presented_files(message)
+        if not files: return ""
+        self._file_width = self.viewport().width()
+        return self._strip(file_cards.markup(index, files, self._file_width - 2 * PAGE_SIDE))
+
+    def _visible_files(self):
+        offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        return file_cards.visible(self.document(), self._file_cards, offset, self.viewport().height())
+
     def _replace_reply(self, start, markup):
         """Replace only the final assistant block. Markdown can reinterpret earlier lines of this reply."""
         cursor = QTextCursor(self.document())
@@ -797,7 +845,7 @@ class Transcript(QTextBrowser):
         incremental = streaming and key is not None and key == self._stream_key and stop - 1 in self._places
         self._stream_key = key
         if not incremental:
-            self._think_width = 0
+            self._think_width = self._file_width = 0
         if not messages:
             body = f'<h2 style="color:{C["text"]}">{html.escape(empty_title)}</h2><p style="color:{C["text_muted"]}">{html.escape(empty_text)}</p>' if empty_title or empty_text else ""
         else:
@@ -828,6 +876,8 @@ class Transcript(QTextBrowser):
                 elif m.get("status") == "generating": text = "" if m.get("thinking") else f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">{"Generating speech" if m.get("speech_mode") == "speak" else "Generating"}\u2026</p>'
                 elif m.get("audio") and self._audio is not None: text = ""                     # a spoken reply: the player below is the reply
                 else: text = f'<p style="color:{muted};margin-top:0px;margin-bottom:0px">No response text.</p>'
+                if not user and self._actions and m.get("tools"):
+                    text += self._presented_html(index, m)
                 answering = user and index + 1 < len(messages) and messages[index + 1].get("status") == "generating"      # its reply is still being written
                 footer = self._actions and m.get("status") != "generating" and not answering
                 if footer and activity:
@@ -1119,7 +1169,7 @@ class Transcript(QTextBrowser):
     def _find_cards(self):
         """Remember where the code blocks and markdown tables are. A code block is known by the Copy link in its top right
         cell; a markdown table by its cell padding (the tables that only lay the page out have none)."""
-        self._codes, self._tables = [], []
+        self._codes, self._tables, self._file_cards = [], [], []
         pending = [self.document().rootFrame()]
         while pending:
             frame = pending.pop()
@@ -1127,6 +1177,8 @@ class Transcript(QTextBrowser):
             if not isinstance(frame, QTextTable): continue
             if frame.format().toTableFormat().cellPadding() in TABLE_PAD:
                 self._tables.append(frame.cellAt(0, 0).firstPosition())
+            elif target := file_cards.identify(frame):
+                self._file_cards.append((frame.cellAt(0, 0).firstPosition(), target))
             elif frame.rows() == 2 and frame.columns() == 2:
                 corner = frame.cellAt(0, 1).firstCursorPosition().block()
                 if any(f.charFormat().anchorHref().startswith(COPY_SCHEME) for f in _fragments(corner)):
@@ -1222,9 +1274,10 @@ class Transcript(QTextBrowser):
             yield rect
 
     def _needs_reflow(self):
-        """Size the bubbles, and the live line of a collapsed thinking box, again if the viewport is not the width they were sized for."""
+        """Rebuild width-dependent bubbles, thinking lines and file cards after a resize."""
         width = self.viewport().width()
-        return (self._bubbles and width != self._bubble_width) or (self._think_width and width != self._think_width)
+        return ((self._bubbles and width != self._bubble_width) or (self._think_width and width != self._think_width)
+                or (self._file_cards and width != self._file_width))
 
     def _reflow_if_needed(self):
         if self._needs_reflow(): self.restyle()
@@ -1506,13 +1559,17 @@ class Transcript(QTextBrowser):
             yield index, self._footer_parts(index, line)
 
     def _part_at(self, point):
+        if self._file_cards:
+            for target, _, _, parts in self._visible_files():
+                for action, area, tip, _ in parts:
+                    if area.contains(QPointF(point)): return target, action, area, tip, True
         for index, parts in self._visible_footers() or ():
             for name, rect, tip, enabled in parts:
                 if name != "status" and rect.contains(QPointF(point)): return index, name, rect, tip, enabled
         return self._player_hit(point)
 
     def paintEvent(self, event):
-        if self._bubbles or self._thinks or self._codes or self._tables or self._spoken_word is not None or self._copy_hover is not None:
+        if self._file_cards or self._bubbles or self._thinks or self._codes or self._tables or self._spoken_word is not None or self._copy_hover is not None:
             back = QPainter(self.viewport()); back.setRenderHint(QPainter.RenderHint.Antialiasing); back.setClipRegion(event.region())
             if self._bubbles:
                 back.setPen(QPen(QColor(C["bubble_border"]), 1)); back.setBrush(QColor(C["bubble"]))
@@ -1520,6 +1577,7 @@ class Transcript(QTextBrowser):
             if self._thinks:                                                           # an outline only: the reasoning stays quieter than the answer
                 back.setPen(QPen(QColor(C["border_strong"]), 1)); back.setBrush(Qt.BrushStyle.NoBrush)
                 for rect in self._think_rects(): back.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), THINK_RADIUS, THINK_RADIUS)
+            if self._file_cards: file_cards.paint(back, self._visible_files(), self._hover, self._pressed)
             if self._codes: self._paint_codes(back)
             if self._tables: self._paint_tables(back)
             if self._copy_hover is not None:
@@ -1622,7 +1680,7 @@ class Transcript(QTextBrowser):
         super().mouseMoveEvent(event)
         if self._scrub is not None:                                                   # dragging a clip's position bar
             self._scrub_to(self._scrub[0], event.position().x()); return
-        hit = self._part_at(event.position().toPoint()) if (self._footers or self._players) else None
+        hit = self._part_at(event.position().toPoint()) if (self._footers or self._players or self._file_cards) else None
         self._set_hover(hit)
         if self._codes or self._thinks or self._copy_hover is not None:
             self._update_copy_hover(event.position().toPoint())
@@ -1656,7 +1714,7 @@ class Transcript(QTextBrowser):
         menu.deleteLater()
 
     def mousePressEvent(self, event):
-        hit = self._part_at(event.position().toPoint()) if (self._footers or self._players) and event.button() == Qt.MouseButton.LeftButton else None
+        hit = self._part_at(event.position().toPoint()) if (self._footers or self._players or self._file_cards) and event.button() == Qt.MouseButton.LeftButton else None
         if hit is not None and hit[1] == "seek" and hit[4]:
             self._scrub = hit; self._scrub_to(hit[0], event.position().x()); event.accept(); return
         if hit is not None:
@@ -1676,7 +1734,7 @@ class Transcript(QTextBrowser):
         super().mouseReleaseEvent(event)
 
     def viewportEvent(self, event):
-        if event.type() == QEvent.Type.ToolTip and (self._footers or self._players):
+        if event.type() == QEvent.Type.ToolTip and (self._footers or self._players or self._file_cards):
             hit = self._part_at(event.pos())
             if hit is not None:
                 if hit[1] != "speed":                       # the speed's own text is shown as soon as the pointer arrives
@@ -1685,7 +1743,9 @@ class Transcript(QTextBrowser):
         return super().viewportEvent(event)
 
     def _activate(self, index: int | tuple[int, int], name: str):
-        if name == "play":
+        if name in ("open", "all", "save", "folder", "copy") and isinstance(index, tuple):
+            self.presented_action.emit(*index, name)
+        elif name == "play":
             path, _seconds = self._audio_info(*index)
             if path and self._audio is not None: self._audio.toggle(path)
         elif name == "download":

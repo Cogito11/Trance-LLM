@@ -6,6 +6,7 @@ stopped when another backend needs the GPU, before training, and on exit.
 """
 from __future__ import annotations
 
+from functools import partial
 import http.client
 import secrets
 import socket
@@ -49,7 +50,51 @@ def _get_json(port: int, path: str, token: str):
         return None
 
 
+def _count_prompt(port, token, model, prompt, settings):
+    """Optional local template and tokenizer routes, with no generation or cache mutation."""
+    def post(route, payload):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        try:
+            conn.request("POST", route, json.dumps(payload).encode(),
+                         {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200: return {}
+            value = json.loads(response.read(8 << 20))
+            return value if isinstance(value, dict) else {}
+        finally:
+            conn.close()
+    try:
+        payload = build_payload(Path(model).name, prompt, settings)
+        template = post("/apply-template", payload).get("prompt")
+        if not isinstance(template, str): return None
+        tokens = post("/tokenize", {"content": template, "parse_special": True, "add_special": True}).get("tokens")
+        if isinstance(tokens, list) and tokens and all(type(t) is int for t in tokens): return len(tokens)
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        pass
+    return None
+
+
+def loading_progress(event):
+    """Read a single llama-server /models/sse event. Each stage reports its own fraction."""
+    if not isinstance(event, dict) or event.get("event") != "status_change": return None
+    data = event.get("data")
+    if not isinstance(data, dict): return None
+    progress = data.get("progress")
+    if not isinstance(progress, dict): return None
+    stages, current, fraction = (progress.get(k) for k in ("stages", "current", "value"))
+    if (not isinstance(stages, list) or not stages or not all(isinstance(s, str) for s in stages)
+            or current not in stages or type(fraction) not in (float, int) or not 0 <= fraction <= 1):
+        return None
+    stage = stages.index(current)
+    label = {"text_model": "Loading weights", "mmproj_model": "Loading projector",
+             "spec_model": "Loading draft model"}.get(current, "Loading model")
+    if len(stages) > 1: label += f" ({stage + 1}/{len(stages)})"
+    # Stages count equally. The health endpoint alone confirms readiness.
+    return int(100 * (stage + fraction) / len(stages)), label
+
+
 class _HealthWaiter(QThread):
+    progress = Signal(int, str)
     ready = Signal(object)          # what the model can do (see gui.capabilities)
     failed = Signal(str)
 
@@ -61,7 +106,35 @@ class _HealthWaiter(QThread):
     def cancel(self):
         self._cancel.set()
 
+    def _progress(self, deadline):
+        """Older builds only expose health. Never let the optional stream block readiness."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=0.65)
+        try:
+            conn.request("GET", "/models/sse", headers={"Authorization": f"Bearer {self.token}"})
+            response = conn.getresponse()
+            if response.status != 200 or "text/event-stream" not in response.getheader("Content-Type", ""):
+                return False
+            # Recheck health even if the stream only sends keep-alives.
+            check_health = min(deadline, time.monotonic() + 2)
+            while not self._cancel.is_set() and time.monotonic() < check_health:
+                line = response.readline(65537)
+                if not line or len(line) > 65536: break
+                if not line.startswith(b"data:"): continue
+                event = json.loads(line[5:])
+                update = loading_progress(event)
+                if update:
+                    self.progress.emit(*update)
+                    if update[0] == 100: break
+                elif isinstance(event, dict) and event.get("event") == "status_change":
+                    break
+            return True
+        except (ValueError, RecursionError):
+            return False
+        finally:
+            conn.close()
+
     def run(self):
+        stream = True
         deadline = time.monotonic() + self.timeout
         while not self._cancel.is_set() and time.monotonic() < deadline:
             try:
@@ -69,6 +142,8 @@ class _HealthWaiter(QThread):
                 conn.request("GET", "/health")
                 status = conn.getresponse().status
                 conn.close()
+                if status == 503 and stream:
+                    stream = self._progress(deadline)
                 if status == 200:
                     # Ask the server what the model can do while we are off the window's thread. A server that does not
                     # know these routes just gives a text-only model.
@@ -82,10 +157,12 @@ class _HealthWaiter(QThread):
 
 
 class LlamaServerBackend(QObject):
+    load_progress = Signal(int, str)
     prompt_progress = Signal(int, int, int)
     token_progress = Signal(int)
     delta = Signal(str)
     thinking = Signal(str)
+    tool_delta = Signal(int, str, str)
     started = Signal(dict)
     finished = Signal(dict)
     failed = Signal(str)
@@ -282,9 +359,14 @@ class LlamaServerBackend(QObject):
         self.state_changed.emit("Loading model\u2026")
         proc.start()
         self._waiter = _HealthWaiter(self._port, self.load_timeout, self, token=self._token, projector=projector)
+        self._waiter.progress.connect(self._loading_progress)
         self._waiter.ready.connect(self._health_ready)
         self._waiter.failed.connect(self._load_failed)
         self._waiter.start()
+
+    def _loading_progress(self, percent, stage):
+        if self.sender() is self._waiter and self._phase == "loading" and not self._cancelled:
+            self.load_progress.emit(percent, stage)
 
     def _health_ready(self, caps):
         if self.sender() is self._waiter and self.busy:
@@ -299,6 +381,11 @@ class LlamaServerBackend(QObject):
         self.loaded.emit({"model": model, "parameters": 0, "context_length": self._context, "capabilities": self._caps})
         self.ready.emit(self._runtime_label.strip())
         if not load_only: self._request()
+
+    def prompt_counter(self, model):
+        if self.running and self._model == model and not self.busy:
+            return partial(_count_prompt, self._port, self._token, model)
+        return None
 
     def _speech_plan(self) -> tuple[str, dict]:
         """("speak" | "reply" | "", the voice settings): speak the message itself (a speech-only model), write a reply and then
@@ -331,6 +418,7 @@ class LlamaServerBackend(QObject):
         if mode == "reply": stream.delta.connect(self._remember_delta)
         stream.thinking.connect(self.thinking)
         stream.calling.connect(self._stream_calling)
+        stream.tool_delta.connect(self._tool_delta)
         stream.done.connect(self._stream_done)
         stream.failed.connect(self._stream_failed)
         stream.finished.connect(stream.deleteLater)
@@ -342,6 +430,10 @@ class LlamaServerBackend(QObject):
         self.state_changed.emit("Generating\u2026")
         self.started.emit({})
 
+    def _tool_delta(self, index, name, fragment):
+        if self.sender() is self._stream and self._pending is not None:
+            self.tool_delta.emit(index, name, fragment)
+
     def _stream_calling(self, name: str):
         self.state_changed.emit(f"Preparing a tool call: {name[:40]}\u2026")
 
@@ -352,6 +444,11 @@ class LlamaServerBackend(QObject):
         self._stream = None
         if self._pending is None: return
         info = {**info, "context_length": self._context}
+        # Stop may have arrived after the worker queued its final event but
+        # before the UI handled it. Never dispatch tools from a stopped turn.
+        if self._cancelled:
+            info.pop("tool_calls", None)
+            info["reason"] = "cancelled"
         mode, plan = self._speech_plan()
         reply = "".join(self._reply_parts)
         if mode == "reply" and info.get("reason") != "cancelled" and not info.get("tool_calls") and reply.strip():

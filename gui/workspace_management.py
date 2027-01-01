@@ -1,11 +1,14 @@
 """Chat workspace selection, management and export."""
 from __future__ import annotations
 
+import os
 from functools import partial
 from pathlib import Path
-from PySide6.QtCore import QUrl
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QFileDialog
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QFontDatabase, QGuiApplication
+from .presented_files import presented_files, checked_file, save_files
+from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout
+from .modal import ModalOverlay
 from .library import format_size
 from . import storage
 from .workspace import (
@@ -20,6 +23,37 @@ def _resolve_workspace(base, name, external, protected):
         if problem: raise WorkspaceError(problem)
         return Workspace.at(external)
     return Workspace(base, name)
+
+
+class SourcePreview(ModalOverlay):
+    """Read-only text view for scripts and other files with executable associations."""
+    CARD_WIDTH, CARD_HEIGHT = 820, 640
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        box = QVBoxLayout(self.card)
+        box.setContentsMargins(20, 14, 20, 20)
+        row = QHBoxLayout()
+        self.name = QLabel()
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
+        self.name.setWordWrap(True)
+        row.addWidget(self.name, 1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.dismiss)
+        row.addWidget(close)
+        box.addLayout(row)
+        self.text = QPlainTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.text.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        box.addWidget(self.text)
+        self.closed.connect(self.text.clear)
+
+    def preview(self, name, text):
+        self.name.setText(name)
+        self.text.setPlainText(text)
+        self.open()
+        self.text.setFocus()
 
 
 class WorkspaceManagementMixin:
@@ -52,6 +86,52 @@ class WorkspaceManagementMixin:
 
     def _open_folder(self, folder: Path):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _presented_action(self, index, number, action):
+        chat = self.current_chat
+        if not chat or not 0 <= index < len(chat["messages"]): return
+        entries = presented_files(chat["messages"][index])
+        if not 0 <= number < len(entries): return
+        opener = self._workspace_opener(dict(chat))
+        item = entries[number]
+        try:
+            workspace = opener()
+            path = checked_file(workspace, item)
+            if action == "copy":
+                QGuiApplication.clipboard().setText(str(path))
+                self.statusBar().showMessage("Copied file path", 3000)
+            elif action == "folder":
+                self._open_folder(path.parent)
+            elif action == "open":
+                # Opening a script, shortcut or application may execute it.
+                allowed = {".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".md", ".csv", ".json",
+                           ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".wav", ".mp3", ".mp4"}
+                if path.suffix.lower() not in allowed or (os.name != "nt" and path.stat().st_mode & 0o111):
+                    try:
+                        if item["size"] > 1 << 20: raise WorkspaceError("Too large to preview")
+                        text = workspace.read(item["path"])
+                    except WorkspaceError:
+                        self._open_folder(path.parent)
+                        self.statusBar().showMessage("Opened the folder so you can choose how to open this file.", 6000)
+                        return
+                    if not hasattr(self, "source_preview"):
+                        self.source_preview = SourcePreview(self)
+                        self.source_preview.setGeometry(self.rect())
+                    self.source_preview.preview(path.name, text)
+                elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                    raise WorkspaceError(f"Could not open {path.name}.")
+            elif action in ("save", "all"):
+                if self.jobs.pending("save-presented"):
+                    self.statusBar().showMessage("A file is already being saved.")
+                    return
+                multiple = action == "all"
+                if multiple: destination = QFileDialog.getExistingDirectory(self, "Save all files")
+                else: destination = QFileDialog.getSaveFileName(self, "Save a copy", path.name)[0]
+                if not destination: return
+                work = partial(save_files, opener, entries if multiple else [item], Path(destination), multiple)
+                self.jobs.submit("save-presented", work, lambda text: self.statusBar().showMessage(text, 6000))
+        except (WorkspaceError, OSError) as exc:
+            self.statusBar().showMessage(str(exc), 8000)
 
     def _open_workspace(self, chat=None):
         chat = chat or self.current_chat

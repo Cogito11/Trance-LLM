@@ -1,18 +1,20 @@
 """Chat navigation, keyboard commands and next-turn controls."""
 from __future__ import annotations
 
-import json
+from functools import partial
 import re
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QProgressBar, QPushButton, QVBoxLayout, QWidget)
+                               QPushButton, QVBoxLayout, QWidget)
 
-from . import agent_tools, documents, shared_context
+from . import agent_tools, context_usage, shared_context, tool_session
+from .context_popup import ContextPopup
+from .backends.router import backend_kind
 from .edit_prompt import EditPrompt
 from .modal import ModalOverlay
-from .storage import completed_context
+from .storage import completed_context, prompt_messages, is_unnamed
 from .widgets import ShrinkableLabel
 
 
@@ -113,73 +115,6 @@ class FindBar(QWidget):
         scroll.setValue(max(0, scroll.value() + view.cursorRect(cursor).top() - view.viewport().height() // 3))
 
 
-class ContextPopup(ModalOverlay):
-    CARD_WIDTH, CARD_HEIGHT = 480, 450
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        box = QVBoxLayout(self.card)
-        box.setContentsMargins(24, 20, 24, 20)
-        box.setSpacing(10)
-        header = QHBoxLayout()
-        title = QLabel("Context usage")
-        title.setObjectName("modalTitle")
-        header.addWidget(title, 1)
-        self.close_button = QPushButton("✕")
-        self.close_button.setObjectName("iconButton")
-        self.close_button.setAccessibleName("Close context usage")
-        self.close_button.setFixedSize(32, 32)
-        self.close_button.clicked.connect(self.dismiss)
-        header.addWidget(self.close_button)
-        box.addLayout(header)
-        self.last = QLabel()
-        self.last.setObjectName("muted")
-        self.last.setWordWrap(True)
-        box.addWidget(self.last)
-        box.addSpacing(6)
-        self.estimate = QLabel()
-        box.addWidget(self.estimate)
-        self.meter = QProgressBar()
-        self.meter.setTextVisible(False)
-        self.meter.setFixedHeight(8)
-        box.addWidget(self.meter)
-        self.remaining = QLabel()
-        box.addWidget(self.remaining)
-        self.rows = []
-        for _ in range(5):
-            row = QHBoxLayout()
-            name, value = QLabel(), QLabel()
-            row.addWidget(name, 1)
-            row.addWidget(value)
-            self.rows.append((name, value))
-            box.addLayout(row)
-        box.addStretch()
-        hint = QLabel("Estimates exclude media, previous documents, tool results and template overhead.")
-        hint.setObjectName("muted")
-        hint.setWordWrap(True)
-        box.addWidget(hint)
-
-    def show_usage(self, used, estimated, omitted, window, costs):
-        last = f"Context in use · {used:,} tokens" + (" (estimated)" if estimated else "")
-        if omitted: last += f"\n{omitted} older exchange(s) omitted"
-        self.last.setText(last)
-        total = sum(n for _, n in costs)
-        self.estimate.setText(f"Estimated next prompt · {total:,} tokens")
-        self.meter.setVisible(bool(window))
-        if window:
-            self.meter.setRange(0, window)
-            self.meter.setValue(min(total, window))
-            label = "remaining" if total <= window else "over budget"
-            self.remaining.setText(f"~{abs(window - total):,} tokens {label} of {window:,}")
-        else:
-            self.remaining.setText("Context window unknown")
-        for (label, value), (name, count) in zip(self.rows, costs):
-            label.setText(name)
-            value.setText(f"~{count:,}")
-        self.open()
-        self.close_button.setFocus()
-
-
 class ChatControls:
     def _install_commands(self):
         self._commands = [
@@ -244,6 +179,8 @@ class ChatControls:
     def _build_turn_controls(self):
         self.context_popup = ContextPopup(self)
         self.context_popup.setGeometry(self.rect())
+        self.context_popup.refresh.timeout.connect(self._context_details)
+        self.context_popup.closed.connect(lambda: self.jobs.cancel("prompt-count"))
         self.queue_editor = EditPrompt(self)
         self.queue_editor.setGeometry(self.rect())
         self.queue_editor.submitted.connect(self._edit_queued)
@@ -390,26 +327,46 @@ class ChatControls:
         self.turn_bar.setVisible(bool(text))
 
     def _context_details(self):
+        if not self.current_chat: return
         used, estimated, omitted, window = self._current_context_usage()
-        def tokens(text): return (len(text) + 3) // 4
         messages = self.current_chat["messages"]
-        # Estimate the next turn assuming the live reply finishes with the text so far.
         if messages and messages[-1].get("status") == "generating":
             messages = [*messages[:-1], dict(messages[-1], status="complete")]
-        history = sum(tokens(m.get("content", "")) for m in completed_context(messages))
         pending = self._queues.get(self.current_chat["id"]) if self._queue_scope else None
-        draft = tokens(next(iter(pending.values())) if pending else self.composer.toPlainText())
-        per_file, total = documents.budget(window or 0)
-        chars = 0
-        if not pending and self.preferences.get("inline_documents", True):
-            for f in self.pending_files:
-                size = f.get("chars", 0)
-                if size <= per_file and chars + size <= total: chars += size
+        draft = next(iter(pending.values())) if pending else self.composer.toPlainText().strip()
+        attached = [] if pending else list(self.pending_files)
+        history = completed_context(messages)
+        media = any(m.get("images") or m.get("memos") for m in history) or (
+            not pending and bool(self.pending_images or self.pending_memos))
+        inline = self.preferences.get("inline_documents", True)
+        docs, new_docs = context_usage.document_costs(history, attached, window, inline)
+        model = self.active_model
+        settings = self._generation_settings(model, preview=True) if model else {}
+        enabled = self.agent_tools.enabled_keys if model and backend_kind(model) == "gguf" and self.abilities["text_out"] else set()
+        definitions = agent_tools.definitions(enabled, self.abilities["vision"], self.agent_tools.options) if enabled else []
         shared = self._context_preview(self.tools.enabled_keys) if self.tools.enabled_keys else {}
         prefix = shared_context.with_context([{"content": ""}], shared)[0]["content"]
-        enabled = self.agent_tools.enabled_keys
-        definitions = agent_tools.definitions(enabled, self.abilities["vision"], self.agent_tools.options) if enabled else []
-        tools = tokens(json.dumps(definitions, ensure_ascii=False)) if definitions else 0
-        costs = [("Conversation text", history), ("Next queued message" if pending else "Draft", draft), ("New document text", (chars + 3) // 4),
-                 ("Shared context", tokens(prefix)), ("Tool definitions", tools)]
-        self.context_popup.show_usage(used, estimated, omitted, window, costs)
+        if "rename_chat" in enabled and is_unnamed(self.current_chat): prefix = agent_tools.NAMING_NOTE + prefix
+        turns = tool_session.expand_history(history, replay=bool(enabled))
+        text, tools = context_usage.text_costs(turns)
+        tokens = context_usage.tokens
+        costs = [("Conversation text", text), ("Tool calls and results", tools),
+                 ("Previous documents", docs), ("Tool definitions", tokens(context_usage.serialized(definitions))),
+                 ("Shared context", tokens(len(prefix))), ("Chat template", 4 * (len(turns) + 1) + 2),
+                 ("Next queued message" if pending else "Draft", tokens(len(draft))), ("New document text", new_docs)]
+        popup = self.context_popup
+        popup.show_usage(used, estimated, omitted, window, costs, settings.get("max_new_tokens") or 0, media)
+        self.jobs.cancel("prompt-count")
+        if (model and backend_kind(model) == "gguf" and not self._busy and not media
+                and not any(item.get("loading") for item in attached) and self.abilities["text_out"]):
+            prompt = prompt_messages(messages, draft, files=attached)
+            # Keep disk access and optional tokenizer requests off the event loop.
+            count = self.engine.llama.prompt_counter(model)
+            if count is None: return
+            folder = self._workspace_opener(dict(self.current_chat)) if any(m.get("files") for m in prompt) else None
+            work = partial(context_usage.project, count, prompt, prefix, definitions, settings, folder,
+                           self.chat_dir, window, inline, "read_file" in enabled)
+            def measured(value):
+                if value is not None and model == self.active_model and popup.isVisible() and not self._busy:
+                    popup.set_projection(value, tokenized=True)
+            self.jobs.submit("prompt-count", work, measured)

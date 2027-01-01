@@ -134,6 +134,11 @@ class SecondaryPagesMixin:
 
     def _build_tools_page(self):
         self.tools_page = ToolsPage(self.preferences)
+        def live_previews(on):
+            self.preferences["live_tool_previews"] = on
+            self.flow.update_previews()
+            self._save_preferences()
+        self.tools_page.live_previews.toggled.connect(live_previews)
         self.tools_page.changed.connect(self._save_tool_preferences)
         self.tools_page.confirm_terminal.connect(self.terminal_consent.ask)
         self.tools_page.behavior_changed.connect(self._save_tool_behavior)

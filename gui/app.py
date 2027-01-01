@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame, QComboBox, QStackedWidget,
     QFileDialog, QProgressBar, QSplitter, QMessageBox, QMenu, QLineEdit, QListWidget, QSizePolicy, QPushButton
 )
-from . import agent_tools, documents, shared_context, tool_session
+from . import agent_tools, context_usage, documents, shared_context, tool_session
 from .background import BackgroundJobs
 from .model_catalog import scan_models
 from .chat_history import ChatHistory
@@ -39,7 +39,7 @@ from .runtime_prompt import RuntimePrompt
 from .runtimes import RuntimeManager, discover as discover_release
 from . import APP_NAME, hardware, terminal
 from . import storage
-from .storage import atomic_json, read_json, completed_context, discover_models, validate_config
+from .storage import atomic_json, read_json, discover_models, validate_config
 from .training import EventTail, latest_run, launch_training, run_alive
 from .approval_prompt import ApprovalPrompt, TerminalConsent
 from .question_prompt import QuestionPrompt
@@ -229,7 +229,10 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self.load_cancel.setProperty("compact", True)
         self.load_meter = QProgressBar()
         self.load_meter.setRange(0, 0)
-        self.load_meter.setFixedSize(88, 10)
+        self.load_meter.setFixedSize(132, 12)
+        self.load_meter.setTextVisible(False)
+        self.load_meter.setAccessibleName("Model loading progress")
+        self.engine.load_progress.connect(self._model_load_progress)
         for control in (self.load_meter, self.load_cancel):
             self.statusBar().addPermanentWidget(control)
             control.hide()
@@ -240,6 +243,7 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self.engine.ready.connect(self._engine_ready)
         self.engine.loaded.connect(self._model_loaded)
         self.engine.thinking.connect(self._thinking_delta)
+        self.engine.tool_delta.connect(self.flow.tool_delta)
         self.engine.unloaded.connect(self._model_unloaded)
         self.runtimes.changed.connect(self._update_welcome)
         self._build()
@@ -439,6 +443,7 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
             self._build_modals()
             self.transcript.set_media(self.chat_dir, self.audio)
         self.transcript.save_clip.connect(self._save_audio)
+        self.transcript.presented_action.connect(self._presented_action)
         self.transcript.message_action.connect(self._message_action)
         temporary_empty = QWidget(); center = QVBoxLayout(temporary_empty); center.setContentsMargins(20,20,20,20)
         self.temporary_notice = label("Chat Not Saved to History. Cleared when you switch chats or close the app.","temporaryNotice")
@@ -838,17 +843,20 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         The count comes from the last reply that reported one; a chat from before that was recorded is estimated from its text."""
         if messages is None:
             messages = self.current_chat.get("messages", []) if self.current_chat else []
-        for message in reversed(messages):
-            if message.get("role") == "assistant" and message.get("prompt_tokens") is not None:
-                metrics = message.get("metrics") or {}            # with tools, the window already holds all but the last answer
-                generated = metrics.get("last_generated_tokens", metrics.get("generated_tokens")) or 0
-                return message["prompt_tokens"] + generated, False, (message.get("dropped_messages") or 0) // 2, message.get("context_length") or 0
-        context = completed_context(messages)
-        return sum(len(str(m.get("content", ""))) for m in context) // 4, bool(context), 0, 0     # about four characters a token
+        model = self.active_model
+        replay = bool(model and backend_kind(model) == "gguf" and self.agent_tools.enabled_keys)
+        return context_usage.retained_usage(messages, model, self._model_name(model) if model else "",
+                                            self._context_window(), replay, self.preferences.get("inline_documents", True))
+
+    def _begin_context(self, prompt, settings):
+        # Each tool continuation has a new prompt, even if the server skips progress.
+        self._live_prompt = self._live_generated = None
+        self._live_offset = self._reply_length()
+        self._prompt_estimate = context_usage.request_estimate(prompt, settings)
 
     def _reply_length(self):
         message = self._active_message() or {}
-        return len(message.get("content", "")) + len(message.get("thinking", ""))
+        return len(message.get("content", "")) + len(message.get("thinking", "")) + self.flow.draft_chars()
 
     def _token_progress(self, count):
         if self.flow.chats.active: return
@@ -883,6 +891,9 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         if omitted: tip += f" \u00b7 {omitted} older exchange{'s' if omitted != 1 else ''} left out to make room"
         self.context_label.set_usage(used, window, tip)
         self._omitted = omitted
+        if hasattr(self, "context_popup") and self.context_popup.isVisible():
+            self.context_popup.refresh_current(used, estimated, omitted, window)
+            if not self.context_popup.refresh.isActive(): self.context_popup.refresh.start()
         if not live:
             self.tools.refresh()
             self._refresh_turn()
@@ -1070,7 +1081,7 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
 
     def _new_reply(self, model, settings, plan):
         """The empty reply that is written into while the model works."""
-        reply = {"role":"assistant","content":"","status":"generating","token_limit":settings["max_new_tokens"],"model_name":self._model_name(model)}
+        reply = {"role":"assistant","content":"","status":"generating","token_limit":settings["max_new_tokens"],"model_name":self._model_name(model), "context_model":model}
         if plan: reply["speech_mode"], reply["speech_voice"] = plan["mode"], plan.get("voice_label") or plan["voice"]
         return reply
 
@@ -1154,14 +1165,12 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
 
     def _dispatch_reply(self, chat, model, settings, prompt, offered, *, scheduled=False):
         self.operation="chat"; self.reply_chat=chat
-        self._live_prompt = self._live_generated = None
-        self._live_offset = 0
-        self._prompt_estimate = self._context_usage(chat["messages"])[0] + (len(chat["messages"][-2].get("content", "")) + 3) // 4
         prompt = tool_session.expand_history(prompt, replay=bool(offered))     # earlier tool use, as the model can take it
         if offered:
             prompt, settings = self.flow.start(model, prompt, settings, offered)
             if offered & set(agent_tools.WORKSPACE) and not chat.get("workspace_path"): folder_for(chat); self.refresh_workspace_label()
         else: self.flow.end()
+        self._begin_context(prompt, settings)
         new_chat = not chat.get("temporary") and chat["id"] not in self.chat_store.paths
         self._save_chats(chat)
         self._set_busy(True)
@@ -1302,6 +1311,11 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
             self.operation=None; self._loading_model=""; self._set_busy(False)
             self.statusBar().showMessage("Model load cancelled"); return
         if self.operation=="chat":
+            if event.get("tool_calls"):
+                # Preserve this round's final usage while the user reviews a call.
+                if event.get("prompt_tokens") is not None: self._live_prompt = event["prompt_tokens"]
+                if event.get("generated_tokens") is not None: self._live_generated = event["generated_tokens"]
+                if self._viewing_reply(): self._update_context(live=True)
             event = self.flow.finished(event)          # an answer that asks for tools is not the end of the reply
             if event is None: return
         message=self._active_message()
