@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, QPoint, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QListWidgetItem
 from . import chat_order
-from .conversation_list import DEPTH_ROLE, KIND_ROLE, OPEN_ROLE, REPLYING_ROLE
+from .conversation_list import EXCERPT_ROLE, DEPTH_ROLE, KIND_ROLE, OPEN_ROLE, REPLYING_ROLE
 from .widgets import round_popup
 
 
@@ -97,7 +97,10 @@ class ChatSidebarMixin:
                     ancestors = ancestors[:item.data(DEPTH_ROLE)] if kind == "folder" else []
                     ancestors.append(item)
                     continue
-                match = not query or item.data(Qt.ItemDataRole.UserRole) in matches
+                key = item.data(Qt.ItemDataRole.UserRole)
+                excerpt = self.search_index.excerpts.get(key)
+                item.setData(EXCERPT_ROLE, excerpt[1] if excerpt else None)
+                match = not query or key in matches
                 item.setHidden(not match)
                 if match:
                     visible = True
@@ -106,7 +109,8 @@ class ChatSidebarMixin:
                         parent.setHidden(False)
             if not query: visible = bool(self.chat_list.count())
         self._filter_active = bool(query)
-        self.chat_empty.setText("No chats match your search" if query else "No saved chats yet")
+        self.search_progress.setVisible(self.search_index.searching)
+        self.chat_empty.setText("" if self.search_index.searching else "No chats match your search" if query else "No saved chats yet")
         self.chat_list.setVisible(visible); self.chat_empty.setVisible(not visible)
 
     # ---- sidebar folders and dragging -------------------------------------------------------------------------------
@@ -115,7 +119,18 @@ class ChatSidebarMixin:
         item = self.chat_list.item(row)
         if item is None or item.data(KIND_ROLE) != "chat": return
         index = next((i for i, c in enumerate(self.chats) if c["id"] == item.data(Qt.ItemDataRole.UserRole)), None)
-        if index is not None: self._select_chat(index)
+        if index is not None:
+            self._select_chat(index)
+            self._jump_search_result(item)
+
+    def _jump_search_result(self, item):
+        if not self._filter_active or not self.current_chat: return
+        key = item.data(Qt.ItemDataRole.UserRole)
+        if key != self.current_chat["id"] or key not in self.search_index.excerpts: return
+        self.find_bar.open()
+        self.find_bar.query.setText(self.chat_search.text().strip())
+        self.find_bar.search()
+        if not self.find_bar.hits: self.transcript.jump_to(self.search_index.excerpts[key][0])
 
     def _organise(self, change):
         chats, folders = list(self.chats), [dict(f) for f in self.folders]

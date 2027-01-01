@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from PySide6.QtCore import QEvent, Qt, Signal, QPoint, QPointF, QRectF, QSize
 from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QSlider, QVBoxLayout, QComboBox, QDoubleSpinBox, QSpinBox, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QWidget
+    QLabel, QToolTip, QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QWidget
 )
 from .theme import STYLE, COLORS as C
 from .icons import line_icon, draw_line_icon, sidebar_icon, LineIconButton
@@ -199,9 +200,21 @@ COMPOSER_CONTROL_SIZE = 32
 
 class ContextRing(QLabel):
     """A compact gauge with the full count available by hover and to screen readers."""
+    clicked = Signal()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton: self.clicked.emit()
+        else: super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return): self.clicked.emit()
+        else: super().keyPressEvent(event)
+
     def __init__(self):
         super().__init__("Context 0% Used")
         self.setFixedSize(COMPOSER_CONTROL_SIZE, COMPOSER_CONTROL_SIZE)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fraction = 0
         self.caption = "0%"
 
@@ -580,12 +593,55 @@ class LossChart(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(225)
+        self.setMouseTracking(True)
+        self.setAccessibleName("Loss chart. Ctrl+wheel to zoom, double click to reset.")
         self.clear()
 
     def clear(self):
         self.train, self.valid = [], []
+        self.checkpoints = []
+        self._zoom = None
         self._lo, self._hi, self._step = math.inf, -math.inf, 1
         self.update()
+
+    def checkpoint(self, step):
+        self.checkpoints.append(step)
+        self.update()
+
+    def _bounds(self):
+        return self._zoom or (0, self._step)
+
+    def _step_at(self, x):
+        low, high = self._bounds()
+        return low + min(1, max(0, (x - 54) / max(1, self.width() - 80))) * (high - low)
+
+    def wheelEvent(self, event):
+        if not self.train or not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            return super().wheelEvent(event)
+        low, high = self._bounds()
+        center = self._step_at(event.position().x())
+        scale = .65 if event.angleDelta().y() > 0 else 1 / .65
+        span = min(self._step, max(1, (high - low) * scale))
+        start = min(self._step - span, max(0, center - span * (center - low) / (high - low)))
+        self._zoom = None if span == self._step else (start, start + span)
+        self.update()
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        self._zoom = None
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        target = self._step_at(event.position().x())
+        lines = []
+        for title, series in (("Train", self.train), ("Validation", self.valid)):
+            if not series: continue
+            i = bisect_left(series, (target,))
+            step, value = min(series[max(0, i-1):i+1], key=lambda pair: abs(pair[0] - target))
+            lines.append(f"{title} · step {step:,} · {value:.5f}")
+        if lines:
+            lines.append("Ctrl+wheel to zoom · Double click to reset")
+            QToolTip.showText(event.globalPosition().toPoint(), "\n".join(lines), self)
 
     def add(self, event):
         for field, series in (("train_loss", self.train), ("valid_loss", self.valid)):
@@ -607,21 +663,30 @@ class LossChart(QWidget):
             return
         lo, hi = self._lo, self._hi
         pad = max(.1, (hi-lo)*.12); lo = max(0, lo-pad); hi += pad
-        max_step = self._step
+        min_step, max_step = self._bounds()
+        def step_x(step):
+            return area.left() + (step - min_step) / (max_step - min_step) * area.width()
         for i in range(5):
             y = area.top() + area.height()*i/4
             p.setPen(QColor(C["border"])); p.drawLine(int(area.left()), int(y), int(area.right()), int(y))
             p.setPen(QColor(C["text_muted"])); p.drawText(QRectF(0,y-9,46,18), Qt.AlignmentFlag.AlignRight, f"{hi-(hi-lo)*i/4:.2f}")
-        p.drawText(QRectF(area.left(),area.bottom()+10,area.width(),22), Qt.AlignmentFlag.AlignRight, f"Step {max_step:,}")
+        p.drawText(QRectF(area.left(),area.bottom()+10,area.width(),22), Qt.AlignmentFlag.AlignRight, f"Steps {round(min_step):,} – {round(max_step):,}")
+        p.setClipRect(area)
+        p.setPen(QPen(QColor(C["text_muted"]), 1, Qt.PenStyle.DashLine))
+        for step in self.checkpoints:
+            if min_step <= step <= max_step:
+                p.drawLine(QPointF(step_x(step), area.top()), QPointF(step_x(step), area.bottom()))
         for series, color in ((self.train,C["accent_2"]),(self.valid,C["accent"])):
             if not series:
                 continue
             path = QPainterPath()
-            sampled = series[::max(1,len(series)//1500)]
-            if sampled[-1] != series[-1]:
-                sampled.append(series[-1])
+            left = max(0, bisect_left(series, (min_step,)) - 1)
+            right = min(len(series), bisect_right(series, (max_step, math.inf)) + 1)
+            sampled = series[left:right:max(1, (right-left)//1500)]
+            if sampled[-1] != series[right-1]:
+                sampled.append(series[right-1])
             for i, (step, loss) in enumerate(sampled):
-                x = area.left()+step/max_step*area.width(); y = area.bottom()-(loss-lo)/(hi-lo)*area.height()
+                x = step_x(step); y = area.bottom()-(loss-lo)/(hi-lo)*area.height()
                 if i == 0: path.moveTo(x,y)
                 else: path.lineTo(x,y)
             p.setPen(QPen(QColor(color),2)); p.drawPath(path)

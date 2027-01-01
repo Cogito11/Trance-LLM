@@ -29,16 +29,28 @@ def _valid_folder(name, root):
             and not (root and name.casefold() in _RESERVED))
 
 
+def _valid_message(m):
+    return (isinstance(m, dict) and m.get("role") in ("user", "assistant")
+            and isinstance(m.get("content", ""), str)
+            and all(m.get(k) is None or (isinstance(m[k], list) and all(isinstance(v, dict) for v in m[k]))
+                    for k in ("files", "images", "tools", "activity"))
+            and all(type(r.get("at", 0)) is int for r in m.get("tools") or []))
+
+
+def _valid_versions(message):
+    others = message.get("alternatives", [])
+    index = message.get("version_index", 0)
+    return (isinstance(others, list) and type(index) is int and 0 <= index <= len(others)
+            and (not others or message["role"] == "assistant")
+            and all(_valid_message(v) and v["role"] == "assistant"
+                    and "alternatives" not in v and "version_index" not in v for v in others))
+
+
 def _valid_chat(chat):
     return (isinstance(chat, dict) and isinstance(chat.get("id"), str) and bool(chat["id"])
             and all(isinstance(chat.get(k, ""), str) for k in ("title", "workspace", "workspace_path"))
             and isinstance(chat.get("messages"), list)
-            and all(isinstance(m, dict) and m.get("role") in ("user", "assistant")
-                    and isinstance(m.get("content", ""), str)
-                    and all(m.get(k) is None or (isinstance(m[k], list) and all(isinstance(v, dict) for v in m[k]))
-                            for k in ("files", "images", "tools", "activity"))
-                    and all(type(r.get("at", 0)) is int for r in m.get("tools") or [])
-                    for m in chat["messages"]))
+            and all(_valid_message(m) and _valid_versions(m) for m in chat["messages"]))
 
 
 def _signature(stat):

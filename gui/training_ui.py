@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QFont, QDesktopServices
 from PySide6.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QFrame, QListWidgetItem, QFileDialog, QPlainTextEdit,
-    QProgressBar, QSplitter, QGridLayout
+    QApplication, QDialog, QLabel, QMessageBox, QSystemTrayIcon, QTableWidget,
+    QTableWidgetItem, QAbstractItemView, QProgressBar, QSplitter, QGridLayout
 )
-from . import storage
+from . import storage, memory_use
+from .training_review import inspect_config, training_bytes, run_metrics
 from .storage import read_json, model_info, validate_config
 from .training import stop_training, recent_runs
 from .widgets import LossChart, NoWheelComboBox, ReflowRow, dot_icon
@@ -26,6 +29,18 @@ class TrainingMixin:
             self.config_combo.addItem(path.name,str(path))
         row.addWidget(self.config_combo,1); row.addWidget(button("Browse config…",self._browse_config)); row.addWidget(button("Reload",self._load_config)); box.addLayout(row)
         self.config_combo.currentIndexChanged.connect(self._load_config)
+        options = QHBoxLayout()
+        self.train_preview = button("Check data…", self._review_training)
+        self.train_chat = button("Chat with model", lambda: self._use_trained(False))
+        self.train_compare = button("Compare model", lambda: self._use_trained(True))
+        for control in (button("First run…", self._training_guide), self.train_preview,
+                        button("Compare runs", self._compare_runs), self.train_chat, self.train_compare):
+            control.setProperty("compact", True)
+            options.addWidget(control)
+        self.train_chat.hide()
+        self.train_compare.hide()
+        options.addStretch()
+        box.addLayout(options)
         split = QSplitter(); editor_panel = QWidget(); left = QVBoxLayout(editor_panel); left.setContentsMargins(0,0,8,0)
         left.addWidget(label("RUN SUMMARY", "eyebrow")); self._left_layout = left
         self.summary_tiles = {}
@@ -36,6 +51,9 @@ class TrainingMixin:
             tile_box.addWidget(value); tile_box.addWidget(name); grid.addWidget(tile, n // 2, n % 2); self.summary_tiles[key] = (value, name)
         left.addLayout(grid)
         self.config_hint = label("", "configHint"); self.config_hint.setWordWrap(True); left.addWidget(self.config_hint)
+        self.memory_hint = label("", "muted")
+        self.memory_hint.setWordWrap(True)
+        left.addWidget(self.memory_hint)
         self.config_output = label("", "muted"); self.config_output.setWordWrap(True); left.addWidget(self.config_output)
         self.json_toggle = button("Edit JSON \u25b8", self._toggle_json); self.json_toggle.setObjectName("link"); self.json_toggle.setCheckable(True)
         self.json_toggle.setCursor(Qt.CursorShape.PointingHandCursor); left.addWidget(self.json_toggle)
@@ -127,6 +145,12 @@ class TrainingMixin:
                       "lr": (f"{config['learning_rate']:g}", f"Learning rate \u00b7 clip {config['gradient_clip']:g}")}
         for key, (value, caption) in values.items():
             self.summary_tiles[key][0].setText(value); self.summary_tiles[key][1].setText(caption)
+        if config:
+            size = training_bytes(config)
+            warning = memory_use.fits(size, gpu_only=True)[1]
+            self.memory_hint.setText("Estimated GPU buffers · " + memory_use.rounded(size) + (" · " + warning if warning else ""))
+            self.memory_hint.setToolTip("Includes weights, gradients, Adam and training cache. Additional CUDA and library memory is required.")
+        else: self.memory_hint.clear()
         self.config_hint.setText(problem or "Ready to train: data files found.")
         self.config_hint.setProperty("bad", bool(problem)); self._repolish(self.config_hint)
         self.config_output.setText(f"Output: {config['output_model']}" if config else "")
@@ -152,8 +176,13 @@ class TrainingMixin:
                 text=f"Step {step:,} / {end:,} · elapsed {duration(elapsed)} · remaining {remaining}"
                 self.train_metrics.setText(text)
             elif kind in ("checkpoint","stopped","complete"):
+                if type(event.get("step")) is int: self.chart.checkpoint(event["step"])
                 self.train_log.appendPlainText(f"{kind.capitalize()} · step {event.get('step',0):,}\n{event.get('path','')}")
             elif kind=="log": self.train_log.appendPlainText(event.get("message",""))
+        self._trained_path = status.get("checkpoint") if status.get("status") == "complete" else None
+        for b in (self.train_chat, self.train_compare):
+            b.setVisible(bool(self._trained_path))
+            b.setEnabled(not self._busy and not self.training_active)
         checkpoint_exists=bool(status.get("checkpoint")) and (storage.ROOT/status["checkpoint"]).is_file()
         if status.get("status") in ("starting","running") and not active:
             self.train_message.setText("The training supervisor is no longer running. Check the run folder for logs and saved checkpoints.")
@@ -161,7 +190,7 @@ class TrainingMixin:
         elif status.get("status")=="stopped":
             self.train_message.setText("Stopped safely. The saved optimizer checkpoint can be resumed." if checkpoint_exists else
                                        "Stopped, but its saved checkpoint is gone, so this run cannot be resumed.")
-        elif status.get("status")=="complete": self.train_message.setText("Training complete. Refresh the model list to chat with the saved model.")
+        elif status.get("status")=="complete": self.train_message.setText("Training complete. Open the saved model in Chat or Compare.")
         self.train_stop.setEnabled(active and not (self.training_dir/"stop.request").exists())
         self.resume_button.setEnabled(not active and status.get("status")=="stopped" and checkpoint_exists)
         if self.tail.more and not self._closing:
@@ -192,3 +221,132 @@ class TrainingMixin:
     def _open_run_folder(self):
         directory=self.training_dir or storage.TRAINING
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
+
+    def _training_guide(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Your first training run")
+        box = QVBoxLayout(dialog)
+        for i, text in enumerate((
+            "Prepare UTF-8 examples with <user>, <assistant> and <eot> markers. Keep validation examples separate.",
+            "Open Configs, choose a small preset, set dataset paths and choose a new output name. Save and open it in Train.",
+            "Check data to preview examples and review GPU memory. Leave space for CUDA overhead.",
+            "Click Start training. Chat and comparison pause during training. Stop and save a checkpoint to resume later.",
+            "Watch validation loss and test the finished model in Chat or Compare."
+        ), 1):
+            line = QLabel(f"{i}.  {text}")
+            line.setTextFormat(Qt.TextFormat.PlainText)
+            line.setWordWrap(True)
+            box.addWidget(line)
+        sample = QPlainTextEdit("<user>\nWhat is 2 + 2?\n\n<assistant>\n4\n\n<eot>")
+        sample.setReadOnly(True)
+        sample.setMaximumHeight(145)
+        box.addWidget(sample)
+        box.addWidget(button("Open Configs", dialog.accept, True))
+        dialog.resize(520, 480)
+        if dialog.exec(): self._show_page(3)
+        dialog.deleteLater()
+
+    def _review_training(self, *, start=False):
+        if start and (self._busy or self.training_active or self.engine.busy or self.flow.active): return
+        source_page = self.pages.currentIndex()
+        original = self.config_editor.toPlainText()
+        try:
+            config = validate_config(json.loads(original), check_output=start)
+        except (ValueError, OSError, RecursionError) as error:
+            self.train_message.setText(str(error) if original else "Open First run or select a training config.")
+            return
+        if self.jobs.pending("training-review"): return
+        self.train_message.setText("Checking training examples…")
+        self.train_preview.setEnabled(False)
+        self.train_start.setEnabled(False)
+        def reviewed(result):
+            self.train_preview.setEnabled(True)
+            self.train_start.setEnabled(not self._busy and not self.training_active)
+            if self._closing or not result: return
+            if original != self.config_editor.toPlainText():
+                self.train_message.setText("Configuration changed. Check the new data before starting.")
+                return
+            errors, warnings, reports = result
+            status = errors or warnings or ["Data checks passed."]
+            self.train_message.setText(status[0][:240])
+            if start:
+                if errors: return
+                if self._busy or self.training_active or self.pages.currentIndex() != source_page:
+                    self.train_message.setText("Training was not started. Return to Train and try again.")
+                    return
+                self._launch_checked_training(config)
+                if warnings:
+                    self.train_log.appendPlainText("Data checks · " + " · ".join(warnings))
+                return
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Dataset preview and checks")
+            dialog.resize(740, 560)
+            layout = QVBoxLayout(dialog)
+            preview = QPlainTextEdit()
+            preview.setReadOnly(True)
+            preview.setPlainText("\n\n".join([self.memory_hint.text(), *errors, *warnings, *reports]))
+            layout.addWidget(preview)
+            layout.addWidget(button("Close", dialog.accept))
+            dialog.exec()
+            dialog.deleteLater()
+        self.jobs.submit("training-review", partial(inspect_config, config), reviewed, cancellable=True, grace=.012)
+
+    def _compare_runs(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Compare training runs")
+        dialog.resize(1000, 480)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("Reading recent training logs…")
+        layout.addWidget(hint)
+        columns = ["Run", "Model", "State", "Step", "Train loss", "Validation loss", "Seconds",
+                   "Layers", "Width", "Batch", "Learning rate", "Validation data"]
+        table = QTableWidget(0, len(columns))
+        table.setHorizontalHeaderLabels(columns)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        layout.addWidget(table)
+        def populate(rows):
+            hint.setText("Latest recorded metrics · Compare losses on matching validation sets." if rows else "No saved runs yet.")
+            table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                for j, value in enumerate(row):
+                    item = QTableWidgetItem()
+                    item.setData(Qt.ItemDataRole.DisplayRole, value if isinstance(value, (float, int)) and abs(value) < 1e18 else str(value))
+                    table.setItem(i, j, item)
+            table.resizeColumnsToContents()
+            table.setSortingEnabled(True)
+        self.jobs.submit("training-metrics", run_metrics, populate, cancellable=True)
+        dialog.exec()
+        self.jobs.cancel("training-metrics")
+        dialog.deleteLater()
+
+    def _use_trained(self, compare):
+        if self._busy or self.training_active: return
+        try:
+            info = model_info(storage.ROOT / self._trained_path)
+        except (OSError, TypeError, ValueError) as error:
+            self.train_message.setText(f"Cannot open this model · {error}")
+            return
+        path = info["path"]
+        if not any(m["path"] == path for m in self.models):
+            self.models.append(info)
+            if "compare_a" in vars(self): self._fill_compare_models()
+        if compare:
+            self._show_page(1)
+            self.compare_a.setCurrentIndex(self.compare_a.findData(path))
+        elif self._load_model(path):
+            self._show_page(0)
+
+    def _notify_training(self, status):
+        state = status.get("status")
+        if state not in ("complete", "failed"): return
+        text = "Training complete" if state == "complete" else "Training failed · Check the run log"
+        self.statusBar().showMessage(text, 10000)
+        QApplication.alert(self)
+        if QSystemTrayIcon.isSystemTrayAvailable() and QSystemTrayIcon.supportsMessages():
+            if not hasattr(self, "training_tray"):
+                self.training_tray = QSystemTrayIcon(self.windowIcon(), self)
+                self.training_tray.activated.connect(lambda _: self._show_page(2))
+            self.training_tray.show()
+            self.training_tray.showMessage("Trance LLM", text)
+            QTimer.singleShot(12000, self.training_tray, self.training_tray.hide)

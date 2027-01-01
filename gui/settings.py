@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
@@ -597,6 +597,51 @@ def _scrolling_page(page: QWidget, title: str, trailing: QWidget | None = None) 
     return layout
 
 
+class FormSearch(QLineEdit):
+    def __init__(self, layout, title):
+        super().__init__()
+        self.setPlaceholderText(f"Search {title} (Ctrl+F)")
+        self.setClearButtonEnabled(True)
+        self.empty = QLabel("No matching " + title)
+        self.empty.hide()
+        layout.addWidget(self)
+        layout.addWidget(self.empty)
+        self.sections = []
+        self.textChanged.connect(self.filter)
+
+    def add(self, heading, widget, keywords="", rows=None, bulk=None):
+        self.sections.append((heading, widget, keywords, rows, bulk))
+
+    def filter(self, text):
+        terms = text.casefold().split()
+        any_match = False
+        for heading, widget, keywords, rows, bulk in self.sections:
+            title = (heading.text() + " " if heading else "") + keywords
+            if rows:
+                visible = 0
+                for description, controls in rows:
+                    match = all(word in (title + " " + description).casefold() for word in terms)
+                    for control in controls: control.setVisible(match)
+                    visible += int(match)
+                bulk.setVisible(visible == len(rows))
+                found = bool(visible)
+            else:
+                words = [title, widget.accessibleName()]
+                for child in [widget, *widget.findChildren(QWidget)]:
+                    if isinstance(child, (QLabel, QPushButton, QCheckBox)): words.append(child.text())
+                    words.append(child.accessibleName())
+                haystack = " ".join(words).casefold()
+                found = all(word in haystack for word in terms)
+            if heading: heading.setVisible(found)
+            widget.setVisible(found)
+            any_match |= found
+        self.empty.setVisible(not any_match)
+        if terms:
+            scroll = self.parentWidget()
+            while scroll and not isinstance(scroll, QScrollArea): scroll = scroll.parentWidget()
+            if scroll: scroll.verticalScrollBar().setValue(0)
+
+
 class _DefaultSwitch(QCheckBox):
     """A keyboard-accessible switch with its state visible even without colour."""
     def __init__(self):
@@ -646,6 +691,7 @@ class ToolsPage(QWidget):
         super().__init__()
         self.defaults, self.shown = {}, {}
         layout = _scrolling_page(self, "Tools")
+        self.search = FormSearch(layout, "tools")
         layout.addWidget(self._label("Set the defaults for your chats. You can override them in the chat sidebar until you close the app. "
                                     "Hiding a tool turns it off in every chat.", "aboutValue"))
         self._behavior_card(layout, preferences)
@@ -674,6 +720,7 @@ class ToolsPage(QWidget):
                 label = self._label(text, "toolColumn")
                 if col: label.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 grid.addWidget(label, 0, col)
+            rows = []
             for row, (key, (name, hint)) in enumerate(tools.items(), 1):
                 divider = QFrame()
                 divider.setObjectName("setupDivider")
@@ -692,6 +739,7 @@ class ToolsPage(QWidget):
                     check.setAccessibleName(f"{action} · {name}")
                     check.setToolTip(hint)
                     grid.addWidget(check, 2 * row, col, Qt.AlignmentFlag.AlignCenter)
+                rows.append((name + " " + hint, [divider, show, state, info.itemAt(0).widget(), info.itemAt(1).widget()]))
                 visible = not isinstance(hidden, list) or key not in hidden
                 show.setChecked(visible)
                 state.setEnabled(visible)
@@ -699,11 +747,28 @@ class ToolsPage(QWidget):
                 show.clicked.connect(lambda on, k=key: self._visibility(k, on))
                 state.clicked.connect(lambda on, k=key: self._default_clicked(k, on))
             layout.addWidget(card)
+            self.search.add(None, card, title, rows, actions)
         self._terminal_state()
+        self.search.textChanged.connect(self._reveal_safeguards)
         layout.addStretch()
+
+    def _reveal_safeguards(self, query):
+        terms = query.casefold().split()
+        if not terms:
+            if hasattr(self, "_expanded_before_search"):
+                self.safety_section.set_expanded(self._expanded_before_search)
+                del self._expanded_before_search
+            return
+        if not hasattr(self, "_expanded_before_search"):
+            self._expanded_before_search = self.safety_section.is_expanded()
+        details = " ".join(p.title + " " + p.detail for p in terminal.PROTECTIONS.values())
+        if all(term in ("command safeguards " + details).casefold() for term in terms):
+            self.safety_section.set_expanded(True)
+
 
     def _behavior_card(self, layout, preferences):
         card = QFrame()
+        self.search.add(None, card, "approval terminal safeguards timeout")
         card.setObjectName("settingsCard")
         layout.addWidget(card)
         box = QVBoxLayout(card)
@@ -859,6 +924,7 @@ class SettingsPage(QWidget):
         self.version_badge = QLabel(f"Version {APP_VERSION}"); self.version_badge.setObjectName("badge")
         self.version_badge.setAccessibleName(f"Trance LLM version {APP_VERSION}")
         layout = _scrolling_page(self, "Settings", self.version_badge)
+        self.search = FormSearch(layout, "settings")
         about = QLabel("ABOUT"); about.setObjectName("eyebrow"); layout.addWidget(about)
         self.about_card = AboutCard(); layout.addWidget(self.about_card)
         updates = QLabel("UPDATES"); updates.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(updates)
@@ -882,6 +948,22 @@ class SettingsPage(QWidget):
         self.workspaces_card = WorkspacesCard(); layout.addWidget(self.workspaces_card)
         storage_title = QLabel("STORAGE"); storage_title.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(storage_title)
         self.storage_card = StorageCard(storage.ROOT); layout.addWidget(self.storage_card)
+        keyboard = QLabel("KEYBOARD")
+        keyboard.setObjectName("eyebrow")
+        layout.addWidget(keyboard)
+        self.ctrl_enter = QCheckBox("Send with Ctrl+Enter · Enter adds a line")
+        self.ctrl_enter.setObjectName("filterCheck")
+        layout.addWidget(self.ctrl_enter)
+        for title, control, terms in (
+                (about, self.about_card, "version"), (updates, self.update_card, "install"),
+                (eyebrow, self.theme_grid, "theme color " + " ".join(THEMES)),
+                (heading, self.default_model_card, "launch startup"),
+                (speech, self.manage_speech, "audio microphone voice"),
+                (attachments, self.attachments_card, "documents"),
+                (workspaces, self.workspaces_card, "folders"),
+                (storage_title, self.storage_card, "backup disk folders"),
+                (keyboard, self.ctrl_enter, "send message shortcut")):
+            self.search.add(title, control, terms)
         layout.addStretch(1)
         self.select(current)
 

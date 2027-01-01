@@ -70,7 +70,7 @@ class ChatActionsMixin:
         generating = self._busy and self.operation == "chat" and self.reply_chat is not None
         caps = self.abilities
         if not generating: text = "Enter the text to be spoken\u2026" if self.active_model and caps["audio_out"] and not caps["text_out"] else "Enter a Message\u2026"
-        elif self._viewing_reply(): text = "Stop the response to send a message\u2026"
+        elif self._viewing_reply(): text = "Stop the response or queue a follow-up\u2026"
         else: text = f"Stop the response in \u201c{self._reply_title()}\u201d to send a message\u2026"
         self.composer.setPlaceholderText(text)
 
@@ -83,10 +83,15 @@ class ChatActionsMixin:
         self.transcript.set_actions_locked(self._actions_locked())
         self.transcript.set_generation_blocked(self._generation_block_reason())
         self._update_composer_hint()
+        self._refresh_turn()
         self._mark_replying(self._replying_chat_id())
         self.chat_list.viewport().update()
 
     def _display_chat(self):
+        self.find_bar.close_search()
+        if self._draft_chat_id != self.current_chat["id"]:
+            self._queue_scope = None
+        self._sync_queue(render=False)
         self.speech.cancel()
         self.tools.select_chat(self.current_chat["id"])
         self.agent_tools.select_chat(self.current_chat["id"])
@@ -97,6 +102,7 @@ class ChatActionsMixin:
         self._sync_chat_selection(); self._swap_draft()
         if previous and previous != self._temporary_id:
             self.clocks.remove_chat(previous)
+            self._queues.pop(previous, None)
             self._drafts.pop(previous, None)
             self._draft_images.pop(previous, None)
             self._draft_files.pop(previous, None)
@@ -189,6 +195,7 @@ class ChatActionsMixin:
             self.chats.insert(index,deleted)
             return
         self.clocks.remove_chat(chat_id)
+        self._queues.pop(chat_id, None)
         self._refresh_chats()
         self._drafts.pop(chat_id, None); self._draft_images.pop(chat_id, None); self._draft_files.pop(chat_id, None)
         self._draft_memos.pop(chat_id, None)
@@ -228,6 +235,9 @@ class ChatActionsMixin:
 
     def _message_action(self, action, index):
         chat = self.current_chat
+        if action.startswith("queue_"):
+            self._queue_action(action, index)
+            return
         if action == "speaker": self.speech.read_aloud(index); return
         if index < -1:
             self.clocks.task_action(-index - 1, action)
@@ -236,10 +246,36 @@ class ChatActionsMixin:
         if not chat or self._actions_locked(): return                   # in the chat a reply is being written into, these wait until it has finished
         messages = chat["messages"]
         if not 0 <= index < len(messages) or messages[index].get("role") not in ("user", "assistant"): return
+        if action in ("previous_version", "next_version"):
+            original = messages[index]
+            choices = self._response_choices(original)
+            target = original.get("version_index", 0) + (1 if action == "next_version" else -1)
+            if not 0 <= target < len(choices): return
+            selected = choices.pop(target)
+            messages[index] = dict(selected, alternatives=choices, version_index=target)
+            if not chat.get("temporary") and not self._save_chats(chat):
+                messages[index] = original
+                return
+            self.speech.message_changed(original)
+            self.transcript.render(messages)
+            self._update_context()
+            if self._filter_active: self._apply_chat_filter()
+            return
+        if action == "compare":
+            self._compare_message(index)
+            return
         if action in ("regenerate", "respond"): self._generate_reply(index); return
         if action == "edit": self.edit_prompt.ask(chat["id"], index, messages[index].get("content",""), yours=messages[index]["role"] == "user")
         elif action == "branch": self._branch_chat(index)
         elif action == "delete": self._delete_message(index)
+
+    @staticmethod
+    def _response_choices(message):
+        # The current version stays in the ordinary message slot, so only it enters prompts.
+        choices = list(message.get("alternatives", []))
+        active = {k: v for k, v in message.items() if k not in ("alternatives", "version_index")}
+        choices.insert(message.get("version_index", 0), active)
+        return choices
 
     def _apply_edit(self, chat_id, index, text):
         chat = self._chat_by_id(chat_id)           # looked up again: the popup does not block, so the chat may have changed meanwhile

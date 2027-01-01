@@ -12,6 +12,7 @@ REPLYING_ROLE = Qt.ItemDataRole.UserRole + 1     # on a chat row: a reply is bei
 KIND_ROLE = Qt.ItemDataRole.UserRole + 2         # what a sidebar row is: "chat", "folder" or "section"; UserRole holds its id
 DEPTH_ROLE = Qt.ItemDataRole.UserRole + 3        # nesting level
 OPEN_ROLE = Qt.ItemDataRole.UserRole + 4       # whether a folder is open
+EXCERPT_ROLE = Qt.ItemDataRole.UserRole + 5
 INDENT = 14
 
 
@@ -36,6 +37,7 @@ class ChatItemDelegate(QStyledItemDelegate):
         # be seen, hovered or clicked. A zero width lets the list give every row exactly the viewport's width.
         size = super().sizeHint(option, index)
         size.setWidth(0)
+        if index.data(EXCERPT_ROLE): size.setHeight(size.height() + 18)
         if index.data(KIND_ROLE) == "section": size.setHeight(26)
         return size
 
@@ -61,12 +63,22 @@ class ChatItemDelegate(QStyledItemDelegate):
         depth = index.data(DEPTH_ROLE) or 0
         lead = INDENT * depth + (26 if depth and kind == "chat" else 0)
         lead = min(lead, max(0, option.rect.width() - (125 if kind == "folder" else 95)))
-        if lead:
-            shifted = QStyleOptionViewItem(option); shifted.rect = option.rect.adjusted(lead, 0, 0, 0)
+        excerpt = index.data(EXCERPT_ROLE)
+        if lead or excerpt:
+            shifted = QStyleOptionViewItem(option); shifted.rect = option.rect.adjusted(lead, 0, 0, -18 if excerpt else 0)
             super().paint(painter, shifted, index)
         else: super().paint(painter, option, index)
         marked, buttons = self._marked(option), self._buttons(option, kind)
         painter.save(); painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if excerpt:
+            painter.save()
+            font = QFont(option.font)
+            font.setPixelSize(11)
+            painter.setFont(font)
+            painter.setPen(QColor(C["text_muted"]))
+            area = option.rect.adjusted(lead + 8, option.rect.height() - 19, -buttons - 6, 0)
+            painter.drawText(area, Qt.AlignmentFlag.AlignLeft, painter.fontMetrics().elidedText(excerpt, Qt.TextElideMode.ElideRight, area.width()))
+            painter.restore()
         middle = option.rect.center().y() + 0.5
         if kind == "folder":
             left = option.rect.left() + lead + 6
@@ -220,7 +232,9 @@ class ConversationList(QListWidget):
         if item is None or item.data(Qt.ItemDataRole.UserRole) != press[1] or self.kind(item) != press[0]: return
         if press[0] == "folder": self.folder_toggled.emit(press[1])
         elif not self._selection_locked:                    # the row itself does nothing until the reply has finished
-            self.setFocus(Qt.FocusReason.MouseFocusReason); self.setCurrentItem(item)
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            if self.currentItem() is item: self.itemClicked.emit(item)
+            else: self.setCurrentItem(item)
 
     def _end_drag(self):
         self._press = self._drag = self._drop = None

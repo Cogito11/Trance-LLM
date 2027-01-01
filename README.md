@@ -142,7 +142,9 @@ A status card at the bottom shows whether the engine is idle, ready, generating 
 
 Commands run directly in the working folder with your permissions, using Bash on Linux or Windows PowerShell on Windows. They can access the network and change files outside the folder. **More → Tools → Terminal settings** lets you set timeout and output limits and adjust ten safeguards. These checks recognize common operations and filter environment variables. They cannot control everything a program does. Commands and output go to the model and saved chat history.
 
-**Compare** runs the same prompt and settings through model A, then model B, and saves the results locally.
+**Compare** runs the same prompt and sampling settings through model A, then model B. Browse saved results in History, re-run a pair, inspect text differences, mark a preferred answer or continue either response in a new chat. Batch compares Model A with each selected model for each line of input. Each pair saves separately. Stop ends the batch.
+
+**Chat shortcuts.** Press Ctrl+/ for the shortcut list, Ctrl+F to find a message, Ctrl+Shift+F to search saved conversations and Ctrl+R to generate another version. Use the arrows below the answer to choose which version enters future prompts. Click the context ring for a token estimate. During a reply, choose **Queue message** to add text follow-ups. Edit or cancel them below the conversation. Switching chats pauses the queue. Unsent messages stay in memory only.
 
 **Models.** *My models* groups chat models, dictation models and voices by their main use, with search and filters for file type and capabilities. Expand **Details** to see model metadata. Choose **Delete…** to review and permanently delete model files. For external files the confirmation warns that the model may also become unavailable to LM Studio or other apps. Symbolic links are removed without deleting their targets. *Find models* searches Hugging Face for GGUF models by words or pasted link, filters by publisher and size, suggests the file that suits this computer, and downloads with resume and hash checking. *Downloads* keeps every model and runtime download in one list, with progress, Cancel and Resume. A download that is stopped, fails or is cut off by closing the app keeps what it fetched and can be resumed there, even after a restart, and closing the app while one is running asks first.
 
@@ -197,7 +199,7 @@ Training starts only when **Start training** is clicked; preparing or viewing a 
 3. **Watch.** The dashboard shows loss, steps, elapsed and remaining time (the estimate begins after 25 steps) and checkpoint paths. Validation follows the config's eval interval. Starting a run frees the inference GPU memory, and chat and compare are disabled until it ends.
 4. **Stop and resume.** **Stop & save checkpoint** stops at a safe step boundary and writes `OUTPUT.interrupted.bin` with the optimizer state. **Resume checkpoint** prepares a config with the remaining step budget; resuming needs an optimizer checkpoint with a matching architecture. The sampling RNG state is not stored in the model format, so a resumed run does not reproduce the exact sampling of an uninterrupted one.
 
-The dashboard tracks runs started through the app, not arbitrary command-line jobs.
+**First run** walks through preparing examples and a config. **Check data** previews UTF-8 datasets, counts conversation markers and checks formatting. The GPU buffer estimate includes model, gradient, optimizer and activation memory. Allow extra space for CUDA and its libraries. Hover the chart for loss values, use Ctrl+wheel to zoom and double-click to reset. Dashed lines mark checkpoints. **Compare runs** lists the latest logged metrics for up to 100 runs. The dashboard tracks runs started through the app. Desktop completion alerts require the app to be running and a compatible system tray.
 
 ### Training data
 

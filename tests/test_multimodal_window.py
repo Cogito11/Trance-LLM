@@ -283,12 +283,16 @@ class SpeechWindowTests(WindowCase):
         reply = w.current_chat["messages"][-1]
         self.assertEqual((reply["status"], reply["content"]), ("cancelled", "Hello from the fake server.")); self.assertNotIn("audio", reply); self.assertNotIn("audio_pending", reply)
 
-    def test_regenerating_replaces_the_audio_and_the_old_file_is_cleaned_up(self):
+    def test_regenerating_retains_audio_until_the_versions_are_deleted(self):
         w = self.w; self.load("audio"); messages = self.send("hello"); old = messages[1]["audio"]["file"]
         w._generate_reply(1); self.idle()
         new = w.current_chat["messages"][1]["audio"]["file"]
         self.assertNotEqual(old, new)
-        self.assertIsNone(media.path_of(self.state, old)); self.assertEqual(self.media_files(), [new])                # the old clip went as soon as it was replaced
+        self.assertCountEqual(self.media_files(), [old, new])
+        w._message_action("previous_version", 1)
+        self.assertEqual(w.current_chat["messages"][1]["audio"]["file"], old)
+        w._message_action("delete", 1)
+        self.assertEqual(self.media_files(), [])
 
     def test_media_goes_when_the_chat_or_message_goes_but_not_while_a_branch_uses_it(self):
         w = self.w; self.load("vl"); w._attach_pictures([self.pic()]); self.send("look")

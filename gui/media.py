@@ -66,6 +66,9 @@ def message_files(message: dict) -> set[str]:
         if not isinstance(item, dict): continue
         for key in ("file", "text_file"):
             if isinstance(item.get(key), str): names.add(item[key])
+    for other in message.get("alternatives", []):
+        if isinstance(other, dict) and "alternatives" not in other:
+            names.update(message_files(other))
     for audio in audio_clips(message):
         if isinstance(audio.get("file"), str): names.add(audio["file"])
     return names

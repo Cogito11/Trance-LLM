@@ -1,14 +1,11 @@
 """Trance LLM: chat, comparison and training around the native CUDA engine."""
 from __future__ import annotations
 import argparse
-from datetime import datetime
 from functools import partial
-import json
 import sys
 import random
 from pathlib import Path
 import time
-import uuid
 import tempfile
 from PySide6.QtCore import Qt, QTimer, QLockFile, QEventLoop
 from PySide6.QtGui import QGuiApplication, QIcon, QKeySequence, QShortcut
@@ -22,6 +19,8 @@ from .model_catalog import scan_models
 from .chat_history import ChatHistory
 from .chat_search import ChatSearch
 from .chat_sidebar import ChatSidebarMixin
+from .comparisons import ComparisonMixin
+from .chat_controls import ChatControls, FindBar
 from .chat_actions import ChatActionsMixin
 from .home_ui import HomeOverlay
 from .home import partial_downloads, relocate_preferences
@@ -103,7 +102,7 @@ class ChatPage(QWidget):
         super().wheelEvent(event)
 
 
-class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, ModelManagementMixin,
+class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, ModelManagementMixin,
                  GenerationPanelMixin, ChatMediaMixin, TrainingMixin, SecondaryPagesMixin, QMainWindow):
     def _chat_menu(self):
         menu = QMenu(self)
@@ -224,6 +223,16 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.prompt_bar.setAccessibleName("Prompt processing")
         self.statusBar().addPermanentWidget(self.prompt_bar)
         self.prompt_bar.hide()
+        self.load_timer = QTimer(self, interval=500)
+        self.load_timer.timeout.connect(self._update_loading_feedback)
+        self.load_cancel = button("Cancel loading", self._eject_model)
+        self.load_cancel.setProperty("compact", True)
+        self.load_meter = QProgressBar()
+        self.load_meter.setRange(0, 0)
+        self.load_meter.setFixedSize(88, 10)
+        for control in (self.load_meter, self.load_cancel):
+            self.statusBar().addPermanentWidget(control)
+            control.hide()
         self.engine.prompt_progress.connect(self._prompt_progress)
         self.engine.token_progress.connect(self._token_progress)
         self.engine.state_changed.connect(self._engine_state)
@@ -237,6 +246,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.clocks = TimerPanel(self)
         self._pane_shortcuts = [QShortcut(QKeySequence(keys), self, activated=lambda side=side: self._toggle_pane(side))
                                 for side, keys in (("left", "Ctrl+B"), ("right", "Ctrl+Shift+B"))]
+        self._install_commands()
         self.clocks.restore()
         self.refresh_models()
         self._refresh_chats()
@@ -323,6 +333,10 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         search_row.addWidget(self.chat_search, 1)
         search_row.addWidget(self.new_folder_button)
         chat_box.addLayout(search_row)
+        self.search_progress = label("Searching saved chats…", "muted")
+        self.search_progress.hide()
+        chat_box.addWidget(self.search_progress)
+        self.chat_list.itemClicked.connect(self._jump_search_result)
         chat_box.addWidget(self.chat_list,1); chat_box.addWidget(self.chat_empty,1,Qt.AlignmentFlag.AlignTop)
 
         train_box = panel()
@@ -372,7 +386,10 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _engine_state(self, text):
         self.prompt_bar.hide()
-        self.statusBar().showMessage(text)
+        if self.operation == "load":
+            self.load_stage = text
+            self._update_loading_feedback()
+        else: self.statusBar().showMessage(text)
         if text.startswith("Speaking\u2026") and self.operation == "chat":          # the reply's text is written: its audio is what is still coming
             message = self._active_message()
             if message is not None and not message.get("audio"): message["audio_pending"] = True; self._render_active()
@@ -416,6 +433,8 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         column_width = 1080
         self.chat_content.setMaximumWidth(column_width)
         self.ticks = MessageTicks(self.transcript)
+        self.find_bar = FindBar(self.transcript)
+        self.chat_actions.insertWidget(1, self.find_bar)
         if not self.home_overlay:
             self._build_modals()
             self.transcript.set_media(self.chat_dir, self.audio)
@@ -506,6 +525,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.composer_panel.setMaximumWidth(column_width)
         center_column(self.suggestion_row)
         if not self.home_overlay:
+            self._build_turn_controls()
+            self.turn_bar.setMaximumWidth(column_width)
+            center_column(self.turn_bar)
             self.question_prompt = QuestionPrompt()
             self.question_prompt.setMaximumWidth(column_width)
             self.question_prompt.answered.connect(self.flow.answer)
@@ -522,6 +544,12 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.loading_prompt.closed.connect(self._picker_closed)
         self.model_picker.loading_settings.setChecked(self.preferences.get("show_loading_settings") is True)
         self.model_picker.loading_settings.toggled.connect(self._toggle_loading_prompt)
+        for key, attr in (("favorite_models", "favorites"), ("recent_models", "recent")):
+            paths = self.preferences.get(key)
+            if isinstance(paths, list): setattr(self.model_picker, attr, [p for p in paths if isinstance(p, str)])
+        self.model_picker.favorites_changed.connect(self._save_favorites)
+        self.model_picker.find_requested.connect(lambda: self._show_page(8))
+        style_combo_popup(self.model_picker.filter)
         self.model_picker.picked.connect(self._select_model)
         self.model_picker.eject_requested.connect(self._eject_model)
         self.model_picker.settings_requested.connect(self._edit_loaded_model)
@@ -571,13 +599,21 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         page, box = self._page("Compare models")
         row = QHBoxLayout(); self.compare_a = NoWheelComboBox(); self.compare_b = NoWheelComboBox()
         for combo in (self.compare_a, self.compare_b): fit_combo(combo)
-        row.addWidget(label("Model A")); row.addWidget(self.compare_a,1); row.addWidget(label("Model B")); row.addWidget(self.compare_b,1); box.addLayout(row)
+        self.swap_models = button("⇄", self._swap_models)
+        self.swap_models.setAccessibleName("Swap models")
+        self.swap_models.setToolTip("Swap models")
+        self.swap_models.setFixedWidth(40)
+        row.addWidget(label("Model A")); row.addWidget(self.compare_a,1)
+        row.addWidget(self.swap_models)
+        row.addWidget(label("Model B")); row.addWidget(self.compare_b,1); box.addLayout(row)
+        self._comparison_toolbar(box)
         self.compare_hint = label("Both models answer the same prompt, one at a time, using the same generation settings.","muted"); self.compare_hint.setWordWrap(True); box.addWidget(self.compare_hint)
         self.compare_prompt = Composer(); self.compare_prompt.setMaximumHeight(105); self.compare_prompt.setPlaceholderText("Enter a prompt to compare both models…"); self.compare_prompt.submitted.connect(self._start_compare); box.addWidget(self.compare_prompt)
         split = QSplitter(); self.compare_views = []
         for name in ("A", "B"):
-            container = QWidget(); col = QVBoxLayout(container); col.setContentsMargins(0,0,0,0)
-            col.addWidget(label(f"RESPONSE {name}","eyebrow")); view = Transcript(); col.addWidget(view,1); self.compare_views.append(view); split.addWidget(container)
+            container = QWidget(); col = QVBoxLayout(container); col.setContentsMargins(8 if name == "B" else 0, 0, 8 if name == "A" else 0, 0)
+            self._result_controls(col, len(self.compare_views))
+            view = Transcript(); col.addWidget(view,1); self.compare_views.append(view); split.addWidget(container)
             view.render([],"Awaiting a prompt","Select a model above to begin.")
         box.addWidget(split,1)
         self.export_compare = button("Export comparison…",self._export_compare); self.export_compare.setEnabled(False)
@@ -594,6 +630,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         for widget in (self.compare_a, self.compare_b, self.compare_prompt, self.compare_run):
             widget.setEnabled(enabled)
         self.compare_stop.setEnabled(self._busy and self.operation == "compare")
+        self._comparison_state(enabled)
 
     SECTION_OF_PAGE = {0: 0, 2: 1, 3: 1, 1: 1, 4: 2, 5: 2, 6: 2, 7: 2, 8: 2, 9: 2, 10: 2}  # page index -> sidebar section
 
@@ -819,7 +856,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self._live_generated = count
         if self._viewing_reply(): self._update_context(live=True)
 
-    def _update_context(self, *, live=False):
+    def _current_context_usage(self):
         message = self._active_message() if self.operation == "chat" and self._viewing_reply() else None
         if message and message.get("status") == "generating":
             # Older engines may only report exact completion counts at the end.
@@ -833,7 +870,10 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             recorded = message.get("context_length", 0)
         else:
             used, estimated, omitted, recorded = self._context_usage()
-        window = self._context_window() or recorded
+        return used, estimated, omitted, self._context_window() or recorded
+
+    def _update_context(self, *, live=False):
+        used, estimated, omitted, window = self._current_context_usage()
         if window:
             tip = f"{'About ' if estimated else ''}{used:,} / {window:,} tokens" + (" (estimated)" if estimated else "")
         elif used:
@@ -842,11 +882,14 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             tip = "Load a model to see its context window."
         if omitted: tip += f" \u00b7 {omitted} older exchange{'s' if omitted != 1 else ''} left out to make room"
         self.context_label.set_usage(used, window, tip)
-        if not live: self.tools.refresh()
+        self._omitted = omitted
+        if not live:
+            self.tools.refresh()
+            self._refresh_turn()
 
     def _show_chat_content(self):
         chat = self.current_chat
-        if chat and not chat.get("messages") and not self.transcript.task_messages: index = 1 if chat.get("temporary") else 2   # notice / welcome
+        if chat and not chat.get("messages") and not self.transcript.task_messages and not self.transcript.queued_messages: index = 1 if chat.get("temporary") else 2   # notice / welcome
         else: index = 0
         self.chat_content.setCurrentIndex(index)
         entering = index == 2 and not self._welcome_active
@@ -932,10 +975,12 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _set_busy(self,busy):
         self._busy = busy
+        self._update_loading_feedback()
         if busy: self._engine_error = False
         enabled = not busy and not self.training_active
         generating = busy and self.operation=="chat"
         self.send_button.set_mode("stop" if generating else "send")      # one button: Stop while a reply is written, Send otherwise
+        self._refresh_send_hint()
         self.send_button.setEnabled(generating or enabled)
         if not busy and self.operation != "chat" and self.reply_chat is not None:
             self.reply_chat = None
@@ -955,7 +1000,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         if self.send_button.mode() == "stop": self._stop()
         else: self._send_chat()
 
-    def _send_chat(self):
+    def _send_chat(self, *, queued_id=None):
         if self.training_active: return
         if self.speech.recording_memo:
             self.statusBar().showMessage("Finish or discard the voice memo before sending.", 3000)
@@ -969,15 +1014,21 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
                 else: note = {"chat": "Stop the current response to send a new message", "load": "Wait for the model to finish loading"}.get(self.operation, "Wait for the current task to finish")
                 self.statusBar().showMessage(note)
             return
-        text = self.composer.toPlainText().strip(); model = self.active_model
-        pictures, files = list(self.pending_images), list(self.pending_files)
+        model = self.active_model
+        if queued_id is None:
+            text = self.composer.toPlainText().strip()
+            pictures, files, memos = list(self.pending_images), list(self.pending_files), self.pending_memos
+        else:
+            queue = self._queues[self.current_chat["id"]]
+            text = queue[queued_id]
+            pictures, files, memos = [], [], []
         if any(item.get("loading") for item in files):
             self.statusBar().showMessage("Wait for the documents to finish loading or remove them before sending.", 3000)
             return
-        if not text and not pictures and not files and not self.pending_memos: return
+        if not text and not pictures and not files and not memos: return
         if not model: self.statusBar().showMessage("No model is loaded. Pick one with the model button next to Send"); return
         caps = self.abilities
-        if self.pending_memos and not self._can_send_memo():
+        if memos and not self._can_send_memo():
             self.statusBar().showMessage("Load a model that hears speech or remove the voice memo before sending.")
             return
         if pictures and not caps["vision"]:
@@ -992,7 +1043,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         except ValueError as error: self.statusBar().showMessage(str(error)); self._fill_speech_controls(); return        # the button then shows the clip as missing
         if plan: settings["speech"] = plan
         user = {"role":"user","content":text}
-        if self.pending_memos:
+        if memos:
             try: user["audio"] = self._save_memos()
             except OSError as error:
                 self.statusBar().showMessage(f"Could not save the voice memo. {error}")
@@ -1006,8 +1057,15 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             self.current_chat["title"]=" ".join(text.split())[:45] or fallback
         if not self.current_chat.get("temporary") and not any(c["id"]==self.current_chat["id"] for c in self.chats):
             self.chats.insert(0,self.current_chat)
-        self.composer.clear(); self._drafts.pop(self.current_chat["id"], None)
-        self.pending_files = []; self._clear_pictures()
+        if queued_id is None:
+            self.composer.clear(); self._drafts.pop(self.current_chat["id"], None)
+            self.pending_files = []; self._clear_pictures()
+        else:
+            del queue[queued_id]
+            if not queue:
+                del self._queues[self.current_chat["id"]]
+                self._queue_scope = None
+            self._sync_queue(render=False)
         self._run_reply(model, settings)
 
     def _new_reply(self, model, settings, plan):
@@ -1130,7 +1188,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         """Write the reply to the open chat's last message, which has to be one of yours or the reply to one.
 
         Generate response: the message has no reply (a branch ends there, or its reply was deleted), so one is added.
-        Regenerate: the last reply is thrown away and written again from the same message, with the model that is loaded
+        Regenerate: keep the last reply as an alternative and answer the same message with the loaded model
         and the generation settings as they are now. Whatever is typed in the message box is left alone either way.
         """
         chat = self.current_chat; messages = chat["messages"] if chat else []
@@ -1156,23 +1214,13 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         try: plan = self._speech_plan(caps)
         except ValueError as error: self.statusBar().showMessage(str(error)); self._fill_speech_controls(); return        # the button then shows the clip as missing
         if plan: settings["speech"] = plan
-        if asked != index: self.speech.message_changed(messages[index])
-        del messages[asked + 1:]                                                       # the reply being replaced, if there is one
         reply = self._new_reply(model, settings, plan)
-        messages.append(reply)
+        if asked != index:
+            self.speech.message_changed(messages[index])
+            choices = self._response_choices(messages[index])
+            reply.update(alternatives=choices, version_index=len(choices))
+        messages[asked + 1:] = [reply]
         self._run_reply(model, settings)
-        self._collect_media()  # the replaced clip is unreferenced only after saving the new reply
-
-    def _start_compare(self):
-        if self.engine.busy or self._busy or self.training_active: return
-        prompt=self.compare_prompt.toPlainText().strip(); a=self.compare_a.currentData(); b=self.compare_b.currentData()
-        if not prompt: return
-        if not a or not b: self.statusBar().showMessage("Choose both models before comparing"); return
-        self.comparison={"id":uuid.uuid4().hex,"created_at":datetime.now().isoformat(),"prompt":prompt,"settings":self.sampling(),
-                         "models":[a,b],"responses":[{"role":"assistant","content":"","status":"generating"},{"role":"assistant","content":"","status":"waiting"}]}
-        self.compare_index=0; self.compare_cancelled=False; self.operation="compare"; self.export_compare.setEnabled(False)
-        for view in self.compare_views: view.render([],"Waiting for response","The selected model will answer this prompt.")
-        self._set_busy(True); self._compare_next()
 
     def _compare_next(self):
         if self._closing:
@@ -1186,7 +1234,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         model = self.comparison["models"][self.compare_index]
         settings = self._generation_settings(model, self.comparison["settings"])
         self.comparison["responses"][self.compare_index].update(token_limit=settings["max_new_tokens"], model_name=self._model_name(model))
-        self.engine.generate(model,[{"role":"user","content":self.comparison["prompt"]}],settings)
+        self._comparison_state(False)
+        try: self.engine.generate(model,[{"role":"user","content":self.comparison["prompt"]}],settings)
+        except (OSError, RuntimeError) as error: self._failed(str(error))
 
     def _active_message(self):
         if self.operation=="chat": return self.reply_chat["messages"][-1] if self.reply_chat is not None else None
@@ -1291,8 +1341,16 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             self.compare_index=1; self.comparison["responses"][1]["status"]="generating"
             QTimer.singleShot(0,self._compare_next); return
         elif self.operation=="compare":
-            self._save_comparison()
+            if not self._save_comparison():
+                self._batch.clear()
+                self.operation = None
+                self._set_busy(False)
+                return
+            if self._batch and not self.compare_cancelled and reason != "cancelled":
+                QTimer.singleShot(0, self, self._advance_batch)
+                return
         task_chat = self.reply_chat if message.get("scheduled_task") else None
+        self._finish_queue(reason not in ("cancelled", "length") and not self._closing)
         self.operation=None; self._set_busy(False)
         unseen = message.get("files_unseen") if message is not None else None
         if unseen:
@@ -1308,6 +1366,7 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         if self.flow.chats.active:
             self.flow.chats.finish(error=error)
             return
+        self._finish_queue(False)
         self.flow.end()
         message=self._active_message()
         if message is not None:
@@ -1319,7 +1378,14 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
         self.operation=None; self._loading_model=""; self._set_busy(False); self._engine_error=True; self._update_status(); self.statusBar().showMessage(error)
 
     def _stop(self):
+        self._finish_queue(False)
         self.compare_cancelled=True
+        if self.operation == "compare" and self._batch and not self.engine.busy and self.compare_index == 1 and self._active_message().get("status") == "complete":
+            self._batch.clear()
+            self.operation = None
+            self._set_busy(False)
+            self.statusBar().showMessage("Batch stopped")
+            return
         if self.flow.active: self.flow.abort()
         else:
             if self.flow.chats.active: self.flow.chats.cancel_requested = True
@@ -1327,8 +1393,12 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
 
     def _save_comparison(self):
         self.export_compare.setEnabled(True)
-        try: atomic_json(self.chat_dir/"comparisons"/(self.comparison["id"]+".json"),self.comparison)
-        except OSError as error: self.statusBar().showMessage(f"Could not save comparison: {error}")
+        try:
+            atomic_json(self.chat_dir/"comparisons"/(self.comparison["id"]+".json"),self.comparison)
+            return True
+        except OSError as error:
+            self.statusBar().showMessage(f"Could not save comparison: {error}")
+            return False
 
     def _export_compare(self):
         if not self.comparison: return
@@ -1338,9 +1408,12 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             except OSError as error: self.statusBar().showMessage(str(error))
 
     def _start_training(self):
+        self._review_training(start=True)
+
+    def _launch_checked_training(self, config):
         if self.engine.busy or self.flow.active: self.train_message.setText("Stop generation before starting training."); return
         try:
-            config=validate_config(json.loads(self.config_editor.toPlainText()))
+            validate_config(config)
             def launch():
                 self._set_busy(False)
                 try:
@@ -1376,7 +1449,9 @@ class MainWindow(ChatSidebarMixin, ChatActionsMixin, WorkspaceManagementMixin, M
             active=run_alive(status)
             if active != self.training_active:
                 self.training_active=active; self._set_busy(self.engine.busy or self.flow.active)
-                if not active: self.refresh_models()
+                if not active:
+                    self.refresh_models()
+                    self._notify_training(status)
                 self._refresh_runs()
             if "chart" in vars(self):
                 self._render_training(status, active)

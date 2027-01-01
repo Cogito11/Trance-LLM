@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFram
                                QListWidgetItem, QPushButton, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QVBoxLayout)
 
 from .modal import ModalOverlay
+from .widgets import NoWheelComboBox
 from .theme import COLORS as C
 
 PATH_ROLE = Qt.ItemDataRole.UserRole
@@ -26,12 +27,13 @@ DETAIL_ROLE = Qt.ItemDataRole.UserRole + 1
 LOADED_ROLE = Qt.ItemDataRole.UserRole + 2
 NEEDS_ROLE = Qt.ItemDataRole.UserRole + 3
 BADGE_ROLE = Qt.ItemDataRole.UserRole + 4          # the word on a badge other than "Loaded" ("Default" while choosing the default model)
+TAGS_ROLE = Qt.ItemDataRole.UserRole + 5
 NONE_ENTRY = {"path": "", "title": "None", "details": "Start with no model loaded"}
 
 
 class ModelRowDelegate(QStyledItemDelegate):
     """A two-line row: the model name, a quieter line of details beneath it, and a badge on the loaded model."""
-    HEIGHT = 58
+    HEIGHT = 79
 
     def sizeHint(self, option, index):
         return QSize(option.rect.width(), self.HEIGHT)
@@ -73,6 +75,17 @@ class ModelRowDelegate(QStyledItemDelegate):
         painter.setFont(detail_font); painter.setPen(QColor(C["text_muted"]))
         detail = QFontMetrics(detail_font).elidedText(str(index.data(DETAIL_ROLE) or ""), Qt.TextElideMode.ElideRight, room)
         painter.drawText(QRect(rect.left(), rect.top() + 29, room, 18), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, detail)
+        left = rect.left()
+        for tag in index.data(TAGS_ROLE) or []:
+            width = QFontMetrics(detail_font).horizontalAdvance(tag) + 14
+            if left + width > rect.right(): break
+            chip = QRect(left, rect.top() + 51, width, 19)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(C["control"]))
+            painter.drawRoundedRect(chip, 6, 6)
+            painter.setPen(QColor(C["accent"]))
+            painter.drawText(chip, Qt.AlignmentFlag.AlignCenter, tag)
+            left += width + 5
         painter.restore()
 
 
@@ -96,6 +109,8 @@ class ModelPicker(ModalOverlay):
     browse_requested = Signal()
     browse_default_requested = Signal()
     refresh_requested = Signal()
+    find_requested = Signal()
+    favorites_changed = Signal(list)
     CARD_WIDTH = 600                 # a row's details include the memory estimate and have to fit beside its badge
 
     def __init__(self, parent):
@@ -118,10 +133,33 @@ class ModelPicker(ModalOverlay):
         self.search.textChanged.connect(lambda _text: self._populate())
         self.search.returnPressed.connect(self._pick_current); self.search.step.connect(self._step)
         box.addWidget(self.search)
+        filters = QHBoxLayout()
+        self.favorites = []
+        self.recent = []
+        self.filter = NoWheelComboBox()
+        self.filter.addItems(["All models", "Favorites", "Recent", "Runtime installed", "Fits memory", "Vision", "Speech input",
+                              "Speech output", "Reasoning", "Tools", "GGUF", "Trance"])
+        self.filter.setAccessibleName("Filter models")
+        self.filter.currentIndexChanged.connect(self._populate)
+        self.favorite = QPushButton("☆ Favorite")
+        self.favorite.setProperty("compact", True)
+        self.favorite.setToolTip("Favorite the highlighted model, or right-click any model to toggle its star.")
+        self.favorite.clicked.connect(self._favorite)
+        self.find = QPushButton("Find models")
+        self.find.setProperty("compact", True)
+        self.find.clicked.connect(self.dismiss)
+        self.find.clicked.connect(self.find_requested)
+        filters.addWidget(self.filter, 1)
+        filters.addWidget(self.favorite)
+        filters.addWidget(self.find)
+        box.addLayout(filters)
         self.list = QListWidget(); self.list.setObjectName("modelList"); self.list.setItemDelegate(ModelRowDelegate(self.list))
         self.list.setMouseTracking(True); self.list.setSpacing(2); self.list.setUniformItemSizes(True)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._favorite_at)
+        self.list.currentRowChanged.connect(self._favorite_label)
         self.list.itemClicked.connect(self._pick); self.list.itemActivated.connect(self._pick)
         self.empty = QLabel(); self.empty.setObjectName("muted"); self.empty.setWordWrap(True); self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         box.addWidget(self.list, 1); box.addWidget(self.empty, 1)
@@ -177,6 +215,29 @@ class ModelPicker(ModalOverlay):
         self.title.setText("Choose a default model" if default else "Loading a model\u2026" if loading else "Select a model")
         self._populate()
 
+    def _favorite_at(self, point):
+        item = self.list.itemAt(point)
+        if item and item.data(PATH_ROLE):
+            self.list.setCurrentItem(item)
+            self._favorite()
+
+    def _favorite_label(self):
+        item = self.list.currentItem()
+        path = item.data(PATH_ROLE) if item else ""
+        self.favorite.setEnabled(bool(path))
+        self.favorite.setText("★ Unfavorite" if path in self.favorites else "☆ Favorite")
+
+    def _favorite(self):
+        item = self.list.currentItem()
+        if not item: return
+        path = item.data(PATH_ROLE)
+        if not path: return
+        if path in self.favorites: self.favorites.remove(path)
+        else: self.favorites.append(path)
+        self.favorites_changed.emit(self.favorites)
+        self._populate()
+        if path in self.visible_paths(): self.list.setCurrentRow(self.visible_paths().index(path))
+
     def _populate(self):
         terms = self.search.text().casefold().split()
         self.list.clear()
@@ -186,18 +247,34 @@ class ModelPicker(ModalOverlay):
         entries = list(self._entries)
         if default and self._default and not any(e["path"] == self._default for e in entries):      # a default whose file has gone stays visible, and replaceable
             entries.append({"path": self._default, "title": Path(self._default).name, "details": "File not found. Choose another model, or None."})
-        rows = ([NONE_ENTRY] if default else []) + sorted(entries, key=lambda e: e["path"] != first)
+        category = self.filter.currentText()
+        recency = {p: i for i, p in enumerate(self.recent)}
+        def rank(e):
+            path = e["path"]
+            if category == "Recent": return recency.get(path, len(recency))
+            return (path != first, path not in self.favorites)
+        rows = ([NONE_ENTRY] if default else []) + sorted(entries, key=rank)
         for entry in rows:
             haystack = f"{entry['title']} {entry['details']} {Path(entry['path']).name}".casefold()
+            tags = entry.get("tags", [])
+            if entry is not NONE_ENTRY:
+                if category == "Favorites" and entry["path"] not in self.favorites: continue
+                if category == "Recent" and entry["path"] not in recency: continue
+                if category == "Runtime installed" and not entry.get("runtime_installed"): continue
+                if category == "Fits memory" and not entry.get("fits"): continue
+                if self.filter.currentIndex() >= 5 and category not in tags: continue
+            haystack += " " + " ".join(tag for tag in tags if tag != "llama.cpp").casefold()
             if entry is NONE_ENTRY: haystack += " no model empty nothing"
             if not all(term in haystack for term in terms): continue
-            item = QListWidgetItem(entry["title"])
+            item = QListWidgetItem(("★  " if entry["path"] in self.favorites else "") + entry["title"])
+            item.setData(TAGS_ROLE, tags)
             item.setData(PATH_ROLE, entry["path"]); item.setData(DETAIL_ROLE, entry["details"])
-            item.setData(LOADED_ROLE, not default and entry["path"] == self._loaded); item.setToolTip(entry["path"] or "Start the app with no model loaded")
+            item.setData(LOADED_ROLE, not default and entry["path"] == self._loaded); item.setToolTip((entry["path"] + "\n" + entry["details"] + "\nRight-click to toggle favorite") if entry["path"] else "Start the app with no model loaded")
             item.setData(BADGE_ROLE, "Default" if default and entry["path"] == self._default else "")
             item.setData(NEEDS_ROLE, bool(entry.get("needs_runtime")) and not (default and entry["path"] == self._default))
             self.list.addItem(item)
         if self.list.count(): self.list.setCurrentRow(0)
+        self._favorite_label()
         shown = self.list.count() > 0
         self.list.setVisible(shown); self.empty.setVisible(not shown)
         self.empty.setText("No models match your search." if self._entries else
@@ -231,6 +308,7 @@ class ModelPicker(ModalOverlay):
         """Show the card. ``mode="default"`` is for choosing the model that loads at launch; ``default`` is the current choice."""
         assert mode in ("load", "default")
         self._mode, self._default = mode, default
+        self.filter.setCurrentIndex(0)
         self.search.clear()
         self._sync_state()
         super().open()

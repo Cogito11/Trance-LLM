@@ -1,6 +1,7 @@
 """Model library, loading, deletion, runtime selection and thinking capabilities."""
 from __future__ import annotations
 
+import time
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QFileDialog
 
-from . import capabilities
+from . import capabilities, memory_use
 from .speech_packages import engine_for, model_key
 from .load_options import LoadOptions
 from .model_catalog import scan_templates, template_info
@@ -210,6 +211,7 @@ class ModelManagementMixin:
     def _model_entries(self):
         """Build rows with memory estimates only when the picker needs them."""
         entries = []
+        native_available = Path(self.engine.trance.binary).is_file()
         missing = self.runtimes.resolve() is None                     # no llama.cpp runtime: GGUF rows say so
         for info in self.models:
             if info.get("architecture") in capabilities.DICTATION_ENGINES: continue
@@ -218,13 +220,26 @@ class ModelManagementMixin:
                 context = self._chosen_context(info["path"], info["context_length"], estimate=True)
                 memory = f"  ·  {self.memory_estimates.short(info, context, self._load_options(info).cache_type)}"
                 details = f"GGUF{quant}  \u00b7  {human_size(info['size_bytes'])}{memory}  \u00b7  {info['context_length']:,} token context"
-                words = capabilities.describe(self._abilities_of(info))
+                caps = self._abilities_of(info)
+                words = capabilities.describe(caps)
+                tags = ["GGUF", "llama.cpp"]
+                if info.get("size_label"): tags.append(str(info["size_label"]) + " params")
+                for key, tag in (("vision", "Vision"), ("audio_in", "Speech input"), ("audio_out", "Speech output")):
+                    if caps.get(key): tags.append(tag)
+                template = self._think_cache.get(info["path"])
+                if template and template.thinking: tags.append("Reasoning")
+                if template and template.mentions_tools: tags.append("Tools")
                 if words: details += "  \u00b7  " + ", ".join(words)
-                entries.append({"path":info["path"],"title":info["title"],"details":details,"needs_runtime":missing})
+                entries.append({"path":info["path"],"title":info["title"],"details":details,"needs_runtime":missing, "tags":tags})
             else:
                 memory = f"  \u00b7  {self.memory_estimates.short(info)}"
                 details = f"Trance  \u00b7  {info['parameters']/1e6:.1f}M parameters{memory}  \u00b7  {info['context_length']:,} token context"
-                entries.append({"path":info["path"],"title":friendly(info["path"]),"details":details})
+                entries.append({"path":info["path"],"title":friendly(info["path"]),"details":details,"tags":["Trance", "CUDA"]})
+            gguf = info.get("kind") == "gguf"
+            need = self.memory_estimates.estimate(info, context, self._load_options(info).cache_type) if gguf else self.memory_estimates.estimate(info)
+            entries[-1]["fits"] = memory_use.fits(need, gpu_only=not gguf)[0] in ("gpu", "ram")
+            entries[-1]["runtime_installed"] = not missing if gguf else native_available
+            if not gguf and not native_available: entries[-1]["tags"].append("Engine missing")
         return entries
 
     def _refresh_model_ui(self, *, opening=False):
@@ -239,6 +254,32 @@ class ModelManagementMixin:
 
     def _can_eject(self):
         return bool(self.engine.loaded_model) and not (self._busy or self.engine.busy) and not self.training_active
+
+    def _save_favorites(self, paths):
+        self.preferences["favorite_models"] = list(paths)
+        self._save_preferences()
+
+    def _update_loading_feedback(self):
+        active = bool(self._loading_model and self.operation == "load")
+        self.load_cancel.setVisible(active)
+        self.load_meter.setVisible(active)
+        if not active:
+            self.load_timer.stop()
+            return
+        if not self.load_timer.isActive():
+            self.load_start = time.monotonic()
+            self.load_stage = "Loading model…"
+            self.load_memory = ""
+            info = self._library_info(self._loading_model)
+            if info:
+                if info.get("kind") == "gguf":
+                    context = self._chosen_context(info["path"], info["context_length"], estimate=True)
+                    memory = self.memory_estimates.short(info, context, self._load_options(info).cache_type)
+                else: memory = self.memory_estimates.short(info)
+                self.load_memory = " · " + memory
+            self.load_timer.start()
+        seconds = int(time.monotonic() - self.load_start)
+        self.statusBar().showMessage(f"{self.load_stage} · {seconds}s{self.load_memory}")
 
     def _open_model_picker(self):
         if (self._busy and not self._loading_model) or self.training_active: return      # while a model loads the picker opens to offer Cancel
@@ -481,6 +522,11 @@ class ModelManagementMixin:
         size = f" \u00b7 {info['parameters']/1e6:.2f}M parameters" if info.get("parameters") else ""
         if backend_kind(info["model"]) == "gguf" and info.get("context_length"): self._engine_context[info["model"]] = info["context_length"]
         if self.operation == "load":                 # a model picked on purpose is now ready
+            path = info["model"]
+            recent = [path] + [p for p in self.model_picker.recent if p != path][:19]
+            self.model_picker.recent = recent
+            self.preferences["recent_models"] = recent
+            self._save_preferences()
             self.operation, self._loading_model = None, ""
             self._set_busy(False)
         self.statusBar().showMessage(f"Loaded {name}{size}")

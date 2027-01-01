@@ -14,7 +14,7 @@ from PySide6.QtGui import (
     QGuiApplication, QImage, QImageReader, QPainter, QPainterPath, QPen, QTextCursor, QTextDocument,
     QTextTable, QTextOption
 )
-from PySide6.QtWidgets import QTextBrowser, QTextEdit, QToolTip
+from PySide6.QtWidgets import QPushButton, QTextBrowser, QTextEdit, QToolTip
 from . import media
 from .activity import elapsed_text, final_output, steps_for
 from .storage import has_user_input, audio_clips
@@ -124,6 +124,7 @@ class Transcript(QTextBrowser):
         super().__init__(parent)
         self._actions, self._locked = actions, False
         self._read_aloud, self._reading = False, None
+        self.queued_messages = {}
         self.task_messages = {}  # virtual rows keyed below -1, never part of conversation history
         self._guide = self._spoken_word = None
         self._word_spans = []
@@ -156,7 +157,8 @@ class Transcript(QTextBrowser):
         self._mores = []                           # (message index, document position) under partly shown reasoning
         self._codes = []                           # document positions of the code blocks' top bars
         self._tables = []                          # document positions inside the other tables that are outlined
-        self._loading = False                      # more of the chat is about to be drawn
+        self._page_timer = QTimer(self, singleShot=True)
+        self._page_timer.timeout.connect(self._load_page)
         self.viewport().setMouseTracking(True)
         self.setOpenLinks(False)           # links never navigate this view; see _link_clicked
         self.setOpenExternalLinks(False)
@@ -175,6 +177,63 @@ class Transcript(QTextBrowser):
         bar = self.verticalScrollBar()
         bar.valueChanged.connect(self._value_changed)
         bar.rangeChanged.connect(self._range_changed)
+
+        self.floating_copy = QPushButton("Copy", self)
+        self.floating_copy.setFixedSize(80, 30)
+        self.floating_copy.setProperty("compact", True)
+        self.floating_copy.setAccessibleName("Copy entire code block")
+        self.floating_copy.clicked.connect(self._copy_visible_code)
+        self.floating_copy.hide()
+        self.latest = QPushButton("↓", self)
+        # Hiding a focused child gives focus back to QTextBrowser, which
+        # then scrolls to its old text cursor, undoing the jump.
+        for control in (self.latest, self.floating_copy):
+            control.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            control.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.latest.setFixedSize(36, 36)
+        self.latest.setStyleSheet("QPushButton {border-radius:18px; padding:0; font-size:21px;}")
+        self.latest.setToolTip("Jump to latest message")
+        self.latest.setAccessibleName("Jump to latest message")
+        self.latest.clicked.connect(self._jump_latest)
+        self.latest.hide()
+        for bar in (self.verticalScrollBar(), self.horizontalScrollBar()):
+            bar.valueChanged.connect(self._position_controls)
+            bar.rangeChanged.connect(self._position_controls)
+
+    def _jump_latest(self):
+        paged = self._end is not None
+        self._follow_words = False
+        self.follow_end()
+        if paged:
+            self.restyle()
+        bar = self.verticalScrollBar()
+        self._range_changed(0, bar.maximum())
+        self._position_controls()
+
+    def _copy_visible_code(self):
+        if self._visible_code_link:
+            self._link_clicked(QUrl(self._visible_code_link))
+
+    def _position_controls(self, *_):
+        if self._rendering or not hasattr(self, "latest"): return
+        bar = self.verticalScrollBar()
+        width, height = self.viewport().width(), self.viewport().height()
+        show = self._actions and (self._end is not None or bar.value() < bar.maximum() - 6)
+        origin = self.viewport().pos()
+        self.latest.move(origin + QPoint(width - 62, height - 44))
+        self.latest.setVisible(show)
+        self._visible_code_link = ""
+        for card, header, table in self._code_cards(with_table=True):
+            if card.top() + header > 0 or card.bottom() < 40: continue
+            block = table.cellAt(0, 1).firstCursorPosition().block()
+            link = next((f.charFormat().anchorHref() for f in _fragments(block)
+                         if f.charFormat().anchorHref().startswith(COPY_SCHEME)), "")
+            if not link: continue
+            self._visible_code_link = link
+            self.floating_copy.setText("Copied" if self._copied and unquote(link[len(COPY_SCHEME):]) == self._copied else "Copy")
+            self.floating_copy.move(origin + QPoint(round(min(width - 16, card.right()) - 90), 8))
+            break
+        self.floating_copy.setVisible(bool(self._visible_code_link))
 
     def set_media(self, state: Path, audio):
         """Say where pictures and speech are kept and which player plays them, so messages that hold some can show them."""
@@ -234,6 +293,8 @@ class Transcript(QTextBrowser):
 
     def follow_end(self):
         """Resume following the newest text (a new chat was opened, or a message was just sent)."""
+        self._page_timer.stop()
+        self._jumped = None
         self._stick, self._restore = True, None
         if self._end is not None: self._end, self._window_of = None, None        # draw the newest part again
 
@@ -280,18 +341,23 @@ class Transcript(QTextBrowser):
             self._first = self._window_start(messages, len(messages))      # it grew while being followed: let the oldest part go
         self._first = max(0, min(self._first, len(messages) - 1))
 
-    def _load_what_is_in_sight(self, value: int):
+    def _load_page(self):
+        # Recheck after the event loop has settled. A jump can supersede a
+        # request made while the document briefly had a zero scroll range.
+        self._load_what_is_in_sight(self.verticalScrollBar().value(), defer=False)
+
+    def _load_what_is_in_sight(self, value: int, *, defer=True):
         """Scrolling to the top draws earlier messages; scrolling to the end of partly shown reasoning draws more of it."""
-        if self._loading: return
+        if self._page_timer.isActive(): return
         if self._first > 0 and value <= 40:
-            self._loading = True; QTimer.singleShot(0, self.show_earlier); return
+            return self._page_timer.start(0) if defer else self.show_earlier()
         if self._end is not None and value >= self.verticalScrollBar().maximum() - 40:
-            self._loading = True; QTimer.singleShot(0, self.show_later); return
+            return self._page_timer.start(0) if defer else self.show_later()
         layout, height = self.document().documentLayout(), self.viewport().height()
         for index, position in self._mores:
             rect = layout.blockBoundingRect(self.document().findBlock(position))
             if rect.bottom() - value > 0 and rect.top() - value < height:
-                self._loading = True; QTimer.singleShot(0, self, lambda i=index: self.show_more_reasoning(i)); return
+                return self._page_timer.start(0) if defer else self.show_more_reasoning(index)
 
     def _redraw_keeping(self, from_bottom: bool):
         """Redraw with the reader's place held: counted from the end when text was added above them, from the top when below."""
@@ -304,7 +370,7 @@ class Transcript(QTextBrowser):
         finally: self._programmatic = False
 
     def show_earlier(self):
-        self._loading = False
+        self._page_timer.stop()
         messages = getattr(self, "_last", ([],))[0]
         if self._first <= 0 or messages is not self._window_of: return
         self._first = self._window_start(messages, self._first)
@@ -312,7 +378,7 @@ class Transcript(QTextBrowser):
 
     def show_later(self):
         """The other way from `show_earlier`, after jumping back: draw the next part of the chat."""
-        self._loading = False
+        self._page_timer.stop()
         messages = getattr(self, "_last", ([],))[0]
         if self._end is None or messages is not self._window_of: return
         self._end = self._window_end(messages, self._end)
@@ -402,7 +468,7 @@ class Transcript(QTextBrowser):
         return False
 
     def show_more_reasoning(self, index: int):
-        self._loading = False
+        self._page_timer.stop()
         message = self._message(index)
         if not message: return
         self._think_pages[id(message)] = self._think_pages.get(id(message), 1) + 1
@@ -772,8 +838,8 @@ class Transcript(QTextBrowser):
                               f'Show later messages ({len(messages) - stop})</a></p>')
             body = "".join(blocks)
             if self._copied: body = mark_copied(body, self._copied)
-        if self.task_messages and self._end is None:
-            for index, task in self.task_messages.items():
+        if (self.task_messages or self.queued_messages) and self._end is None:
+            for index, task in (self.task_messages | self.queued_messages).items():
                 heading = html.escape(task["note"])
                 content = html.escape(self._strip(task["content"])).replace(chr(10), "<br>")
                 body += (f'<p align="right" style="color:{C["text_subtle"]};font-size:12px;margin-bottom:6px">{heading}</p>'
@@ -794,13 +860,13 @@ class Transcript(QTextBrowser):
         viewport = self.viewport()
         viewport.setUpdatesEnabled(False)
         pinned = bar.isVisible()
-        if pinned: self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self._programmatic = self._rendering = True
+        if pinned: self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         try:
             markup = '<html><body style="font-family:DejaVu Sans;font-size:14px;margin:24px">' + body + '</body></html>'
             if incremental:
                 self._replace_reply(self._places[stop - 1], markup)
-                if self.task_messages:
+                if self.task_messages or self.queued_messages:
                     self._find_footers(order, self._places[stop - 1])
             else:
                 self.setHtml(markup)
@@ -821,11 +887,12 @@ class Transcript(QTextBrowser):
                 bar.setValue(min(target, bar.maximum()))
                 self._restore = target if target > bar.maximum() else None            # layout is not finished yet: finish restoring later
         finally:
+            if pinned: self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self._programmatic = self._rendering = False
-            if pinned: self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)     # it goes away now only if the new text really fits
             viewport.setUpdatesEnabled(True)
         if self._guide and not incremental: self._map_reading()
         self._refresh_copy_hover()
+        self._position_controls()
         self._queue_reflow()                                   # only if the scroll bar came or went and so changed the width the bubbles were sized for
         self.view_changed.emit()
 
@@ -1078,7 +1145,7 @@ class Transcript(QTextBrowser):
             for x in columns: painter.drawLine(QPointF(round(x) + 0.5, card.top()), QPointF(round(x) + 0.5, card.bottom()))
             painter.drawPath(shape)
 
-    def _code_cards(self):
+    def _code_cards(self, *, with_table=False):
         """(card, height of its top bar) for the code blocks on screen now, in viewport coordinates."""
         document, layout = self.document(), self.document().documentLayout()
         offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
@@ -1092,7 +1159,8 @@ class Transcript(QTextBrowser):
             last = layout.blockBoundingRect(table.cellAt(1, 0).lastCursorPosition().block()).translated(offset)
             top, bottom = head.top() - CODE_HEAD_PAD, last.bottom() + CODE_BODY_PAD
             if bottom < 0 or top > height: continue
-            yield QRectF(first.left() - 16, top, first.width() + 32, bottom - top), head.bottom() + CODE_HEAD_PAD - top
+            geometry = QRectF(first.left() - 16, top, first.width() + 32, bottom - top), head.bottom() + CODE_HEAD_PAD - top
+            yield (*geometry, table) if with_table else geometry
 
     def _paint_codes(self, painter: QPainter):
         """A rounded card with one even outline: the top bar in its own tint, the code below it."""
@@ -1146,6 +1214,7 @@ class Transcript(QTextBrowser):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._position_controls()
         # While `render` swaps the document the scroll bar briefly goes away and comes back, which resizes the viewport
         # twice. Reacting to that started another render, whose own swap started another, and so on forever: the
         # transcript redrew itself about sixteen times a second, which is the jitter seen when scrolled to the bottom.
@@ -1289,6 +1358,7 @@ class Transcript(QTextBrowser):
             self._footers.append((index, cursor.selectionStart()))
 
     def _message(self, index: int) -> dict:
+        if index in self.queued_messages: return self.queued_messages[index]
         if index < -1: return self.task_messages.get(index, {})
         messages = getattr(self, "_last", ([],))[0]
         return messages[index] if 0 <= index < len(messages) else {}
@@ -1320,6 +1390,16 @@ class Transcript(QTextBrowser):
         message, metrics = self._message(index), QFontMetrics(self._footer_font())
         yours = message.get("role") == "user"
         top = line.center().y() - FOOTER_BUTTON / 2
+        if index in self.queued_messages:
+            x, parts = self.viewport().width() - PAGE_SIDE, []
+            actions = [("queue_cancel", "Cancel"), ("queue_edit", "Edit")]
+            if message["resume"]: actions.append(("queue_resume", "Resume queue"))
+            for name, label in actions:
+                width = metrics.horizontalAdvance(label) + 18
+                x -= width
+                parts.append((name, QRectF(x, top, width, FOOTER_BUTTON), label,
+                              name != "queue_resume" or not self._generation_blocked))
+            return parts
         has_text = bool(str(message.get("content", "")).strip())
         newest = index == len(getattr(self, "_last", ([],))[0]) - 1                  # only the last message can be answered again
         regenerate = not yours and newest and self._follows_user(index)
@@ -1334,7 +1414,7 @@ class Transcript(QTextBrowser):
             if name == "copy" and self._reply_copied == index: tip = "Copied"
             elif name == "speaker" and message is self._reading: tip = "Stop reading"
             elif name == "speaker" and not has_text: tip = "No text to read"
-            elif name == "regenerate": tip = "Regenerate: replace this reply with a new one"
+            elif name == "regenerate": tip = "Regenerate and keep this version"
             elif name == "delete" and self._armed == index: tip = "Click again to delete this message" if yours else "Click again to delete this reply"
             elif name == "delete": tip = "Delete this message (the reply stays)" if yours else "Delete this reply (the message it answers stays)"
             elif name == "branch": tip = "Branch: copy the chat up to and including this message into a new chat"
@@ -1362,6 +1442,17 @@ class Transcript(QTextBrowser):
         for name, tip, enabled in buttons:
             parts.append((name, QRectF(x, top, FOOTER_BUTTON, FOOTER_BUTTON), tip, enabled)); x += FOOTER_BUTTON + 2
         if yours: return parts
+        versions = message.get("alternatives")
+        if versions:
+            current = message.get("version_index", 0)
+            x += 4
+            for name, caption, available in (("previous_version", "‹", current > 0),
+                    ("status", f"{current + 1} / {len(versions) + 1}", False),
+                    ("next_version", "›", current < len(versions))):
+                size = metrics.horizontalAdvance(caption) + 6 if name == "status" else FOOTER_BUTTON
+                tip = caption if name == "status" else name.replace("_", " ").capitalize()
+                parts.append((name, QRectF(x, top, size, FOOTER_BUTTON), tip, available and not self._locked))
+                x += size
         text, detail = self._speed_text(message)
         if text:                                                                      # the speed follows the buttons, set apart from them
             x += FOOTER_GAP
@@ -1439,6 +1530,11 @@ class Transcript(QTextBrowser):
                 fill = QColor(C["pressed"] if self._pressed is not None and self._pressed[:2] == (index, name) else C["hover"])
                 if hovered and name != "respond":
                     painter.setPen(Qt.PenStyle.NoPen); painter.setBrush(fill); painter.drawRoundedRect(rect, 6, 6)
+                if name.startswith("queue_"):
+                    color = C["text"] if hovered else C["text_muted"] if enabled else C["text_disabled"]
+                    painter.setPen(QColor(color))
+                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, tip)
+                    continue
                 if name == "respond":                                                  # a labelled button: it is the one thing to do here
                     color = C["text"] if hovered else C["text_subtle"] if enabled else C["text_disabled"]
                     pill = rect.adjusted(0.5, 3.5, -0.5, -3.5)
@@ -1449,6 +1545,10 @@ class Transcript(QTextBrowser):
                     painter.setPen(QColor(color))
                     painter.drawText(QRectF(rect.left() + RESPOND_PAD + 20, rect.top(), rect.width() - RESPOND_PAD - 20, rect.height()),
                                      Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, RESPOND_LABEL)
+                    continue
+                if name in ("previous_version", "next_version"):
+                    painter.setPen(QColor(C["accent"] if enabled else C["text_disabled"]))
+                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "◀" if name == "previous_version" else "▶")
                     continue
                 if name == "speed":
                     painter.setPen(QColor(C["text"] if hovered else C["text_muted"]))
@@ -1508,6 +1608,28 @@ class Transcript(QTextBrowser):
         super().leaveEvent(event)
         self._set_hover(None)
         if self._copy_hover is not None: self._update_copy_hover(None)
+
+    def contextMenuEvent(self, event):
+        if not self._actions or self._locked:
+            return super().contextMenuEvent(event)
+        position = self.cursorForPosition(event.pos()).position()
+        if self.task_messages or self.queued_messages:
+            # A scheduled or queued row does not belong to the preceding prompt.
+            for i, footer in reversed(self._footers):
+                if i in self.queued_messages or i in self.task_messages: continue
+                if position > footer: return super().contextMenuEvent(event)
+                break
+        index = max((i for i, start in self._places.items() if start <= position), default=-1)
+        if index < 0: return super().contextMenuEvent(event)
+        if self._message(index).get("role") == "assistant": index -= 1
+        if index < 0 or self._message(index).get("role") != "user" or not self._message(index).get("content"):
+            return super().contextMenuEvent(event)
+        menu = self.createStandardContextMenu(event.pos())
+        menu.addSeparator()
+        compare = menu.addAction("Compare this prompt…")
+        compare.setEnabled(not self._generation_blocked)
+        if menu.exec(event.globalPos()) == compare: self.message_action.emit("compare", index)
+        menu.deleteLater()
 
     def mousePressEvent(self, event):
         hit = self._part_at(event.position().toPoint()) if (self._footers or self._players) and event.button() == Qt.MouseButton.LeftButton else None
