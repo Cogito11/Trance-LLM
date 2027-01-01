@@ -14,7 +14,7 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal
 
 from . import APP_VERSION
 from .updates import (UNSUPPORTED_REASONS, CheckResult, Cancelled, UpdateError, UpdateInfo, apply_update, check_for_update,
-                      cleanup_after_update, download_update, staging_dir, startup_report)
+                      cleanup_after_update, download_update, staged_path, staging_dir, startup_report)
 from .version import APPIMAGE, DEB, INSTALLER, appimage_path, can_update_in_place, install_kind
 
 
@@ -83,7 +83,8 @@ class UpdateController(QObject):
 
     def check(self):
         if self.busy: return
-        self.result = None; self._set(self.CHECKING, "Checking for updates\u2026")
+        self.result = self.staged = None
+        self._set(self.CHECKING, "Checking for updates\u2026")
         kind = self.kind if self.can_install else ""               # "" = only compare versions, there is nothing this copy can install
         self._start(lambda progress: check_for_update(self.base_url, kind=kind, public_key=self.public_key), self._checked, self._failed)
 
@@ -92,9 +93,12 @@ class UpdateController(QObject):
         if not result.newer: self._set(self.CURRENT, f"You have the latest version ({APP_VERSION}).")
         elif result.update is None: self._set(self.MANUAL, f"Version {result.latest} is available. " + UNSUPPORTED_REASONS.get(self.kind, "This copy cannot install it by itself; download it from the releases page."))
         else:
-            staged = staging_dir(self.state_dir, self.kind) / result.update.name
+            staged = staged_path(result.update, staging_dir(self.state_dir, self.kind))
             self._set(self.AVAILABLE, f"Version {result.latest} is available.")
-            if staged.is_file() and staged.stat().st_size == result.update.size: self.download()     # downloaded earlier: checked again, not fetched again
+            try:
+                if staged.is_file() and staged.stat().st_size == result.update.size: self.download()
+            except OSError:
+                pass  # A removed or inaccessible cache should not prevent a fresh download.
 
     def _failed(self, message: str):
         if not message:                                                 # cancelled: back to where the download can be started again
@@ -110,6 +114,10 @@ class UpdateController(QObject):
                     self._downloaded, self._failed)
 
     def _downloaded(self, path: Path):
+        try: self._staged_stat = path.lstat()
+        except OSError:
+            self._failed("The downloaded update is missing. Download it again.")
+            return
         self.staged = path; self._set(self.READY, f"Version {self.result.latest} is downloaded and ready.")
 
     def _progress(self, done: int, total: int):
@@ -120,12 +128,22 @@ class UpdateController(QObject):
 
     def restart_problem(self) -> str:
         """Why Restart to update cannot work right now (said before the app closes), or an empty string."""
-        if self.state != self.READY or not self.info or not self.staged or not self.staged.is_file(): return "There is no downloaded update to install."
+        if self.state != self.READY or not self.info or not self.staged: return "There is no downloaded update to install."
+        try:
+            stat = self.staged.lstat()
+            if (not os.path.samestat(stat, self._staged_stat) or stat.st_mtime_ns != self._staged_stat.st_mtime_ns
+                    or stat.st_size != self.info.size or stat.st_nlink != 1 or self.staged.is_symlink()):
+                return "The downloaded update changed. Check for updates and download it again."
+        except OSError:
+            return "The downloaded update is missing. Check for updates and download it again."
         if self.kind == DEB and not shutil.which("pkexec"):
             return f"This system has no pkexec to ask for permission. Install the downloaded package yourself: sudo apt install {self.staged}"
         if self.kind == APPIMAGE:
             current = appimage_path()
             if not current or not can_update_in_place(): return UNSUPPORTED_REASONS[APPIMAGE]
+            current = current.resolve()
+            if not os.access(self.staged, os.X_OK):
+                return "The downloaded AppImage cannot be executed. Check file permissions before restarting."
             if os.path.lexists(current.with_name(current.name + ".previous")):
                 return "Move the existing .previous backup before restarting to update."
         return ""

@@ -537,6 +537,32 @@ class SettingsVersionTests(unittest.TestCase):
             page.about_card.github_button.click()
         self.assertEqual(opened.call_args.args[0].toString(), APP_REPO_URL)
 
+    def test_website_and_update_controls_are_in_about(self):
+        page = SettingsPage(); self.addCleanup(dispose, page); page.resize(820, 740); page.show()
+        card = page.about_card
+        self.assertIs(page.update_card, card.update_card)
+        check = card.update_card.check_button
+        point = lambda w: w.mapTo(card, w.rect().topLeft())
+        author = card.values["Developed by"]
+        self.assertGreater(point(check).y(), point(author).y())
+        self.assertEqual(point(check).x(), point(author).x())
+        self.assertLess(point(check).y(), point(card.github_button).y())
+        self.assertEqual(point(card.github_button).y(), point(card.website_button).y())
+        self.assertLess(point(card.github_button).x(), point(card.website_button).x())
+        self.assertEqual(point(card.website_button).y(), point(card.bishop_button).y())
+        self.assertLess(point(card.website_button).x(), point(card.bishop_button).x())
+        for button in (card.github_button, card.website_button, card.bishop_button):
+            self.assertFalse(button.icon().pixmap(16, 16).isNull())
+        with patch("gui.settings.QDesktopServices.openUrl") as opened:
+            card.website_button.click()
+            self.assertEqual(opened.call_args.args[0].toString(), "https://cogito11.github.io/Trance-LLM/")
+            card.bishop_button.click()
+            self.assertEqual(opened.call_args.args[0].toString(), "https://cogito11.github.io/Personal-Portfolio/")
+        for term in ("updates", "install", "website"):
+            page.search.setText(term)
+            self.assertTrue(card.isVisible())
+            self.assertTrue(check.isVisible())
+
     def test_install_kind_is_detected(self):
         from gui import version
         old = os.environ.pop("APPIMAGE", None)

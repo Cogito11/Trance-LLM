@@ -1,6 +1,6 @@
 # Chatting: features and shortcuts
 
-Each saved chat has its own JSON file under `Chats/` in your home folder. The folders on disk match the sidebar. Replies stream in as they are written; **Enter** sends and **Shift+Enter** adds a line. While a reply is being written the circular **Send** arrow changes to a **Stop** square. Click it to cancel. You can keep typing during a reply, but Enter and Send wait until it has finished or been stopped; the box keeps what you typed.
+Each saved chat has its own JSON file under `Chats/` in your home folder. The folders on disk match the sidebar. Replies stream in as they are written; **Enter** sends the message. **Shift+Enter** adds a line. While a reply is being written the circular **Send** arrow changes to a **Stop** square. Click it to cancel. You can keep typing during a reply, but Enter and Send wait until it has finished or been stopped; the box keeps what you typed.
 
 ## Chats and history
 
@@ -8,7 +8,7 @@ Each saved chat has its own JSON file under `Chats/` in your home folder. The fo
 - **The ⋯ menu.** Right-click a saved chat, or use its ⋯ button, for **Show in folder**, **Rename**, **Duplicate**, **Export** and **Delete**. Export opens two choices to its side: **Export as Markdown** and **Export as JSON**. Markdown is for reading or sharing: your name and the model's name as headings, replies as written, reasoning quoted above its reply, and a note under any reply that did not finish. JSON keeps everything the app stores about the chat. Duplicate copies the whole chat as `<title> (copy)` (without an unfinished reply). Deleting the open chat opens a neighbor or a fresh draft. The menu keeps working while a reply is written, except that the chat being written into cannot be deleted until the reply is done.
 - **Folders.** Use the **New folder** icon beside search. Click a folder to open or close it. Its ⋯ menu lets you create a subfolder, rename the folder or delete it. Deleting a folder moves its contents up one level. **Show in folder** opens the saved chat’s location in your file manager.
 - **Reordering.** Drag a chat onto a folder to file it or onto **CHATS** to bring it back to the top level. Drag a folder onto the middle of another folder to nest it, or to its top or bottom edge to reorder it. **Esc** cancels a drag. Clear search to enable dragging.
-- **Other chats while a reply is written.** You can open any other chat. The reply carries on in its own chat, a dot beside that chat in the sidebar shows where it is, and its text lands there whichever chat you are looking at. In other chats you can type, but nothing is sent until the reply has stopped or finished. A reply in a temporary chat keeps the view where it is.
+- **Other chats while a reply is written.** You can open another chat while a reply continues in the original one. A dot marks the original chat in the sidebar. Choose **View chat** in the banner above the message box to return to the reply. In other chats you can type, but nothing is sent until the reply has stopped or finished. A reply in a temporary chat keeps the view where it is.
 - **Scrolling.** The view follows a reply while you are at the end of the chat. Scroll up and it stays where you put it; scroll back to the end and it follows again. The scroll bar can be dragged at any time, even while a reply streams in.
 - **Jumping around.** In a longer chat a column of small ticks runs down the right side, one for each message and reply (yours are the longer ones). Hover a tick to see how that message starts, and click it to jump there. If there are more ticks than fit, scroll the wheel over them.
 - **Links within a reply.** When a reply links to one of its own sections, such as a table of contents, clicking the link scrolls to that section.
@@ -236,7 +236,7 @@ To stay responsive, a long chat shows its latest messages. Scroll to the top (or
 
 ## Layout and shortcuts
 
-Press **Ctrl+/** to list the shortcuts. In **More → Settings → Keyboard**, choose Ctrl+Enter to send if you prefer Enter to add a line.
+Press **Ctrl+/** to list the shortcuts.
 
 - **Ctrl+N** starts a chat and **Ctrl+Shift+N** starts a temporary chat.
 - **Ctrl+M** opens the model picker. Filter by capability, runtime, memory, favorites or recent models. Right-click a row to toggle its star. Hardware and capability estimates can change when a model loads.

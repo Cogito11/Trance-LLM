@@ -102,6 +102,22 @@ class ChatActionsWhileReplyingTests(ReplyingCase):
 
 
 class ViewingOtherChatsTests(ReplyingCase):
+    def test_background_reply_banner_shows_the_chat_title_and_clears_on_return(self):
+        title = "Writing a guide to packaging the app on Linux"
+        w = self.replying([saved_chat(title, 1), saved_chat("Reading", 1)])
+        w._select_chat(1); self.settle()
+        self.assertTrue(w.turn_bar.property("away"))
+        self.assertTrue(w.turn_dot.isVisible())
+        self.assertEqual(w.turn_info.text(), f"Generating in “{title}”")
+        self.assertEqual(w.turn_bar.width(), w.composer_panel.width())
+        self.assertTrue(w.view_reply.isVisible())
+        w.view_reply.click(); self.settle()
+        self.assertIs(w.current_chat, w.reply_chat)
+        self.assertFalse(w.turn_bar.property("away"))
+        self.assertFalse(w.turn_dot.isVisible())
+        self.assertFalse(w.view_reply.isVisible())
+        self.assertEqual(w.turn_info.objectName(), "muted")
+
     def test_another_chat_can_be_opened_while_the_reply_carries_on_in_its_own_chat(self):
         w = self.replying([saved_chat("Writing", 1), saved_chat("Reading", 2)])
         writing, reading = w.chats; w._delta("first words ")

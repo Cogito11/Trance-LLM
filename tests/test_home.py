@@ -29,6 +29,16 @@ class HomeTests(unittest.TestCase):
         settings = QSettings(str(self.base / "launch.ini"), QSettings.Format.IniFormat)
         self.enterContext(patch("PySide6.QtCore.QSettings", return_value=settings, Status=QSettings.Status))
 
+    def test_explicit_project_survives_an_update_restart(self):
+        from gui.updates import launch_environment
+        self.root.mkdir(parents=True)
+        with patch.dict(os.environ, TRANCE_PROJECT_DIR=str(self.base)), \
+                patch.object(sys, "argv", ["trance", "--project", str(self.root)]), \
+                patch("gui.app.main", side_effect=lambda **kwargs: launch_environment()) as run:
+            env = bootstrap.main()
+            self.assertTrue(run.call_args.kwargs["home_override"])
+            self.assertEqual(env["TRANCE_PROJECT_DIR"], str(self.root))
+
     def test_cancel_and_reopen(self):
         dialog = HomeDialog(self.root)
         dialog.reject()

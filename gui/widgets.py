@@ -547,7 +547,7 @@ class ReflowGrid(QGridLayout):
 
 
 class ReflowRow(QWidget):
-    """A row of buttons with one group at each end. When the row is too narrow for both groups, they stack.
+    """Two groups of buttons that stack when the row is too narrow. Set align_left to keep both groups together.
 
     The first group stays at the left, the second moves to a line of its own at the right. Left as one row, a page's
     buttons would set how narrow the whole window can get. The row flips to stacked as soon as the two groups no longer
@@ -555,9 +555,10 @@ class ReflowRow(QWidget):
     """
     HYSTERESIS = 24
 
-    def __init__(self, start, end, parent=None, *, spacing: int = 16, allow_elision=False):
+    def __init__(self, start, end, parent=None, *, spacing: int = 16, allow_elision=False, align_left=False):
         super().__init__(parent)
         self._allow_elision = allow_elision
+        self._align_left = align_left
         self.start, self.end, self._stacked = QHBoxLayout(), QHBoxLayout(), False
         self.start.setSpacing(spacing); self.end.setSpacing(spacing)
         for widget in start: self.start.addWidget(widget)
@@ -569,8 +570,9 @@ class ReflowRow(QWidget):
     def _place(self):
         for layout in (self.start, self.end): self.grid.removeItem(layout)
         self.grid.addLayout(self.start, 0, 0, Qt.AlignmentFlag.AlignLeft)
-        if self._stacked: self.grid.addLayout(self.end, 1, 0, 1, 3, Qt.AlignmentFlag.AlignRight)
-        else: self.grid.addLayout(self.end, 0, 2, Qt.AlignmentFlag.AlignRight)
+        alignment = Qt.AlignmentFlag.AlignLeft if self._align_left else Qt.AlignmentFlag.AlignRight
+        if self._stacked: self.grid.addLayout(self.end, 1, 0, 1, 3, alignment)
+        else: self.grid.addLayout(self.end, 0, 1 if self._align_left else 2, alignment)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

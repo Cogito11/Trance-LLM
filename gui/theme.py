@@ -211,6 +211,13 @@ QPushButton#readingSkip {{ background: {raised}; border: 1px solid {border_stron
 QPushButton#readingSkip:focus {{ border-color: {border_hover}; }}
 QPushButton#readingSkip:hover {{ background: {accent_wash}; border-color: {accent}; color: {accent}; }}
 QPushButton#readingSkip:pressed {{ background: {accent}; border-color: {accent}; color: {on_accent}; }}
+QFrame#turnBar {{ background: transparent; border: none; }}
+QFrame#turnBar[away="true"] {{ background: {surface}; border: 1px solid {border_hover}; border-radius: 12px; }}
+QWidget#turnDot {{ background: {accent}; border-radius: 4px; }}
+QLabel#turnInfo {{ color: {text}; font-size: 14px; font-weight: 600; }}
+QPushButton#viewReply {{ background: {accent_wash}; color: {accent}; border: 1px solid {accent}; font-weight: 600; padding: 7px 12px; border-radius: 8px; }}
+QPushButton#viewReply:hover, QPushButton#viewReply:focus {{ background: {accent}; color: {on_accent}; }}
+QPushButton#viewReply:pressed {{ background: {accent_hi}; color: {on_accent}; }}
 QFrame#composerPanel {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
 QWidget#responseControls {{ background: transparent; }}
 QPlainTextEdit#messageInput {{ background: transparent; border: none; padding: 4px; }}
@@ -301,7 +308,7 @@ QLabel#welcomeTitle {{ font-size: 40px; font-weight: 700; }}
 QLabel#welcomeText {{ color: {text_muted}; font-size: 14px; }}
 QLabel#welcomeHint {{ color: {accent}; font-size: 12px; font-weight: 600; }}
 QPushButton#chip {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 10px; padding: 12px 14px; text-align: left; color: {text_subtle}; }}
-QPushButton#chip:hover {{ border-color: {accent}; color: {text}; background: {accent_wash}; }}
+QPushButton#chip:hover, QPushButton#chip:focus {{ border-color: {accent}; color: {text}; background: {accent_wash}; }}
 QPushButton#themeCard {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; text-align: left; padding: 0; }}
 QPushButton#themeCard:hover {{ border-color: {border_hover}; background: {surface}; }}
 QPushButton#questionChoice {{ background: {control}; border: 1px solid {border}; padding: 0; }}

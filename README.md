@@ -67,11 +67,11 @@ Training survives closing the window: each training job is owned by a detached s
 
 ### Updating
 
-**Settings > Updates** shows **Check for updates**, **Download update** and **Restart to update** as needed. Nothing is checked until you press the first button, and nothing is installed until you press the last. A check fetches a small manifest from the rolling release. The app offers an update when the published version is higher than your installed version.
+**Settings > About > Updates** shows **Check for updates**, **Download update** and **Restart to update** as needed. Nothing is checked until you press the first button, and nothing is installed until you press the last. A check fetches a small manifest from the rolling release. The app offers an update when the published version is higher than your installed version.
 
 - **Windows installer:** the app closes, the installer runs quietly over the existing copy and the app opens again.
 - **.deb:** the app closes, your desktop asks for your password (`pkexec apt-get install`) and the app opens again. If your system has no `pkexec`, the card shows the `sudo apt install` command to run yourself.
-- **AppImage:** the new AppImage is downloaded beside the old one, the old one is kept as `<name>.previous` until the new version has run for a while, and the app opens the new file.
+- **AppImage:** the new AppImage replaces the original file at the same path, so existing shortcuts keep working. The filename stays the same even if it contains an older version number. Check **About** for the running version. The updater keeps the old file as `<name>.previous` until the new version has run for 30 seconds.
 - **Portable zip or running from source:** the card says a newer version exists and opens the releases page.
 
 Finish training, downloads and replies before choosing Restart to update. The app checks the package size and SHA-256 against the release manifest after download and again before installation. Interrupted transfers can resume. Manifest signature verification is enabled only in builds with an `UPDATE_PUBLIC_KEY` in [gui/__init__.py](gui/__init__.py). This source tree leaves that key empty.
@@ -150,7 +150,7 @@ Commands run directly in the working folder with your permissions, using Bash on
 
 **Runtimes.** GGUF models need `llama-server`. *Runtimes* lists the built-in Trance engine and every llama.cpp build this system can download, each with a version tag (the installed build, or the one a download would fetch). **Check for updates** asks GitHub for the newest numbered llama.cpp release (v1.1.1 and so on), and Download and Update install that build; a checkbox opts in to the newest development builds instead. Every file is checked against the SHA-256 GitHub lists for it before it is unpacked, and if GitHub cannot be reached the app installs the build it was tested with, whose hashes are built in. A model picked before any runtime is installed offers the download on the spot.
 
-**Settings.** The *About* block at the top shows the version, how this copy was installed (installer, .deb, AppImage, portable app or source), the system and a link to the project. Below it, the **Updates** card, then six themes (Teal, Indigo, Amber, Black, White and System default), applied immediately and saved, and the default model to load at launch, chosen in the same searchable model picker the message box uses. Teal is the default. System default is Black or White to match the system's dark or light setting, and follows it while the app is open. Palettes live in `gui/theme.py`; add one to `PALETTES` and its card appears.
+**Settings.** The *About* block at the top shows the version, how this copy was installed (installer, .deb, AppImage, portable app or source), the system, the developer and the **Updates** row. The **GitHub**, **Website** and **Bishop Development** buttons open the repository, project website and developer portfolio. Below **About** are six themes (Teal, Indigo, Amber, Black, White and System default), applied immediately and saved, and the default model to load at launch, chosen in the same searchable model picker the message box uses. Teal is the default. System default is Black or White to match the system's dark or light setting, and follows it while the app is open. Palettes live in `gui/theme.py`; add one to `PALETTES` and its card appears.
 
 **Documentation** bundles offline articles on tokens, attention, training, the engine and the app itself; see [Learning more](#learning-more).
 

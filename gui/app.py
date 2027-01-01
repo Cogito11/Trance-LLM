@@ -20,7 +20,7 @@ from .chat_history import ChatHistory
 from .chat_search import ChatSearch
 from .chat_sidebar import ChatSidebarMixin
 from .comparisons import ComparisonMixin
-from .chat_controls import ChatControls, FindBar
+from .chat_controls import ChatControls, FindBar, SuggestionRow
 from .chat_actions import ChatActionsMixin
 from .home_ui import HomeOverlay
 from .home import partial_downloads, relocate_preferences
@@ -161,6 +161,7 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self.preferences = self._read_state(self.state_dir / "settings.json", {})
         if not isinstance(self.preferences, dict): self.preferences = {}
         self.preferences.pop("live_tool_previews", None)
+        self.preferences.pop("ctrl_enter", None)
         for key in ("default_tools", "hidden_tools"):
             tools = self.preferences.get(key)
             if isinstance(tools, list): self.preferences[key] = agent_tools.migrated_keys(tools)
@@ -429,10 +430,10 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self.chat_actions = QHBoxLayout(); self.chat_actions.setSpacing(10); self.chat_actions.setContentsMargins(0,0,0,0)
         self.chat_actions.addWidget(self.save_chat_button); self.chat_actions.addWidget(self.chat_menu_button); self.chat_actions.addWidget(self.settings_toggle)
         header.addLayout(self.chat_actions); box.addLayout(header)
-        def center_column(widget, stretch=0):
+        def center_column(widget, stretch=0, layout=box):
             row = QHBoxLayout()
             row.addWidget(widget)
-            box.addLayout(row, stretch)
+            layout.addLayout(row, stretch)
 
         self.chat_content = QStackedWidget()
         page.transcript = self.transcript = Transcript(actions=True); self.chat_content.addWidget(self.transcript)
@@ -458,8 +459,7 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self.welcome_title = label("Welcome","welcomeTitle"); self.welcome_title.setAlignment(Qt.AlignmentFlag.AlignCenter); self.welcome_title.setWordWrap(True)
         self.welcome_hint = label("Choose a model below to get started.","welcomeHint"); self.welcome_hint.setAlignment(Qt.AlignmentFlag.AlignCenter); self.welcome_hint.setWordWrap(True)
         outer.addStretch(5); outer.addWidget(self.welcome_title); outer.addWidget(self.welcome_hint); outer.addStretch(6)
-        self._greeting, self._welcome_active, self._shown_suggestions = "", False, 0
-        self._suggestions, self._suggestion_offset = list(SUGGESTIONS), 0
+        self._greeting, self._welcome_active = "", False
         self.chat_content.addWidget(welcome); center_column(self.chat_content, 1)
         self.composer_panel = QFrame(); self.composer_panel.setObjectName("composerPanel")
         panel = QVBoxLayout(self.composer_panel); panel.setContentsMargins(12,10,12,10); panel.setSpacing(6)
@@ -526,22 +526,30 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         footer.start.setSpacing(5)
         footer.setObjectName("responseControls")
         panel.addWidget(footer)
-        self.suggestion_row = QWidget(); self.suggestion_row.setObjectName("sidebarPanel"); self.suggestion_row.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        row = QHBoxLayout(self.suggestion_row); row.setContentsMargins(0,0,0,0); row.setSpacing(8)
+        # The gap below the buttons belongs to their viewport so they slide flush to the next row.
+        footer_stack = QVBoxLayout()
+        footer_stack.setSpacing(0)
+        box.addLayout(footer_stack)
+        self.suggestion_row = SuggestionRow(box.spacing())
+        self.suggestion_row.picked.connect(self._use_starter)
         self.suggestion_row.setMaximumWidth(column_width)
+        self.suggestion_row.hide()
+        center_column(self.suggestion_row, layout=footer_stack)
+        controls = QVBoxLayout()
+        controls.setSpacing(box.spacing())
+        footer_stack.addLayout(controls)
         self.composer_panel.setMaximumWidth(column_width)
-        center_column(self.suggestion_row)
         if not self.home_overlay:
             self._build_turn_controls()
             self.turn_bar.setMaximumWidth(column_width)
-            center_column(self.turn_bar)
+            center_column(self.turn_bar, layout=controls)
             self.question_prompt = QuestionPrompt()
             self.question_prompt.setMaximumWidth(column_width)
             self.question_prompt.answered.connect(self.flow.answer)
-            center_column(self.question_prompt)
-        center_column(self.composer_panel)
+            center_column(self.question_prompt, layout=controls)
+        center_column(self.composer_panel, layout=controls)
         if self.home_overlay: return
-        self.suggestion_timer = QTimer(self); self.suggestion_timer.setInterval(8000); self.suggestion_timer.timeout.connect(self._rotate_suggestions); self.suggestion_timer.start()
+        self.suggestion_timer = QTimer(self); self.suggestion_timer.setInterval(8000); self.suggestion_timer.timeout.connect(self._rotate_suggestions)
 
     def _build_modals(self):
         self.model_picker = ModelPicker(self); self.model_picker.setGeometry(self.rect())
@@ -711,9 +719,12 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
             self.statusBar().showMessage("The window is too narrow for the generation settings. Make it wider to show them.", 4000); return
         self.preferences[PANES[side]] = not self.preferences.get(PANES[side])
         self._save_preferences()
+        self._apply_panes(animate=self._motion_allowed())
+
+    def _motion_allowed(self):
         hints = QGuiApplication.styleHints()
         reduced = hasattr(hints, "accessibility") and hints.accessibility().motionPreference() == Qt.MotionPreference.ReducedMotion
-        self._apply_panes(animate=self.isVisible() and not reduced)
+        return self.isVisible() and not reduced
 
     def _update_chat_actions(self):
         """The ⋯ menu and Save Chat only make sense once a chat has messages; Save Chat only for temporary chats."""
@@ -784,6 +795,7 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self.search_icon.setIcon(sidebar_icon("search"))
         if "my_models_page" in vars(self): self.my_models_page.search_icon.setIcon(sidebar_icon("search"))
         self.send_button.restyle()
+        if "settings_page" in vars(self): self.settings_page.about_card.refresh_icons()
         if "chart" in vars(self):
             self.chart_legend.setText(self._legend_html())
             self.chart.update()
@@ -911,7 +923,8 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self._welcome_active = index == 2
         if entering: self._enter_welcome()
         self.suggestion_row.setVisible(self._welcome_active)
-        if entering: self._fill_suggestions()
+        if entering: self.suggestion_timer.start()
+        elif not self._welcome_active: self.suggestion_timer.stop()
         self._update_welcome()
 
     def _update_welcome(self):
@@ -928,29 +941,11 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
     def _enter_welcome(self):
         choices = [g for g in GREETINGS if g != self._greeting]
         self._greeting = random.choice(choices); self.welcome_title.setText(self._greeting)
-        self._suggestions, self._suggestion_offset = random.sample(SUGGESTIONS, len(SUGGESTIONS)), 0
-
-    def _fill_suggestions(self):
-        """One row of prompt chips, as many as fit the width, starting at the current rotation offset."""
-        row = self.suggestion_row.layout()
-        while row.count():
-            item = row.takeAt(0)
-            if item.widget() is not None: item.widget().setParent(None)   # gone immediately, not just scheduled
-        width = self.suggestion_row.width() or 620; metrics = self.fontMetrics(); used, shown = 0, 0
-        row.addStretch(1)
-        for n in range(len(self._suggestions)):
-            text = self._suggestions[(self._suggestion_offset + n) % len(self._suggestions)]
-            chip_width = metrics.horizontalAdvance(text) + 44
-            if shown >= 4 or (shown and used + chip_width + 8 > width): break
-            chip = button(text, lambda checked=False, p=text: self._use_starter(p)); chip.setObjectName("chip")
-            chip.setCursor(Qt.CursorShape.PointingHandCursor); row.addWidget(chip); used += chip_width + 8; shown += 1
-        row.addStretch(1); self._shown_suggestions = shown
+        self.suggestion_row.reset(random.sample(SUGGESTIONS, len(SUGGESTIONS)))
 
     def _rotate_suggestions(self):
-        if (self._welcome_active and self.isVisible() and not self.composer.toPlainText() and not self.suggestion_row.underMouse()
-                and self._shown_suggestions):
-            self._suggestion_offset = (self._suggestion_offset + self._shown_suggestions) % len(self._suggestions)
-            self._fill_suggestions()
+        if self._welcome_active and not self.composer.toPlainText() and not self.composer.live_dictation:
+            self.suggestion_row.advance(animate=self._motion_allowed())
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -958,7 +953,6 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
             self._fit_panes()
         for overlay in self.findChildren(ModalOverlay, options=Qt.FindChildOption.FindDirectChildrenOnly):
             overlay.setGeometry(self.rect())
-        if hasattr(self, "suggestion_row") and self._welcome_active: self._fill_suggestions()
 
     def _use_starter(self, prompt):
         if self.composer.live_dictation: return
@@ -996,7 +990,6 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         enabled = not busy and not self.training_active
         generating = busy and self.operation=="chat"
         self.send_button.set_mode("stop" if generating else "send")      # one button: Stop while a reply is written, Send otherwise
-        self._refresh_send_hint()
         self.send_button.setEnabled(generating or enabled)
         if not busy and self.operation != "chat" and self.reply_chat is not None:
             self.reply_chat = None

@@ -333,17 +333,17 @@ class ApplyTests(ReleaseFiles):
     def test_the_appimage_swap_keeps_the_old_file_as_previous(self):
         current = self.folder / "TranceLLM-0.0.1-x86_64.AppImage"; current.write_bytes(b"old")
         staged = self.folder / NAMES["appimage"]; staged.write_bytes(b"new")
-        self.assertEqual(updates.swap_appimage(current, staged), staged)
-        self.assertFalse(current.exists()); self.assertEqual((self.folder / (current.name + ".previous")).read_bytes(), b"old"); self.assertEqual(staged.read_bytes(), b"new")
+        self.assertEqual(updates.swap_appimage(current, staged), current)
+        self.assertFalse(staged.exists()); self.assertEqual((self.folder / (current.name + ".previous")).read_bytes(), b"old"); self.assertEqual(current.read_bytes(), b"new")
         with self.assertRaises(updates.UpdateError): updates.swap_appimage(staged, self.folder / "elsewhere" / "x.AppImage")
 
     def apply_appimage(self, args=("--flag",), fail_swap=False):
         current = self.folder / "TranceLLM-0.0.1-x86_64.AppImage"; current.write_bytes(b"old")
-        staged = self.folder / NAMES["appimage"]; staged.write_bytes(self.files[staged.name])
+        staged = updates.staged_path(self.info(), self.folder); staged.write_bytes(self.files[self.info().name])
         state = self.folder / "state"
         real_replace = os.replace
         def replace(a, b):
-            if fail_swap and a == current: raise PermissionError("read-only")
+            if fail_swap and a == staged: raise PermissionError("read-only")
             real_replace(a, b)
         with patch.dict(os.environ, {"APPIMAGE": str(current), "LD_LIBRARY_PATH": "/x", "_PYI_APPLICATION_HOME_DIR": "/y"}), \
                 patch("gui.updates._spawn_linux") as spawn, patch("gui.updates.os.replace", replace):
@@ -353,8 +353,10 @@ class ApplyTests(ReleaseFiles):
     def test_restart_swaps_the_file_and_starts_the_new_one_after_the_app_exits(self):
         current, staged, state, spawn = self.apply_appimage()
         pid, mode, payload, log, command, env = spawn.call_args.args
-        self.assertEqual((pid, mode, payload, command), (4242, "launch", "", [str(staged), "--flag"]))
+        self.assertEqual((pid, mode, payload, command), (4242, "launch", "", [str(current), "--flag"]))
         self.assertTrue((self.folder / (current.name + ".previous")).exists())
+        self.assertEqual(current.read_bytes(), self.files[self.info().name])
+        self.assertFalse(staged.exists())
         self.assertNotIn("APPIMAGE", env); self.assertNotIn("_PYI_APPLICATION_HOME_DIR", env); self.assertEqual(env["PYINSTALLER_RESET_ENVIRONMENT"], "1")
         self.assertEqual(json.loads((state / updates.PENDING_NAME).read_text())["version"], BIG)
 
@@ -362,6 +364,17 @@ class ApplyTests(ReleaseFiles):
         current, staged, state, spawn = self.apply_appimage(fail_swap=True)
         self.assertEqual(spawn.call_args.args[4][0], str(current)); self.assertTrue(current.exists())
         self.assertIn("Could not replace", (state / updates.LOG_NAME).read_text())
+        self.assertEqual(current.read_bytes(), b"old")
+        self.assertTrue(staged.exists())
+        self.assertFalse(current.with_name(current.name + ".previous").exists())
+
+    def test_failed_swap_on_a_drive_without_hard_links_restores_the_original(self):
+        with patch("gui.updates.os.link", side_effect=OSError("unsupported")):
+            current, staged, state, spawn = self.apply_appimage(fail_swap=True)
+        self.assertEqual(current.read_bytes(), b"old")
+        self.assertTrue(staged.exists())
+        self.assertEqual(spawn.call_args.args[4][0], str(current))
+
 
     def test_the_deb_is_installed_through_pkexec_apt_after_exit(self):
         staged = self.folder / NAMES["deb"]; staged.write_bytes(self.files[staged.name])
@@ -376,6 +389,7 @@ class ApplyTests(ReleaseFiles):
         command = updates.windows_helper_command(Path(r"C:\Users\Ann O'Neil\setup.exe"), 99, Path(r"C:\Users\Ann\update.log"))
         script = command[-1]
         self.assertEqual(command[0], "powershell.exe"); self.assertIn("Wait-Process -Id 99", script)
+        self.assertLess(script.index("if (Get-Process -Id 99)"), script.index("Start-Process"))
         self.assertIn("'C:\\Users\\Ann O''Neil\\setup.exe'", script)                       # a quote in the path cannot end the string early
         for flag in ("/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1"): self.assertIn(f"'{flag}'", script)
         self.assertIn("-Wait", script); self.assertIn("/LOG=\"C:\\Users\\Ann\\update.log\"", script)
@@ -393,8 +407,8 @@ class ApplyTests(ReleaseFiles):
         (state / updates.PENDING_NAME).write_text("garbage"); self.assertIsNone(updates.startup_report(state))
 
     def test_cleanup_only_removes_the_recorded_backup(self):
-        old, current, state, _ = self.apply_appimage()
-        previous = old.with_name(old.name + ".previous")
+        current, _, state, _ = self.apply_appimage()
+        previous = current.with_name(current.name + ".previous")
         unrelated = self.folder / "Other.AppImage.previous"
         unrelated.write_bytes(b"keep")
         (state / "updates").mkdir()
@@ -402,7 +416,9 @@ class ApplyTests(ReleaseFiles):
         newer.write_bytes(b"keep")
         with patch.dict(os.environ, {"APPIMAGE": str(current)}), patch("gui.updates.is_newer", return_value=False):
             receipt = updates.startup_report(state).receipt
+            self.assertEqual(updates.startup_report(state).receipt, receipt, "early exit must not orphan the backup")
             updates.cleanup_after_update(state, "appimage", receipt)
+            self.assertIsNone(updates.startup_report(state))
             self.assertFalse(previous.exists())
             previous.write_bytes(b"replacement")
             updates.cleanup_after_update(state, "appimage", receipt)
@@ -414,8 +430,8 @@ class ApplyTests(ReleaseFiles):
     def test_failed_launch_restores_appimage_and_clears_pending(self):
         current = self.folder / "Old.AppImage"
         current.write_bytes(b"old")
-        staged = self.folder / NAMES["appimage"]
-        staged.write_bytes(self.files[staged.name])
+        staged = updates.staged_path(self.info(), self.folder)
+        staged.write_bytes(self.files[self.info().name])
         with patch.dict(os.environ, {"APPIMAGE": str(current)}), patch("gui.updates._spawn_linux", side_effect=OSError("busy")):
             with self.assertRaises(OSError):
                 updates.apply_update(self.info(), staged, self.folder, kind="appimage")
@@ -536,6 +552,32 @@ class ControllerTests(ReleaseCase):
         with patch("gui.update_controller.QTimer.singleShot") as later: c = self.controller()
         self.assertTrue(c.notice.ok); later.assert_called_once()                                 # leftovers are cleaned up after it has run a while
 
+    def test_appimage_download_does_not_replace_the_running_file_until_restart(self):
+        current = self.folder / NAMES["appimage"]
+        current.write_bytes(b"running")
+        with patch.dict(os.environ, {"APPIMAGE": str(current)}):
+            c = self.controller("appimage")
+            c.check(); self.assertTrue(wait_for(lambda: c.state == "available"))
+            c.download(); self.assertTrue(wait_for(lambda: c.state == "ready"))
+            self.assertEqual(current.read_bytes(), b"running")
+            self.assertNotEqual(c.staged, current)
+            self.assertEqual(c.restart_problem(), "")
+            c.check(); self.assertTrue(wait_for(lambda: c.state == "ready"))
+            with patch("gui.updates._spawn_linux") as spawn:
+                c.apply()
+            self.assertEqual(spawn.call_args.args[4], [str(current)])
+            self.assertEqual(current.read_bytes(), self.files[current.name])
+            self.assertEqual(current.with_name(current.name + ".previous").read_bytes(), b"running")
+
+    def test_changed_download_is_reported_before_closing(self):
+        c = self.controller()
+        c.check(); self.assertTrue(wait_for(lambda: c.state == "available"))
+        c.download(); self.assertTrue(wait_for(lambda: c.state == "ready"))
+        c.staged.write_bytes(b"changed")
+        self.assertIn("changed", c.restart_problem())
+        c.staged.unlink()
+        self.assertIn("missing", c.restart_problem())
+
     def test_an_appimage_needs_a_writable_folder(self):
         image = self.folder / "TranceLLM.AppImage"; image.write_bytes(b"x")
         with patch.dict(os.environ, {"APPIMAGE": str(image)}):
@@ -552,7 +594,8 @@ class UpdateCardTests(ReleaseCase):
     def shown(self, *buttons): return {b for b in ("check", "download", "cancel", "restart", "releases") if getattr(self.card, f"{b}_button").isVisibleTo(self.card)} == set(buttons)
 
     def test_it_walks_through_check_download_restart(self):
-        self.assertTrue(self.shown("check")); self.assertIn("Nothing is checked until you press", self.card.status.text())
+        self.assertTrue(self.shown("check")); self.assertFalse(self.card.status.isVisible())
+        self.assertIn("Nothing is checked until you press", self.card.check_button.toolTip())
         self.card.check_button.click(); self.assertFalse(self.card.check_button.isEnabled()); self.assertIn("Checking", self.card.check_button.text())
         self.assertTrue(wait_for(lambda: self.c.state == "available"))
         self.assertTrue(self.shown("check", "download")); self.assertIn(BIG, self.card.status.text()); self.assertIn("MB", self.card.download_button.text())
@@ -561,6 +604,13 @@ class UpdateCardTests(ReleaseCase):
         self.assertTrue(wait_for(lambda: self.c.state == "ready"))
         self.assertTrue(self.shown("check", "restart")); self.assertIn("installer", self.card.detail.text()); self.assertFalse(self.card.progress.isVisibleTo(self.card))
         seen = []; self.card.restart_requested.connect(lambda: seen.append(1)); self.card.restart_button.click(); self.assertEqual(seen, [1])
+
+    def test_large_download_progress_and_clearing_a_previous_notice(self):
+        self.card.show_notice("Wait for training.")
+        self.c.total, self.c.done = 4 << 30, 3 << 30
+        self.c._set("downloading", "Downloading")
+        self.assertEqual(self.card.progress.value(), self.card.progress.maximum() * 3 // 4)
+        self.assertFalse(self.card.detail.isVisible())
 
     def test_a_notice_explains_a_refused_restart(self):
         self.card.show_notice("A training run is in progress."); self.assertEqual(self.card.detail.text(), "A training run is in progress."); self.assertTrue(self.card.detail.isVisibleTo(self.card))

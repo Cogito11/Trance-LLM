@@ -66,12 +66,6 @@ class SecondaryPagesMixin:
 
     def _build_settings_page(self):
         self.settings_page = SettingsPage(self._theme_name)
-        self.settings_page.ctrl_enter.setChecked(self.composer.ctrl_enter)
-        def change_send_key(on):
-            self.preferences["ctrl_enter"] = self.composer.ctrl_enter = on
-            self._save_preferences()
-            self._refresh_send_hint()
-        self.settings_page.ctrl_enter.toggled.connect(change_send_key)
         storage_card = self.settings_page.storage_card
         storage_card.set_search_paths(self.preferences.get("model_folders", []))
         storage_card.paths_changed.connect(self._set_model_folders)

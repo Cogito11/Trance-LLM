@@ -190,7 +190,6 @@ class AttachmentStrip(QWidget):
 
 class Composer(QPlainTextEdit):
     submitted = Signal()
-    ctrl_enter = False
     files_added = Signal(list)             # what was pasted or dropped into the box to attach: file paths (str) and QImages
 
     def __init__(self, parent=None, *, auto_size=False):
@@ -289,9 +288,6 @@ class Composer(QPlainTextEdit):
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            if self.ctrl_enter and not event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-                super().keyPressEvent(event)
-                return
             self.submitted.emit()
             event.accept()
         else:

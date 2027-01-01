@@ -1,6 +1,8 @@
 """Line icons and icon buttons shared by the desktop controls."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QPushButton
@@ -96,6 +98,19 @@ def draw_line_icon(painter: QPainter, kind: str, center: QPointF, color, size: f
     painter.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     painter.drawPath(line_icon(kind))
     painter.restore()
+
+
+def link_icon(name: str) -> QIcon:
+    """Tint the About links' SVG silhouettes to match the current button text."""
+    path = Path(__file__).parent / "assets" / f"{name}.svg"
+    pixmap = QIcon(str(path)).pixmap(32, 32)
+    if pixmap.isNull(): return QIcon()
+    painter = QPainter(pixmap)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(pixmap.rect(), QColor(C["text"]))
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    return QIcon(pixmap)
 
 
 def sidebar_icon(kind):

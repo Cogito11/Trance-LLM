@@ -449,12 +449,70 @@ class ChatNavigationTests(unittest.TestCase):
         w.composer.clear()
         with patch.object(type(w.suggestion_row),"underMouse",return_value=False):
             w._rotate_suggestions()
+        w.suggestion_row.slide.setCurrentTime(w.suggestion_row.slide.duration())
         after=[c.text() for c in w.suggestion_row.findChildren(QPushButton)]
         self.assertNotEqual(before,after)
         w._use_starter("typing something")
         with patch.object(type(w.suggestion_row),"underMouse",return_value=False):
             w._rotate_suggestions()                                    # no rotation while the user is typing
+        self.assertEqual(w.suggestion_row.slide.state(),w.suggestion_row.slide.State.Stopped)
         self.assertEqual(after,[c.text() for c in w.suggestion_row.findChildren(QPushButton)])
+
+    def test_suggestions_slide_at_the_composer_edge_and_keep_their_click_targets(self):
+        w=self.window; row=w.suggestion_row; chip=row.chips[0]
+        w.composer.setFocus(); QTest.qWait(20)
+        panel=w.composer_panel.geometry()
+        self.assertEqual(row.geometry().bottom()+1,panel.top())
+        previous=chip.text()
+        with patch.object(type(row),"underMouse",return_value=False), patch.object(w,"_motion_allowed",return_value=True):
+            w._rotate_suggestions()
+            row.slide.setCurrentTime(110)
+            self.assertGreater(chip.y(),0)
+            self.assertEqual(chip.text(),previous)
+            row.slide.setCurrentTime(168)
+            self.assertEqual(chip.y(),row.height())
+            self.assertNotEqual(chip.text(),previous)
+            row.slide.setCurrentTime(300)
+            self.assertTrue(0 < chip.y() < row.height())
+            row.slide.setCurrentTime(row.slide.duration())
+        self.assertEqual(chip.y(),0)
+        self.assertEqual(w.composer_panel.geometry(),panel)
+        QTest.mouseClick(chip,Qt.MouseButton.LeftButton)
+        self.assertEqual(w.composer.toPlainText(),chip.text())
+
+    def test_suggestions_pause_for_selection_and_skip_the_slide_for_reduced_motion(self):
+        w=self.window; row=w.suggestion_row; chip=row.chips[0]
+        w.activateWindow(); QTest.qWait(20)
+        previous=chip.text()
+        with patch.object(type(row),"underMouse",return_value=True):
+            w._rotate_suggestions()
+            self.assertEqual(row.slide.state(),row.slide.State.Stopped)
+            self.assertEqual(chip.text(),previous)
+        with patch.object(type(row),"underMouse",return_value=False), patch("gui.app.QGuiApplication") as app:
+            hints=app.styleHints.return_value
+            hints.accessibility.return_value.motionPreference.return_value=Qt.MotionPreference.ReducedMotion
+            chip.setFocus()
+            w._rotate_suggestions()
+            self.assertEqual(chip.text(),previous)
+            w.composer.setFocus()
+            w._rotate_suggestions()
+            self.assertNotEqual(chip.text(),previous)
+            self.assertEqual(row.slide.state(),row.slide.State.Stopped)
+
+    def test_leaving_welcome_mid_slide_cancels_the_animation_and_timer(self):
+        w=self.window; row=w.suggestion_row
+        w.composer.setFocus()
+        with patch.object(type(row),"underMouse",return_value=False):
+            row.advance(animate=True)
+            row.slide.setCurrentTime(100)
+            self.assertGreater(row.chips[0].y(),0)
+            w._new_chat(temporary=True)
+            self.assertFalse(w.suggestion_timer.isActive())
+            self.assertEqual(row.slide.state(),row.slide.State.Stopped)
+            w._new_chat()
+            self.assertTrue(w.suggestion_timer.isActive())
+            self.assertEqual(row.chips[0].y(),0)
+            self.assertFalse(row.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
 
     def test_train_summary_card_reports_the_config_and_hides_json_by_default(self):
         w=self.window;w._open_section(1)

@@ -8,16 +8,17 @@ from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPainterPat
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
                                QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
-from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_NAME, APP_REPO_URL, APP_VERSION
+from . import APP_DEVELOPER, APP_DEVELOPER_HANDLE, APP_DEVELOPER_URL, APP_NAME, APP_REPO_URL, APP_VERSION, APP_WEBSITE_URL
 from .theme import COLORS as C, DEFAULT_PALETTE, PALETTES, SYSTEM, THEMES, THEME_INFO
 from .update_card import UpdateCard
+from .icons import link_icon
 from .home_ui import StorageCard
 from . import storage, terminal, tool_session
 from .speech_ui import SpeechCard
 from .shared_context import OPTIONS, GroupActions
 from .tool_panel import APPROVAL, GROUPS
 from .version import install_format, system_description
-from .widgets import CollapsibleSection, NoWheelSpinBox, NoWheelComboBox, style_combo_popup, DropdownButton, ShrinkableLabel, discard
+from .widgets import ReflowRow, CollapsibleSection, NoWheelSpinBox, NoWheelComboBox, style_combo_popup, DropdownButton, ShrinkableLabel, discard
 
 
 class ThemePreview(QWidget):
@@ -493,8 +494,7 @@ class DefaultModelCard(QFrame):
 
 
 class AboutCard(QFrame):
-    """The About block at the top of Settings: the app's name, then one labelled row each for the version, how it was
-    packaged, the system it runs on and who made it, and a link to the project at the bottom."""
+    """Build information, update controls and project links."""
     ICON = Path(__file__).parent / "assets" / "trance.svg"
 
     def __init__(self, parent=None):
@@ -508,18 +508,41 @@ class AboutCard(QFrame):
         self.values = {}
         for title, value in (("Version", APP_VERSION), ("Format", install_format()), ("System", system_description()),
                              ("Developed by", f"{APP_DEVELOPER} ({APP_DEVELOPER_HANDLE})")):
-            box.addWidget(self._rule())
-            row = QHBoxLayout(); row.setContentsMargins(0, 10, 0, 10); row.setSpacing(8)
-            caption = QLabel(title); caption.setObjectName("aboutLabel"); caption.setFixedWidth(130)
             text = QLabel(value); text.setObjectName("aboutValue"); text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            row.addWidget(caption); row.addWidget(text, 1); box.addLayout(row)
+            self._row(box, title, text)
             self.values[title] = text
+        self.update_card = UpdateCard()
+        self._row(box, "Updates", self.update_card)
         box.addWidget(self._rule())
-        links = QHBoxLayout(); links.setContentsMargins(0, 14, 0, 0)
-        self.github_button = QPushButton("GitHub"); self.github_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.github_button.setToolTip(APP_REPO_URL); self.github_button.setAccessibleName("Open the Trance LLM project on GitHub")
-        self.github_button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(APP_REPO_URL)))       # opens only when clicked
-        links.addWidget(self.github_button); links.addStretch(1); box.addLayout(links)
+        self.github_button = self._link("GitHub", APP_REPO_URL, "Open the Trance LLM project on GitHub")
+        self.website_button = self._link("Website", APP_WEBSITE_URL, "Open the Trance LLM website")
+        self.bishop_button = self._link("Bishop Development", APP_DEVELOPER_URL, "Open the Bishop Development website")
+        self.refresh_icons()
+        box.addSpacing(14)
+        box.addWidget(ReflowRow([self.github_button, self.website_button], [self.bishop_button], spacing=10, align_left=True))
+
+    def refresh_icons(self):
+        self.github_button.setIcon(link_icon("github"))
+        self.website_button.setIcon(link_icon("globe"))
+        self.bishop_button.setIcon(link_icon("bishop"))
+
+    def _row(self, box, title, control):
+        box.addWidget(self._rule())
+        row = QHBoxLayout(); row.setContentsMargins(0, 10, 0, 10); row.setSpacing(8)
+        caption = QLabel(title); caption.setObjectName("aboutLabel"); caption.setFixedWidth(130)
+        if isinstance(control, UpdateCard):
+            caption.setFixedHeight(control.check_button.sizeHint().height())
+            row.addWidget(caption, 0, Qt.AlignmentFlag.AlignTop)
+        else:
+            row.addWidget(caption)
+        row.addWidget(control, 1); box.addLayout(row)
+
+    @staticmethod
+    def _link(text, url, description):
+        button = QPushButton(text); button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.setToolTip(url); button.setAccessibleName(description)
+        button.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(url)))
+        return button
 
     @staticmethod
     def _rule() -> QFrame:
@@ -927,8 +950,7 @@ class SettingsPage(QWidget):
         self.search = FormSearch(layout, "settings")
         about = QLabel("ABOUT"); about.setObjectName("eyebrow"); layout.addWidget(about)
         self.about_card = AboutCard(); layout.addWidget(self.about_card)
-        updates = QLabel("UPDATES"); updates.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(updates)
-        self.update_card = UpdateCard(); layout.addWidget(self.update_card)         # bound to the updater by the main window
+        self.update_card = self.about_card.update_card
         eyebrow = QLabel("APPEARANCE"); eyebrow.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(eyebrow)
         self.group = QButtonGroup(self); self.group.setExclusive(True); self.cards = {}
         for name in THEMES:
@@ -948,21 +970,14 @@ class SettingsPage(QWidget):
         self.workspaces_card = WorkspacesCard(); layout.addWidget(self.workspaces_card)
         storage_title = QLabel("STORAGE"); storage_title.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(storage_title)
         self.storage_card = StorageCard(storage.ROOT); layout.addWidget(self.storage_card)
-        keyboard = QLabel("KEYBOARD")
-        keyboard.setObjectName("eyebrow")
-        layout.addWidget(keyboard)
-        self.ctrl_enter = QCheckBox("Send with Ctrl+Enter · Enter adds a line")
-        self.ctrl_enter.setObjectName("filterCheck")
-        layout.addWidget(self.ctrl_enter)
         for title, control, terms in (
-                (about, self.about_card, "version"), (updates, self.update_card, "install"),
+                (about, self.about_card, "version install updates"),
                 (eyebrow, self.theme_grid, "theme color " + " ".join(THEMES)),
                 (heading, self.default_model_card, "launch startup"),
                 (speech, self.manage_speech, "audio microphone voice"),
                 (attachments, self.attachments_card, "documents"),
                 (workspaces, self.workspaces_card, "folders"),
-                (storage_title, self.storage_card, "backup disk folders"),
-                (keyboard, self.ctrl_enter, "send message shortcut")):
+                (storage_title, self.storage_card, "backup disk folders")):
             self.search.add(title, control, terms)
         layout.addStretch(1)
         self.select(current)

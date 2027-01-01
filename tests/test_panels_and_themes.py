@@ -182,6 +182,20 @@ class ThemeSwitchingTests(WindowCase):
         self.assertEqual(list(w.settings_page.cards), list(theme.THEMES))
         self.assertTrue(w.settings_page.cards["teal"].isChecked())
 
+    def test_about_links_wrap_and_refresh_their_icons_when_the_theme_changes(self):
+        w = self.window(preferences={"hide_sidebar": True}, width=850)
+        w._show_page(5); self.settle()
+        card = w.settings_page.about_card
+        buttons = (card.github_button, card.website_button, card.bishop_button)
+        icons = [b.icon().cacheKey() for b in buttons]
+        self.assertEqual(card.website_button.y(), card.bishop_button.y())
+        w.resize(440, 780); self.pick(w, "white")
+        self.assertGreater(card.bishop_button.y(), card.website_button.y())
+        self.assertEqual(card.bishop_button.x(), card.github_button.x())
+        for button, old in zip(buttons, icons):
+            self.assertNotEqual(button.icon().cacheKey(), old)
+            self.assertTrue(button.parentWidget().rect().contains(button.geometry()))
+
     def test_choosing_white_repaints_the_whole_app_and_is_remembered(self):
         from PySide6.QtGui import QPalette
         w = self.window(); white = theme.PALETTES["white"]
@@ -224,6 +238,19 @@ class ThemeSwitchingTests(WindowCase):
 
 
 class PanelToggleTests(WindowCase):
+    def test_retired_ctrl_enter_preference_does_not_change_the_send_key(self):
+        w = self.window(preferences={"ctrl_enter": True})
+        self.assertNotIn("ctrl_enter", w.preferences)
+        w._save_preferences()
+        self.assertNotIn("ctrl_enter", read_json(self.state / "settings.json"))
+        sent = []
+        w.composer.submitted.connect(lambda: sent.append(True))
+        QTest.keyClick(w.composer, Qt.Key.Key_Enter)
+        self.assertEqual(sent, [True])
+        QTest.keyClick(w.composer, Qt.Key.Key_Enter, Qt.KeyboardModifier.ControlModifier)
+        self.assertEqual(sent, [True, True])
+        self.assertEqual(w.composer.toPlainText(), "")
+
     def test_slides_clip_at_the_outside_edges_and_reverse_without_jumping(self):
         w = self.window(); self.chat(w)
         hints = self.enterContext(patch("gui.app.QGuiApplication")).styleHints.return_value

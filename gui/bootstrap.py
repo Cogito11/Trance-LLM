@@ -129,9 +129,8 @@ def main():
         from .training_worker import run
         return run(options.training_worker)
     from .app import main as gui_main
-    # Keep automatic selection out of the environment inherited by the updater.
-    if external_project is None:
+    # --project was removed from argv above. Preserve an explicit home across update restarts,
+    # but leave automatic selection to the new version.
+    if not (options.project or external_project):
         os.environ.pop("TRANCE_PROJECT_DIR", None)
-    else:
-        os.environ["TRANCE_PROJECT_DIR"] = external_project
     return gui_main(setup_error=setup_error, home_override=bool(options.project or external_project))

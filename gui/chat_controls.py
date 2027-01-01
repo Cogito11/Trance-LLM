@@ -4,10 +4,10 @@ from __future__ import annotations
 from functools import partial
 import re
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QVariantAnimation, Signal
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut, QTextCursor
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPushButton, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+                               QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from . import agent_tools, context_usage, shared_context, tool_session
 from .context_popup import ContextPopup
@@ -16,6 +16,100 @@ from .edit_prompt import EditPrompt
 from .modal import ModalOverlay
 from .storage import completed_context, prompt_messages, is_unnamed
 from .widgets import ShrinkableLabel
+
+
+class SuggestionRow(QWidget):
+    """A fixed-height viewport that clips the prompt buttons at the composer's top edge."""
+    picked = Signal(str)
+
+    def __init__(self, gap):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.gap = gap
+        self.prompts = []
+        self.offset = self.count = 0
+        self._next = None
+        self.chips = []
+        for _ in range(4):
+            chip = QPushButton(self)
+            chip.setObjectName("chip")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.clicked.connect(self._pick)
+            self.chips.append(chip)
+        self.slide = QVariantAnimation(self)
+        self.slide.setDuration(400)
+        self.slide.setStartValue(0.)
+        self.slide.setEndValue(1.)
+        self.slide.valueChanged.connect(self._step)
+        self.slide.finished.connect(self._settle)
+
+    def _pick(self):
+        self.picked.emit(self.sender().text())
+
+    def reset(self, prompts):
+        self._settle()
+        self.prompts, self.offset = prompts, 0
+        self._fit()
+
+    def _fit(self):
+        if not self.prompts: return
+        self.count = used = 0
+        for i, chip in enumerate(self.chips):
+            chip.setText(self.prompts[(self.offset+i) % len(self.prompts)])
+            chip.adjustSize()
+            width = chip.width() + (8 if i else 0)
+            fits = i == self.count and (not i or used + width <= self.width())
+            chip.setVisible(fits)
+            if fits:
+                self.count += 1
+                used += width
+        self.setFixedHeight(self.chips[0].height() + self.gap)
+        x = (self.width() - used) // 2
+        for chip in self.chips[:self.count]:
+            chip.move(x, 0)
+            x += chip.width() + 8
+
+    def advance(self, *, animate):
+        if (not self.count or not self.isVisible() or self.underMouse()
+                or self.slide.state() == QVariantAnimation.State.Running
+                or any(chip.hasFocus() or chip.isDown() for chip in self.chips)):
+            return
+        self._next = (self.offset + self.count) % len(self.prompts)
+        if not animate:
+            self._step(1.)
+            return
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.slide.start()
+
+    def _step(self, progress):
+        # Swap text only when the previous row has slipped completely out of sight.
+        split = .42
+        if progress < split:
+            distance = (progress / split) ** 2
+        else:
+            if self._next is not None:
+                self.offset, self._next = self._next, None
+                self._fit()
+            distance = ((1 - progress) / (1 - split)) ** 3
+        for chip in self.chips[:self.count]:
+            chip.move(chip.x(), round(self.height() * distance))
+
+    def _settle(self):
+        self.slide.stop()
+        self._next = None
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        for chip in self.chips[:self.count]:
+            chip.move(chip.x(), 0)
+
+    def hideEvent(self, event):
+        self._settle()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self._settle()
+            self._fit()
 
 
 class FindBar(QWidget):
@@ -140,7 +234,9 @@ class ChatControls:
         fn()
 
     def _show_commands(self):
-        items = self._commands + [("Ctrl+B", "Toggle sidebar", None),
+        items = self._commands + [("Enter", "Send message", None),
+                                  ("Shift+Enter", "Add a line", None),
+                                  ("Ctrl+B", "Toggle sidebar", None),
                                   ("Ctrl+Shift+B", "Toggle generation panel", None)]
         QMessageBox.information(self, "Keyboard shortcuts", "\n".join(f"{key}    {label}" for key, label, _ in items))
 
@@ -171,11 +267,6 @@ class ChatControls:
         self.chat_search.setFocus()
         self.chat_search.selectAll()
 
-    def _refresh_send_hint(self):
-        if self.send_button.mode() == "send":
-            key = "Ctrl+Enter" if self.composer.ctrl_enter else "Enter"
-            self.send_button.setToolTip(f"Send message ({key})")
-
     def _build_turn_controls(self):
         self.context_popup = ContextPopup(self)
         self.context_popup.setGeometry(self.rect())
@@ -187,13 +278,23 @@ class ChatControls:
         self._queues: dict[str, dict[int, str]] = {}
         self._queue_scope = None  # Only the open chat can auto-send. None means paused.
         self._queue_id = 2**31 - 1  # Qt int signal, separate from real indices and negative task IDs.
-        self.turn_bar = QWidget()
+        self.turn_bar = QFrame()
+        self.turn_bar.setObjectName("turnBar")
         row = QHBoxLayout(self.turn_bar)
         row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+        self.turn_dot = QWidget()
+        self.turn_dot.setObjectName("turnDot")
+        self.turn_dot.setFixedSize(8, 8)
+        self.turn_dot.hide()
+        row.addWidget(self.turn_dot)
         self.turn_info = ShrinkableLabel("")
+        self.turn_info.setTextFormat(Qt.TextFormat.PlainText)
         self.turn_info.setObjectName("muted")
         row.addWidget(self.turn_info, 1)
         self.view_reply = QPushButton("View chat")
+        self.view_reply.setObjectName("viewReply")
+        self.view_reply.setCursor(Qt.CursorShape.PointingHandCursor)
         self.queue_button = QPushButton("Queue message")
         self.queue_button.setToolTip("Add this text to the queue below the conversation")
         self.view_reply.clicked.connect(self._return_to_reply)
@@ -202,9 +303,7 @@ class ChatControls:
             b.setProperty("compact", True)
             row.addWidget(b)
         self.turn_bar.hide()
-        self.composer.ctrl_enter = self.preferences.get("ctrl_enter") is True
         self.chat_search.setToolTip("Search all saved conversations (Ctrl+Shift+F)")
-        self._refresh_send_hint()
         self.composer.textChanged.connect(self._refresh_turn)
         self.context_label.clicked.connect(self._context_details)
         self.turn_timer = QTimer(self, interval=500)
@@ -310,6 +409,14 @@ class ChatControls:
         if queue and self._queue_scope is not None and self._queue_scope != self._queue_snapshot():
             self._queue_scope = None
             self._sync_queue()
+        if self.turn_bar.property("away") != away:
+            self.turn_bar.setProperty("away", away)
+            self.turn_dot.setVisible(away)
+            self.turn_info.setObjectName("turnInfo" if away else "muted")
+            margins = (15, 8, 10, 8) if away else (0, 0, 0, 0)
+            self.turn_bar.layout().setContentsMargins(*margins)
+            self._repolish(self.turn_bar)
+            self._repolish(self.turn_info)
         self.view_reply.setVisible(away)
         can_queue = bool(self._can_queue())
         self.queue_button.setVisible(can_queue)
@@ -318,7 +425,7 @@ class ChatControls:
             text = f"{len(queue)} queued" if self._queue_scope else "Queue paused · Review before resuming"
         if running:
             state = "Waiting for an answer" if self.flow.asking else "Awaiting approval" if self.flow.waiting else "Generating"
-            if away: text = f"{state} in “{self._reply_title()}”"
+            if away: text = f"{state} in “{self.reply_chat.get('title') or 'Conversation'}”"
             elif not text and can_queue: text = state
         elif not queue and getattr(self, "_omitted", 0):
             text = f"Last reply omitted {self._omitted} older exchange(s) · Check context"
