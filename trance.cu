@@ -42,7 +42,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
-#define TRANCE_VERSION "0.8.0" /* user-facing release name: shown in the REPL banner,
+#define TRANCE_VERSION "0.8.1" /* user-facing release name: shown in the REPL banner,
                                    * usage text, and model summary. Bump this string
                                    * alone when cutting a new release; it is unrelated
                                    * to the on-disk format VERSION below. */

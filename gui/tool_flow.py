@@ -144,29 +144,21 @@ class ToolFlow(QObject):
         draft = self._drafts[index]
         if name: draft.record["name"] = name
         draft.append(fragment)
-        if self._previews_enabled(): self.window._request_render()
+        self.window._request_render()
 
     def draft_chars(self):
         return sum(call.buffer.tell() for call in self._drafts.values())
-
-    def _previews_enabled(self):
-        return self.window.preferences.get("live_tool_previews") is not False
 
     def _start_preview(self):
         self.window.transcript.live_tools = self._live
         self._last_animation = monotonic()
         self._preview_timer.start()
-        self.update_previews()
-
-    def update_previews(self):
-        self.window.transcript.live_tool_previews = self._previews_enabled()
-        if self._live: self.window._request_render()
 
     def _tick(self):
         # The worker owns only its private queue. Late writes after a stop or a
         # permission change cannot update this chat or a subsequent command.
         changed = self._drain_output()
-        if not self._previews_enabled() or not self.window._viewing_reply(): return
+        if not self.window._viewing_reply(): return
         if changed or monotonic() - self._last_animation >= .24:
             self._last_animation = monotonic()
             self.window._request_render()

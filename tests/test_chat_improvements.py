@@ -131,16 +131,31 @@ class FileCardTests(AppCase):
         v.presented_action.connect(lambda *args: hits.append(args))
         cards = list(v._visible_files())
         header, = [parts[0][1] for _, rect, _, parts in cards if rect is None]
+        for text in ("Save as", "Show in folder", "Copy path"):
+            self.assertNotIn(text, v.toPlainText())
         for target, rect, color, parts in cards:
             if rect is not None:
                 self.assertLess(header.bottom(), rect.top())
                 self.assertAlmostEqual(header.right(), rect.right(), delta=2)
                 self.assertEqual(color, ("danger", "success")[target[1]])
+                self.assertEqual([part[0] for part in parts], ["open", "menu"])
+                self.assertLess(parts[0][1].right(), parts[1][1].left())
             for action, area, _, _ in parts:
                 point = QPoint(round(area.left()+5), round(area.center().y()))
                 QTest.mouseMove(v.viewport(), point)
-                QTest.mouseClick(v.viewport(), Qt.MouseButton.LeftButton, pos=point)
-                self.assertEqual(hits[-1], (*target, action))
+                if action != "menu":
+                    QTest.mouseClick(v.viewport(), Qt.MouseButton.LeftButton, pos=point)
+                    self.assertEqual(hits[-1], (*target, action))
+                    continue
+                for i, choice in enumerate(("save", "folder", "copy")):
+                    QTest.mouseClick(v.viewport(), Qt.MouseButton.LeftButton, pos=point)
+                    menu = self.app.activePopupWidget()
+                    self.assertIsNotNone(menu)
+                    items = menu.actions()
+                    self.assertEqual([item.text() for item in items], ["Save as…", "Show in folder", "Copy path"])
+                    self.assertTrue(all(item.isIconVisibleInMenu() and not item.icon().isNull() for item in items))
+                    QTest.mouseClick(menu, Qt.MouseButton.LeftButton, pos=menu.actionGeometry(items[i]).center())
+                    self.assertEqual(hits[-1], (*target, choice))
         self.assertCountEqual(hits, [(0, 0, "all")] + [(0, i, action) for i in (0, 1)
                               for action in ("open", "save", "folder", "copy")])
 
@@ -154,11 +169,22 @@ class FileCardTests(AppCase):
         self.assertIn(name, v.toPlainText())
         self.assertNotIn("Save all", v.toPlainText())
         (_, rect, _, parts), = v._visible_files()
-        self.assertTrue(rect.contains(parts[0][1]))
-        for action, area, tip, label in parts[1:]:
-            self.assertIsNone(label)
-            self.assertAlmostEqual(area.width(), rect.width()/3)
+        for action, area, tip, _ in parts:
+            self.assertTrue(rect.contains(area))
             self.assertEqual(v._part_at(area.center().toPoint())[1:4], (action, area, tip))
+        hits = []
+        v.presented_action.connect(lambda *args: hits.append(args))
+        v.anchorClicked.emit(QUrl("presented:0:0:menu"))
+        menu = self.app.activePopupWidget()
+        self.assertIsNotNone(menu)
+        QTest.keyClick(menu, Qt.Key.Key_Escape)
+        self.assertFalse(hits)
+        QTest.mouseClick(v.viewport(), Qt.MouseButton.LeftButton, pos=parts[1][1].center().toPoint())
+        menu = self.app.activePopupWidget()
+        self.assertIsNotNone(menu)
+        menu.setActiveAction(menu.actions()[2])
+        QTest.keyClick(menu, Qt.Key.Key_Return)
+        self.assertEqual(hits, [(0, 0, "copy")])
         v.render([dict(role="assistant", status="complete", content="Done")])
         self.assertFalse(list(v._visible_files()))
 
@@ -273,7 +299,8 @@ class ChatTests(Case):
         self.answers()
         self.assertNotIn("summary", self.reply["tools"][0]["result"])
         v = w.transcript
-        self.assertIn("Save as", v.toPlainText())
+        self.assertIn("Open", v.toPlainText())
+        self.assertIn("⋯", v.toPlainText())
         self.assertIn(file.name, v.toPlainText())
         v.anchorClicked.emit(QUrl("presented:1:0:copy"))
         self.assertEqual(QGuiApplication.clipboard().text(), str(file))

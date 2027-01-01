@@ -160,6 +160,7 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self.chats, self.folders = self.history.chats, self.history.folders
         self.preferences = self._read_state(self.state_dir / "settings.json", {})
         if not isinstance(self.preferences, dict): self.preferences = {}
+        self.preferences.pop("live_tool_previews", None)
         for key in ("default_tools", "hidden_tools"):
             tools = self.preferences.get(key)
             if isinstance(tools, list): self.preferences[key] = agent_tools.migrated_keys(tools)

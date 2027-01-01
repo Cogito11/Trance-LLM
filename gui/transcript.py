@@ -6,6 +6,7 @@ import html
 import math
 import re
 import unicodedata
+import weakref
 from urllib.parse import unquote
 from pathlib import Path
 from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal, QPoint, QPointF, QRectF
@@ -173,7 +174,6 @@ class Transcript(QTextBrowser):
         # position is therefore decided by remembered intent (_stick) and re-applied whenever the range changes.
         self._stick, self._programmatic, self._restore = True, False, None
         self.live_tools = {}
-        self.live_tool_previews = True
         self._raw_tools = {}  # view preference per call, never written to history
         self._copied_tool = None
         self._tool_copy_timer = QTimer(self)
@@ -528,8 +528,8 @@ class Transcript(QTextBrowser):
                 message["activity"] = steps
             self.restyle()
         elif url.scheme() == "presented":
-            match = re.fullmatch(r"([0-9]{1,9}):([0-9]{1,6}):(open|save|folder|copy|all)", url.path())
-            if match: self.presented_action.emit(int(match[1]), int(match[2]), match[3])
+            match = re.fullmatch(r"([0-9]{1,9}):([0-9]{1,6}):(open|menu|save|folder|copy|all)", url.path())
+            if match: self._activate((int(match[1]), int(match[2])), match[3])
         elif url.scheme() == "toolcopy":
             self._copy_tool_field(url.path())
         elif url.scheme() in ("tool", "toolview"):
@@ -569,7 +569,7 @@ class Transcript(QTextBrowser):
         if not self._work_open(message) or int(number) >= len(tools): return
         record = tools[int(number)]
         if not record.get("open"): return
-        live = self.live_tools.get(id(record)) if self.live_tool_previews else None
+        live = self.live_tools.get(id(record))
         value = live.buffer.getvalue() if live and field == live.field else record.get(field)
         if not value: return
         QGuiApplication.clipboard().setText(str(value))
@@ -690,9 +690,6 @@ class Transcript(QTextBrowser):
                        "cancelled": ("\u25a0", C["text_muted"])}.get(status, ("\u2026", C["text_muted"]))
         label = self._strip(str(record.get("label") or record.get("name") or "Tool"))
         live = self.live_tools.get(id(record))
-        if live and not self.live_tool_previews:
-            if not live.terminal: return ""
-            live = None
         if live:
             label, mark = live.header()
             label, color = self._strip(label), C["accent"]
@@ -809,6 +806,23 @@ class Transcript(QTextBrowser):
     def _visible_files(self):
         offset = QPointF(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
         return file_cards.visible(self.document(), self._file_cards, offset, self.viewport().height())
+
+    def _file_menu(self, target):
+        index, number = target
+        message = self._message(index)
+        # The transient menu belongs to the viewport. Its callback must not keep the parent alive.
+        view = weakref.ref(self)
+        def choose(action):
+            transcript = view()
+            if transcript is not None and transcript._message(index) is message:
+                transcript.presented_action.emit(index, number, action)
+
+        for key, _, _, parts in self._visible_files():
+            if key != target: continue
+            for action, area, _, _ in parts:
+                if action == "menu":
+                    file_cards.show_menu(self.viewport(), area, choose)
+                    return
 
     def _replace_reply(self, start, markup):
         """Replace only the final assistant block. Markdown can reinterpret earlier lines of this reply."""
@@ -1743,7 +1757,9 @@ class Transcript(QTextBrowser):
         return super().viewportEvent(event)
 
     def _activate(self, index: int | tuple[int, int], name: str):
-        if name in ("open", "all", "save", "folder", "copy") and isinstance(index, tuple):
+        if name == "menu":
+            self._file_menu(index)
+        elif name in ("open", "all", "save", "folder", "copy") and isinstance(index, tuple):
             self.presented_action.emit(*index, name)
         elif name == "play":
             path, _seconds = self._audio_info(*index)

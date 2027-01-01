@@ -177,8 +177,9 @@ class LiveToolTests(Case):
         self.assertFalse((self.folder / "draft.md").exists())
         self.assertFalse(self.w.flow._preview_timer.isActive())
 
-    def test_parallel_drafts_and_changing_preference(self):
+    def test_parallel_drafts_stay_visible_with_legacy_opt_out(self):
         w = self.w
+        w.preferences["live_tool_previews"] = False
         self.switch("calculate", "convert_units")
         self.send()
         self.stream("calculate", '{"expression":"9', 1)
@@ -186,11 +187,10 @@ class LiveToolTests(Case):
         self.assertIn("Writing calculation", w.transcript.toPlainText())
         self.assertIn("Preparing unit conversion", w.transcript.toPlainText())
         w._show_page(10)
-        w.tools_page.live_previews.click()
+        self.assertFalse(hasattr(w.tools_page, "live_previews"))
         w._show_page(0)
         text = self.stream("calculate", '*5"}', 1)
-        self.assertNotIn("9*5", text)
-        w.tools_page.live_previews.click()
+        self.assertIn("9*5", text)
         self.assertIn("9*5", self.stream("convert_units", '"to_unit":"m"}', 0))
         self.asks(call("convert_units", dict(value=20, from_unit="km", to_unit="m")),
                   call("calculate", dict(expression="9*5")))
