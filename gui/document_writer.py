@@ -28,16 +28,18 @@ def _word(content, output):
 
 def _pdf(content):
     from PySide6.QtCore import QBuffer, QIODevice, QMarginsF
-    from PySide6.QtGui import QGuiApplication, QPdfWriter, QTextDocument
+    from PySide6.QtGui import QFontInfo, QGuiApplication, QPdfWriter, QTextDocument
     if not isinstance(QGuiApplication.instance(), QGuiApplication):
         raise ValueError("PDF creation requires the desktop app.")
+    doc = QTextDocument()
+    if not QFontInfo(doc.defaultFont()).family():
+        raise ValueError("Qt could not find a font for PDF text. Check the system fonts or QT_QPA_FONTDIR.")
     buffer = QBuffer()
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
     writer = QPdfWriter(buffer)
     writer.setCreator("TranceLLM")
     writer.setResolution(96)
     writer.setPageMargins(QMarginsF(20, 20, 20, 20))
-    doc = QTextDocument()
     doc.setDefaultStyleSheet("body {font-size: 11pt;} h1,h2,h3 {color: #165762;} p {white-space: pre-wrap;}")
     body = []
     for tag, text in _blocks(content):

@@ -42,10 +42,12 @@ def run_json(command, env, *, timeout=90, cwd=None) -> dict:
             except subprocess.TimeoutExpired:
                 sink.flush(); sys.stderr.write(f"Timed out after {timeout}s: {' '.join(map(str, command))}\n--- output ---\n{log.read_text(errors='replace')}\n")
                 raise SystemExit(1)
+        reported = answer.read_text(encoding="utf-8", errors="replace") if answer.is_file() else ""
         if result.returncode != 0:
             sys.stderr.write(f"Command failed with exit code {result.returncode}: {' '.join(map(str, command))}\n--- output ---\n{log.read_text(errors='replace')}\n")
+            if reported: sys.stderr.write(reported)
             raise SystemExit(1)
-        for line in reversed(answer.read_text(encoding="utf-8").splitlines() if answer.is_file() else []):
+        for line in reversed(reported.splitlines()):
             try: return json.loads(line)
             except ValueError: pass
     raise ValueError("The program printed no JSON answer to " + " ".join(map(str, command)))

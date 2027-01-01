@@ -51,7 +51,37 @@ def say(text):
         with open(target,"a",encoding="utf-8") as out: out.write(text+"\n")
 
 
+def _configure_offscreen_fonts():
+    # On Windows Qt's offscreen plugin uses FreeType, which otherwise looks
+    # for a fonts directory inside the Qt bundle instead of the system fonts.
+    if sys.platform == "win32" and os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        windows = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
+        if windows:
+            os.environ.setdefault("QT_QPA_FONTDIR", str(Path(windows) / "Fonts"))
+
+
+def _verify_documents():
+    """Round-trip real documents without letting a windowed build open a crash dialog in CI."""
+    stage = "initializing Qt"
+    try:
+        from PySide6.QtGui import QGuiApplication
+        from . import document_formats, document_writer
+        app = QGuiApplication.instance() or QGuiApplication([])
+        for suffix in document_formats.SUFFIXES:
+            name = "check" + suffix
+            stage = f"creating {name}"
+            data = document_writer.create(name, "TranceLLM\nTest")
+            stage = f"reading {name} ({len(data)} bytes)"
+            if "TranceLLM" not in document_formats.extract(name, data):
+                raise ValueError("Expected text was missing from the extracted document.")
+    except Exception as error:
+        say(json.dumps({"error": f"Document verification failed while {stage}: {type(error).__name__}: {error}"}))
+        return False
+    return True
+
+
 def main():
+    _configure_offscreen_fonts()
     parser=argparse.ArgumentParser(add_help=False)
     parser.add_argument("--project",type=Path)
     parser.add_argument("--training-worker",type=Path)
@@ -102,16 +132,7 @@ def main():
     if options.diagnostics:
         from .runtime import PROJECT,ENGINE,BUNDLE
         from .documentation import load_articles
-        if options.verify_documents:
-            # Exercise bundled Office templates and Qt PDF in the packaged executable.
-            from PySide6.QtGui import QGuiApplication
-            from . import document_formats, document_writer
-            app = QGuiApplication.instance() or QGuiApplication([])
-            for suffix in document_formats.SUFFIXES:
-                name = "check" + suffix
-                data = document_writer.create(name, "TranceLLM\nTest")
-                if "TranceLLM" not in document_formats.extract(name, data):
-                    raise SystemExit(f"Document verification failed for {suffix}")
+        if options.verify_documents and not _verify_documents(): return 1
         say(json.dumps({"frozen":frozen,"project":str(PROJECT),"engine":str(ENGINE),"engine_exists":ENGINE.is_file(),"bundle":str(BUNDLE),"documentation_articles":len(load_articles())}))
         return 0
     if options.verify_detached_worker:

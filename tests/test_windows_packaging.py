@@ -45,6 +45,37 @@ class PortableProjectTests(unittest.TestCase):
 
 
 class OutputFileTests(unittest.TestCase):
+    def test_windows_offscreen_uses_system_fonts_and_respects_a_custom_font_directory(self):
+        with patch.object(sys, "platform", "win32"), patch.dict(os.environ, {"WINDIR": str(ROOT)}, clear=True):
+            bootstrap._configure_offscreen_fonts()
+            self.assertNotIn("QT_QPA_FONTDIR", os.environ)
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            bootstrap._configure_offscreen_fonts()
+            self.assertEqual(Path(os.environ["QT_QPA_FONTDIR"]), ROOT / "Fonts")
+            os.environ["QT_QPA_FONTDIR"] = "custom"
+            bootstrap._configure_offscreen_fonts()
+            self.assertEqual(os.environ["QT_QPA_FONTDIR"], "custom")
+
+    def test_failed_document_check_reports_the_format_and_reason_without_a_console(self):
+        import verify_windows
+        child = """
+import sys
+from unittest.mock import patch
+from gui import bootstrap
+sys.stdout = None
+with patch("gui.document_writer.create", return_value=b"pdf"), patch("gui.document_formats.extract", side_effect=ValueError("No readable text found")):
+    raise SystemExit(bootstrap.main())
+"""
+        command = [sys.executable, "-c", child, "--project", str(ROOT), "--diagnostics", "--verify-documents"]
+        env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+        with self.assertRaises(SystemExit), patch.object(sys, "stderr") as stderr:
+            verify_windows.run_json(command, env, timeout=15, cwd=ROOT)
+        message = "".join(call.args[0] for call in stderr.write.call_args_list)
+        self.assertIn("exit code 1", message)
+        self.assertIn("reading check.pdf", message)
+        self.assertIn("No readable text found", message)
+        self.assertNotIn("Traceback", message)
+
     def test_a_program_without_a_console_still_gets_its_answer_out_through_the_file(self):
         with tempfile.TemporaryDirectory() as d:
             target = Path(d) / "out.txt"

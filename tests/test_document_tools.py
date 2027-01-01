@@ -52,6 +52,13 @@ class DocumentToolTests(unittest.TestCase):
             self.assertNotIn(b"<f>", archive.read("xl/worksheets/sheet1.xml"))
             self.assertIn(b"=2+2", archive.read("xl/sharedStrings.xml"))
 
+    def test_missing_pdf_font_is_reported_before_writing_an_unreadable_file(self):
+        with patch("PySide6.QtGui.QFontInfo") as info:
+            info.return_value.family.return_value = ""
+            with self.assertRaisesRegex(WorkspaceError, "font for PDF text"):
+                self.ws.plan_document("report.pdf", "TranceLLM\nTest")
+        self.assertFalse(self.ws.has_file("report.pdf"))
+
     def test_targeted_document_reads(self):
         for path, body, selector, target in (
             ("deck.pptx", "Intro\nFirst\n---\nResults\nLast", {"slide":2}, "Last"),
