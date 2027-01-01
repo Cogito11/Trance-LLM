@@ -15,7 +15,7 @@ from PySide6.QtGui import (
     QTextTable, QTextOption
 )
 from PySide6.QtWidgets import QPushButton, QTextBrowser, QTextEdit, QToolTip
-from . import media
+from . import media, tool_preview
 from .activity import elapsed_text, final_output, steps_for
 from .storage import has_user_input, audio_clips
 from .markdown import (
@@ -169,6 +169,7 @@ class Transcript(QTextBrowser):
         # they scroll up. Qt lays a redrawn document out lazily, so the scroll range changes *after* setHtml returns;
         # position is therefore decided by remembered intent (_stick) and re-applied whenever the range changes.
         self._stick, self._programmatic, self._restore = True, False, None
+        self._raw_tools = {}  # view preference per call, never written to history
         self._copied_tool = None
         self._tool_copy_timer = QTimer(self)
         self._tool_copy_timer.setSingleShot(True)
@@ -523,14 +524,26 @@ class Transcript(QTextBrowser):
             self.restyle()
         elif url.scheme() == "toolcopy":
             self._copy_tool_field(url.path())
-        elif url.scheme() == "tool":
-            messages = getattr(self, "_last", ([],))[0]
-            try:
-                index, number = (int(part) for part in url.path().split(":"))
-                record = messages[index]["tools"][number]
-            except (ValueError, IndexError, KeyError): return
-            record["open"] = not record.get("open")
+        elif url.scheme() in ("tool", "toolview"):
+            mode = url.scheme() == "toolview"
+            pattern = r"([0-9]{1,9}):([0-9]{1,9})" + (r":(raw|formatted)" if mode else "")
+            match = re.fullmatch(pattern, url.path())
+            if not match: return
+            message = self._message(int(match[1]))
+            tools = message.get("tools") or []
+            if not self._work_open(message) or int(match[2]) >= len(tools): return
+            record = tools[int(match[2])]
+            if mode:
+                if not record.get("open"): return
+                if match[3] == "raw": self._raw_tools[id(record)] = record
+                else: self._raw_tools.pop(id(record), None)
+            else:
+                record["open"] = not record.get("open")
+            # Keep the selector in view if an expanded call grows past the bottom.
+            self._stick, self._restore = False, None
             self.restyle()
+            bar = self.verticalScrollBar()
+            self._stick = self._end is None and bar.value() >= bar.maximum() - 6
         elif url.scheme() in ("image", "file"):
             path = media.path_of(self._media_state, url.path()) if self._media_state else None
             if path is not None: QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))      # your own picture or file (a .txt copy), in the system's viewer
@@ -672,6 +685,11 @@ class Transcript(QTextBrowser):
                 f'&nbsp; <span style="color:{color}">{mark}</span>')
         if not opened: return self._folded_step(link)
 
+        raw = id(record) in self._raw_tools
+        toolbar = tool_preview.toolbar(f"{index}:{number}", raw, record, self._copied_tool)
+        if not raw:
+            return self._outlined_step(link, self._strip(toolbar + tool_preview.formatted(record)))
+
         def section(field, title, empty, name=""):
             text = str(record.get(field) or "")
             return tool_field_html(title, text, f"toolcopy:{index}:{number}:{field}",
@@ -680,7 +698,7 @@ class Transcript(QTextBrowser):
         name = str(record.get("name") or "Tool")
         if name == "terminal_command":
             if record.get("proposed_command"): name += " · Edited by you"
-        inner = section("arguments", "Parameters", "None", name) + tool_divider_html()
+        inner = toolbar + section("arguments", "Parameters", "None", name) + tool_divider_html()
         if record.get("review"):
             title = "Auto Review · Original command" if record.get("proposed_command") else "Auto Review"
             inner += section("review", title, "") + tool_divider_html()
@@ -760,6 +778,8 @@ class Transcript(QTextBrowser):
             cursor.endEditBlock()
 
     def render(self, messages: list[dict], empty_title="", empty_text="", *, streaming=False):
+        if self._raw_tools and messages is not getattr(self, "_last", (None,))[0]:
+            self._raw_tools.clear()
         self._last = (messages, empty_title, empty_text)
         order, players = [], []                                # the replies that get a footer; the replies that get an audio player
         bar = self.verticalScrollBar()
@@ -1580,15 +1600,19 @@ class Transcript(QTextBrowser):
             self._update_copy_hover(self.viewport().mapFromGlobal(QCursor.pos()))
 
     def _update_copy_hover(self, point):
-        # Copy links occupy their own right-aligned paragraph. Keep the decoration
-        # out of the document so hovering never reflows a reply or disturbs selection.
+        # Several Copy links can share a paragraph in a formatted tool call.
         rect = None
-        if point is not None and self.viewport().rect().contains(point) and self.anchorAt(point).startswith((COPY_SCHEME, "toolcopy:")):
-            cursor = self.cursorForPosition(point)
-            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-            start = self.cursorRect(cursor)
-            cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock)
-            rect = QRectF(start.united(self.cursorRect(cursor))).adjusted(-5, -2, 5, 2)
+        if point is not None and self.viewport().rect().contains(point):
+            link = self.anchorAt(point)
+            if link.startswith((COPY_SCHEME, "toolcopy:")):
+                cursor = self.cursorForPosition(point)
+                for fragment in _fragments(cursor.block()):
+                    if fragment.charFormat().anchorHref() != link: continue
+                    cursor.setPosition(fragment.position())
+                    start = self.cursorRect(cursor)
+                    cursor.setPosition(fragment.position() + fragment.length())
+                    rect = QRectF(start.united(self.cursorRect(cursor))).adjusted(-4, -2, 4, 2)
+                    break
         if rect == self._copy_hover: return
         for area in (self._copy_hover, rect):
             if area is not None: self.viewport().update(area.toAlignedRect().adjusted(-1, -1, 1, 1))
