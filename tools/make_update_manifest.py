@@ -3,7 +3,7 @@
 
 The release workflow runs this on the folder that holds every build's output. The manifest names the version these
 builds were made from and, for each kind of install, the file that updates it with its size and SHA-256; the app reads
-it from Settings > Check for updates (gui/updates.py). It refuses to describe a release that is missing any of the three
+it from Settings > Check for updates (gui/updates.py). It refuses to describe a release that is missing any of the four
 files, so the manifest can never promise an update for a platform whose build did not finish.
 
 Signing: when the environment variable UPDATE_SIGNING_KEY holds the base64 private key made by
@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "tools"))
 from gui import APPIMAGE_NAME, APP_VERSION  # noqa: E402
+from gui.portable_update import ARCHIVE as PORTABLE_ZIP  # noqa: E402
 from gui.updates import MANIFEST_NAME, MANIFEST_SCHEMA, SIGNATURE_NAME  # noqa: E402
 from build_deb import package_filename  # noqa: E402
 from build_installer import installer_filename  # noqa: E402
@@ -32,7 +33,7 @@ from build_installer import installer_filename  # noqa: E402
 def release_files(version: str) -> dict[str, str]:
     """The update file for each kind of install, by the key the app looks it up under."""
     return {"appimage": APPIMAGE_NAME.replace(APP_VERSION, version), "deb": package_filename(version),
-            "windows-installer": installer_filename(version)}
+            "windows-installer": installer_filename(version), "windows-portable": PORTABLE_ZIP}
 
 
 def build_manifest(folder: Path, version: str, *, commit: str = "", built: str | None = None) -> dict:

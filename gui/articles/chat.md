@@ -114,6 +114,10 @@ Open **Tools → Shared Context** in the right sidebar. All tools start off on a
 
 Trance LLM adds the selected details to the prompt when you send or regenerate a message. They take up a little context space. The original message stays unchanged in history and exports. The model may repeat shared information in its reply.
 
+The **Tool profile** menu at the top of **Tools** starts with **Use Defaults**. Choose it at any time to clear this chat’s tool overrides. To make a profile, set the callable tools you want, choose **Save current selection…** and enter a name. You can save a selection with every tool off.
+
+Hover over a saved profile to see its tools, then select it to apply it to this chat. **Overwrite profile** replaces a saved selection with the current switches. **Rename profile** and **Delete profile** leave the switches unchanged. Profiles skip hidden tools, leave shared context and approvals unchanged, and still ask before turning on terminal commands.
+
 Use **All** or **None** to switch a whole section on or off for this chat. In **More → Tools**, use **Show in sidebar** to choose which tools appear and **Default state** to set each one to **On** or **Off**. **All on** and **All off** change the defaults for all visible tools in that section. Hiding a tool disables it for every chat and clears its default. Group actions skip hidden tools.
 
 New chats, temporary chats, copies and branches start with your defaults. A change in the sidebar overrides that tool's default for this chat until you close the app. Compare and speech-only models skip Shared Context.

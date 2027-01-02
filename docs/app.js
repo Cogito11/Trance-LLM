@@ -160,3 +160,76 @@ if ("ResizeObserver" in window) {
 } else {
   window.addEventListener("resize", drawWave);
 }
+
+// Use the exact files in a single published release. The static links still work
+// without JavaScript or when the GitHub API is rate limited.
+const releaseFiles = {
+  setup: /^TranceLLM-[\w.+-]+-windows-x86_64-setup\.exe$/,
+  winzip: /^trance(?:-v[\w.+-]+)?-windows-x86_64\.zip$/,
+  appimage: /^TranceLLM-[\w.+-]+-x86_64\.AppImage$/,
+  deb: /^trance-llm_[\w.+~-]+_amd64\.deb$/,
+  linuxzip: /^trance(?:-v[\w.+-]+)?-linux-x86_64\.zip$/
+};
+
+function detectSystem(userAgent) {
+  if (/Android|iPhone|iPad|CrOS|arm64|aarch64|armv\d/i.test(userAgent)) return "";
+  if (/Windows NT/i.test(userAgent) && /Win64|WOW64|x64/i.test(userAgent)) return "windows";
+  return /Linux.*(?:x86_64|amd64)/i.test(userAgent) ? "linux" : "";
+}
+
+function selectRelease(releases) {
+  if (!Array.isArray(releases)) return null;
+  const choices = releases.filter(r => r && !r.draft && Array.isArray(r.assets) &&
+    (r.tag_name === "rolling" || (!r.prerelease && /^v[\w.+-]+$/.test(r.tag_name))));
+  choices.sort((a,b) => Number(a.tag_name === "rolling") - Number(b.tag_name === "rolling") ||
+    Date.parse(b.published_at) - Date.parse(a.published_at));
+  for (const release of choices) {
+    const files = {};
+    for (const [key, pattern] of Object.entries(releaseFiles)) {
+      const file = release.assets.find(a => a.state === "uploaded" && a.size > 0 && pattern.test(a.name));
+      if (file) files[key] = file;
+    }
+    if (files.setup && files.appimage && files.deb) return {tag: release.tag_name, files};
+  }
+  return null;
+}
+
+function highlightPlatform() {
+  const os = detectSystem(navigator.userAgent);
+  if (!os) return;
+  const card = document.querySelector('[data-platform="' + os + '"]');
+  card.classList.add("recommended");
+  card.querySelector("h3 small").hidden = false;
+  for (const link of card.querySelectorAll("a")) link.classList.remove("featured");
+  card.querySelector("a:not([hidden])")?.classList.add("featured");
+}
+
+async function resolveDownloads() {
+  highlightPlatform();
+  const status = byId("release-status");
+  status.textContent = "Showing rolling previews while checking for a stable release…";
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 7000);
+  try {
+    const response = await fetch("https://api.github.com/repos/Cogito11/Trance-LLM/releases?per_page=20", {signal: abort.signal});
+    if (!response.ok) throw new Error();
+    const release = selectRelease(await response.json());
+    if (!release) throw new Error();
+    for (const link of document.querySelectorAll("[data-package]")) {
+      const asset = release.files[link.dataset.package];
+      link.hidden = !asset;
+      if (!asset) continue;
+      link.href = "https://github.com/Cogito11/Trance-LLM/releases/download/" +
+        encodeURIComponent(release.tag) + "/" + encodeURIComponent(asset.name);
+      link.querySelector(".bytes").textContent = Math.ceil(asset.size / 1048576) + " MiB";
+    }
+    status.textContent = release.tag === "rolling" ? "Rolling build · Preview releases may be unstable" :
+      "Stable release · " + release.tag;
+    highlightPlatform();
+  } catch {
+    status.textContent = "Release details unavailable. These portable ZIPs are rolling previews.";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+resolveDownloads();

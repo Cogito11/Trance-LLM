@@ -246,6 +246,7 @@ QPushButton#iconButton {{ background: transparent; border: none; border-radius: 
 QPushButton#iconButton:hover {{ background: {hover}; color: {text}; }}
 QFrame#modalOverlay {{ background: {overlay}; border: none; }}
 QFrame#modalCard {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 14px; }}
+QLabel#instanceNotice {{ background: {surface}; color: {text}; border: 1px solid {accent}; border-radius: 10px; padding: 12px 18px; font-weight: 600; }}
 QLabel#modalTitle {{ font-size: 17px; font-weight: 700; }}
 QListWidget#modelList::item {{ padding: 0px; }}
 QComboBox, QSpinBox, QDoubleSpinBox {{ background: {control}; border: 1px solid {border_strong}; border-radius: 6px; padding: 8px; }}
@@ -318,6 +319,13 @@ QPushButton#themeCard:checked {{ border: 2px solid {accent}; background: {accent
 QLabel#themeName {{ font-size: 15px; font-weight: 700; }}
 QFrame#setupDivider {{ background: {border}; border: none; }}
 QFrame#settingsCard, QFrame#aboutCard {{ background: {surface}; border: 1px solid {border_strong}; border-radius: 12px; }}
+QFrame#homeLocation, QPushButton#homeFolder {{ background: {base}; border: 1px solid {border}; border-radius: 10px; }}
+QLabel#homePath {{ font-size: 14px; font-weight: 600; }}
+QPushButton#homeFolder {{ padding: 0; }}
+QPushButton#homeFolder:hover, QPushButton#homeFolder:focus {{ background: {accent_wash}; border-color: {accent}; }}
+QPushButton#homeFolder:pressed {{ background: {pressed}; }}
+QLabel#folderName {{ color: {accent}; font-size: 14px; font-weight: 600; }}
+QLabel#folderSize {{ font-size: 12px; font-weight: 600; }}
 QFrame#aboutRule {{ background: {border}; border: none; }}
 QLabel#aboutName {{ font-size: 19px; font-weight: 700; }}
 QLabel#aboutLabel {{ color: {text_muted}; font-size: 13px; }}

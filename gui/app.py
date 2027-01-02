@@ -7,7 +7,7 @@ import random
 from pathlib import Path
 import time
 import tempfile
-from PySide6.QtCore import Qt, QTimer, QLockFile, QEventLoop
+from PySide6.QtCore import Qt, QTimer, QLockFile, QEventLoop, QFileSystemWatcher
 from PySide6.QtGui import QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QFrame, QComboBox, QStackedWidget,
@@ -80,7 +80,15 @@ GREETINGS = ("Welcome", "What\u2019s up next?", "What are we making today?", "Re
 SUGGESTIONS = ("Write a fantasy story", "Explain how black holes work", "Make me an email template", "Plan a trip to Rome",
                "Teach me a card trick", "Brainstorm names for a caf\u00e9", "Give me a beginner workout", "Explain recursion simply",
                "Write a poem about the sea", "Summarize the plot of Hamlet", "Help me learn some Spanish", "Suggest a quick dinner",
-               "Draft a polite apology", "Tell me a fun space fact", "Describe a futuristic city", "Explain how vaccines work")
+               "Draft a polite apology", "Tell me a fun space fact", "Describe a futuristic city", "Explain how vaccines work",
+               "Run a locked-room mystery", "Design a floating city", "Play a text adventure with me", "Teach me SQL with a café",
+               "Build a tiny browser game", "Invent a board game for two", "Turn my notes into flashcards", "Give me a mock interview",
+               "Explain DNS as a detective story", "Challenge me to debug Python", "Plan a zero-waste week", "Draw a pixel art spaceship",
+               "Plan a weekend maker project", "Simulate a Mars rescue mission", "Tell a story through receipts", "Make a three-clue puzzle",
+               "Help me outline a podcast", "Quiz me on world flags", "Pack for a winter in Iceland", "Give me a quick sketch challenge",
+               "Create a haunted house tour", "Coach me through a debate", "Design an escape room", "Teach me to read a star chart",
+               "Build a budget spreadsheet", "Find patterns in my CSV", "Turn a recipe into a shopping list", "Plan a photo scavenger hunt",
+               "Write a time-loop radio drama", "Invent a language for robots", "Explain music theory with pizza", "Show me a Git rescue drill")
 
 
 class MainSidebar(QFrame):
@@ -795,7 +803,9 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         self.search_icon.setIcon(sidebar_icon("search"))
         if "my_models_page" in vars(self): self.my_models_page.search_icon.setIcon(sidebar_icon("search"))
         self.send_button.restyle()
-        if "settings_page" in vars(self): self.settings_page.about_card.refresh_icons()
+        if "settings_page" in vars(self):
+            self.settings_page.about_card.refresh_icons()
+            self.settings_page.storage_card.refresh_icons()
         if "chart" in vars(self):
             self.chart_legend.setText(self._legend_html())
             self.chart.update()
@@ -953,6 +963,37 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
             self._fit_panes()
         for overlay in self.findChildren(ModalOverlay, options=Qt.FindChildOption.FindDirectChildrenOnly):
             overlay.setGeometry(self.rect())
+        if hasattr(self, "instance_notice"):
+            self.instance_notice.move((self.width() - self.instance_notice.width()) // 2, 80)
+
+    def watch_launches(self):
+        """Only the window holding this home's lock handles requests to bring it forward."""
+        self.instance_notice = label(f"{APP_NAME} is already open.", "instanceNotice")
+        self.instance_notice.setParent(self)
+        self.instance_notice.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.instance_timer = QTimer(self, singleShot=True, interval=4500)
+        self.instance_timer.timeout.connect(self.instance_notice.hide)
+        self.launch_request = _launch_request(self.state_dir, QApplication.applicationPid())
+        self.launch_watcher = QFileSystemWatcher(self)
+        self.launch_watcher.directoryChanged.connect(self._check_launch)
+        self.launch_watcher.addPath(str(self.state_dir))
+        self._check_launch()  # A second launch may have arrived during startup.
+
+    def _check_launch(self):
+        try:
+            self.launch_request.rmdir()
+        except OSError:
+            return
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+        QApplication.alert(self)
+        self.instance_notice.adjustSize()
+        self.instance_notice.move((self.width() - self.instance_notice.width()) // 2, 80)
+        self.instance_notice.show()
+        self.instance_notice.raise_()
+        self.instance_timer.start()
 
     def _use_starter(self, prompt):
         if self.composer.live_dictation: return
@@ -1591,6 +1632,30 @@ class MainWindow(ComparisonMixin, ChatControls, ChatSidebarMixin, ChatActionsMix
         event.accept()
 
 
+# An empty directory is an atomic, per-home signal. It carries no commands or user data.
+def _launch_request(state, pid):
+    return state / f".studio-activate-{pid}"
+
+
+def _request_activation(state, lock):
+    owner = lock.getLockInfo()
+    if not owner or owner[0] <= 0: return False
+    request = _launch_request(state, owner[0])
+    try:
+        request.mkdir(exist_ok=True)
+        # Older builds do not acknowledge requests. Keep their original fallback message.
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if not request.exists(): return True
+            time.sleep(0.03)
+        request.rmdir()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def main(*, home_override=False, setup_error=None):
     parser=argparse.ArgumentParser(description="Trance LLM desktop GUI")
     parser.add_argument("--screenshot",type=Path,help="Render the app to a PNG and exit; no model computation")
@@ -1608,7 +1673,8 @@ def main(*, home_override=False, setup_error=None):
         storage.STATE.mkdir(parents=True,exist_ok=True)
         lock=QLockFile(str(storage.STATE/"studio.lock")); lock.setStaleLockTime(0)
         if not lock.tryLock(0):
-            QMessageBox.information(None,APP_NAME,f"{APP_NAME} is already open. Use the existing window.")
+            if lock.error() != QLockFile.LockError.LockFailedError or not _request_activation(storage.STATE, lock):
+                QMessageBox.information(None, APP_NAME, f"{APP_NAME} is already open. Use the existing window.")
             return 0
     # Layout captures never overwrite live conversation history or preferences.
     capture_state=tempfile.TemporaryDirectory(prefix="trance-layout-") if args.screenshot else None
@@ -1620,6 +1686,7 @@ def main(*, home_override=False, setup_error=None):
         window=MainWindow(state_dir=Path(capture_state.name) if capture_state else None)
     if home_override: window.settings_page.storage_card.set_override()
     window.show(); window._show_page(("chat","compare","training","configs","docs","settings","runtimes","models","find","downloads").index(args.page))
+    if lock: window.watch_launches()
     if args.screenshot:
         def capture():
             args.screenshot.parent.mkdir(parents=True,exist_ok=True)

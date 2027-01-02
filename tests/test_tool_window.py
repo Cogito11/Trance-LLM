@@ -7,7 +7,8 @@ import unittest
 import threading
 from unittest.mock import patch
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QPoint, Qt, QUrl
+from PySide6.QtWidgets import QMenu
 from PySide6.QtTest import QTest
 from PySide6.QtGui import QGuiApplication
 
@@ -71,6 +72,163 @@ class Case(WindowCase):
     def sent(self):
         _model, prompt, settings = self.generate.call_args.args
         return prompt, settings
+
+
+class ToolProfileTests(WindowCase):
+    def profile_menu(self, panel, *path):
+        shown = []
+        def choose(menu, *_):
+            for label in path:
+                action = next(a for a in menu.actions() if a.text() == label and a.isEnabled())
+                menu = action.menu()
+                if menu is None: return action
+            shown.extend(a.text() for a in menu.actions() if not a.isSeparator())
+        with patch("gui.tool_panel.QMenu", type("Menu", (QMenu,), {"exec": choose})):
+            panel.profile_button.click()
+        return shown
+
+    def test_only_defaults_at_start_and_cannot_be_replaced(self):
+        panel = self.window().agent_tools
+        panel.set_model_support("")
+        self.assertEqual(panel.profile_button.label(), "Use Defaults")
+        self.assertEqual(self.profile_menu(panel), ["Use Defaults", "Save current selection…"])
+        panel.configure(set(), set(panel.switches))
+        self.assertTrue(panel.profile_button.isVisibleTo(panel))
+        self.profile_menu(panel, "Save current selection…")
+        prompt = panel.window().profile_prompt
+        self.assertTrue(prompt.isVisible())
+        self.assertFalse(prompt.isWindow())
+        self.assertIsNone(self.app.activeModalWidget())
+        prompt.input.setText(" use DEFAULTS ")
+        self.assertTrue(prompt.error.isVisible())
+        self.assertFalse(prompt.submit.isEnabled())
+        QTest.keyClick(prompt.input, Qt.Key.Key_Escape)
+        self.assertTrue(prompt.isHidden())
+        self.assertFalse(panel.profiles)
+
+    def test_saving_defaults_takes_a_snapshot_without_overriding_the_chat(self):
+        panel = self.window(preferences={"default_tools": ["calculate"]}).agent_tools
+        panel.set_model_support("")
+        self.profile_menu(panel, "Save current selection…")
+        prompt = panel.window().profile_prompt
+        prompt.input.setText("Original")
+        QTest.keyClick(prompt.input, Qt.Key.Key_Return)
+        panel.configure({"read_file"}, set())
+        self.assertEqual(panel.enabled_keys, {"read_file"})
+        self.profile_menu(panel, "Original")
+        self.assertEqual(panel.enabled_keys, {"calculate"})
+        self.profile_menu(panel, "Use Defaults")
+        self.assertEqual(panel.enabled_keys, {"read_file"})
+
+    def test_menu_applies_only_visible_tools_to_this_chat(self):
+        profiles = {"Coding": ["read_file", "edit_file"], "No tools": []}
+        w = self.window(preferences={"default_tools": ["calculate"], "hidden_tools": ["edit_file"], "tool_profiles": profiles})
+        panel = w.agent_tools
+        panel.select_chat("A")
+        panel.set_model_support("")
+        panel.approval.setCurrentIndex(1)
+        self.profile_menu(panel, "Coding")
+        self.assertEqual(panel.enabled_keys, {"read_file"})
+        self.assertEqual(panel.approval.currentIndex(), 1)
+        self.assertEqual(panel.configured("B"), {"calculate"})
+        self.profile_menu(panel, "No tools")
+        self.assertFalse(panel.enabled_keys)
+        self.assertEqual(panel.profile_button.label(), "No tools")
+        self.profile_menu(panel, "Use Defaults")
+        self.assertEqual(panel.enabled_keys, {"calculate"})
+        panel.set_model_support("Unsupported model")
+        self.assertFalse(panel.profile_button.isEnabled())
+        panel.apply_profile("Coding")
+        self.assertEqual(panel.configured("A"), {"calculate"})
+
+    def test_save_overwrite_rename_and_delete_persist(self):
+        w = self.window()
+        panel = w.agent_tools
+        panel.set_model_support("")
+        panel.switches["create_document"].click()
+        prompt = w.profile_prompt
+        self.profile_menu(panel, "Save current selection…")
+        prompt.input.setText(" Writing ")
+        prompt.submit.click()
+        self.assertEqual(panel.profiles, {"Writing": ["create_document"]})
+        panel.clear()
+        self.profile_menu(panel, "Save current selection…")
+        prompt.input.setText("writing")
+        QTest.keyClick(prompt.input, Qt.Key.Key_Return)
+        self.assertTrue(prompt.confirm.isVisible())
+        self.assertEqual(prompt.confirm.text(), "Overwrite")
+        prompt.cancel.click()
+        self.assertEqual(panel.profiles, {"Writing": ["create_document"]})
+        self.profile_menu(panel, "Overwrite profile", "Writing")
+        prompt.confirm.click()
+        self.assertEqual(panel.profiles, {"Writing": []})
+        self.profile_menu(panel, "Rename profile", "Writing")
+        self.assertEqual(prompt.input.selectedText(), "Writing")
+        prompt.input.setText("Quiet")
+        prompt.submit.click()
+        self.assertEqual(panel.profile_button.label(), "Quiet")
+        w.close()
+        panel = self.window().agent_tools
+        panel.set_model_support("")
+        self.assertEqual(panel.profiles, {"Quiet": []})
+        panel.switches["calculate"].click()
+        self.profile_menu(panel, "Quiet")
+        self.assertFalse(panel.enabled_keys)
+        prompt = panel.window().profile_prompt
+        self.profile_menu(panel, "Delete profile", "Quiet")
+        self.assertTrue(prompt.confirm.isVisible())
+        self.assertEqual(prompt.confirm.text(), "Delete")
+        self.app.processEvents()
+        QTest.keyClick(prompt.cancel, Qt.Key.Key_Tab)
+        self.assertTrue(prompt.confirm.hasFocus())
+        QTest.keyClick(prompt.confirm, Qt.Key.Key_Tab)
+        self.assertTrue(prompt.cancel.hasFocus())
+        QTest.mouseClick(prompt, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+        self.assertTrue(prompt.isHidden())
+        self.assertIn("Quiet", panel.profiles)
+        self.profile_menu(panel, "Delete profile", "Quiet")
+        prompt.confirm.click()
+        self.assertFalse(json.loads((self.state / "settings.json").read_text())["tool_profiles"])
+        self.assertFalse(panel.enabled_keys)
+        self.assertEqual(self.profile_menu(panel), ["Use Defaults", "Save current selection…"])
+
+    def test_identical_selections_retain_the_chosen_name_in_each_chat(self):
+        panel = self.window(preferences={"tool_profiles": {"A": ["calculate"], "B": ["calculate"]}}).agent_tools
+        panel.set_model_support("")
+        panel.select_chat("one")
+        panel.apply_profile("A")
+        panel.select_chat("two")
+        panel.apply_profile("B")
+        self.assertEqual(panel.profile_button.label(), "B")
+        prompt = panel.window().profile_prompt
+        self.profile_menu(panel, "Rename profile", "B")
+        prompt.input.setText("a")
+        self.assertTrue(prompt.error.isVisible())
+        self.assertFalse(prompt.submit.isEnabled())
+        prompt.cancel.click()
+        panel.select_chat("one")
+        self.assertEqual(panel.profile_button.label(), "A")
+        self.profile_menu(panel, "Delete profile", "A")
+        prompt.confirm.click()
+        self.assertEqual(panel.enabled_keys, {"calculate"})
+
+    def test_custom_profile_never_grants_terminal_without_confirmation(self):
+        from gui.tool_panel import ToolSwitches
+        panel = ToolSwitches()
+        panel.select_chat("A")
+        panel.set_profiles({"Commands": ["terminal_command", "calculate", "unknown", None], "Use defaults": [], "bad": 3})
+        self.assertEqual(list(panel.profiles), ["Commands"])
+        pending = []
+        panel.confirm_terminal.connect(lambda _, accept: pending.append(accept))
+        panel.apply_profile("Commands")
+        self.assertEqual(panel.enabled_keys, {"calculate"})
+        panel.select_chat("B")
+        pending.pop()()
+        self.assertFalse(panel.enabled_keys)
+        panel.apply_profile("Commands")
+        pending.pop()()
+        self.assertEqual(panel.enabled_keys, {"calculate", "terminal_command"})
+        panel.deleteLater()
 
 
 class TimerTests(Case):

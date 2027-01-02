@@ -27,14 +27,15 @@ Everything runs on your computer. The app makes no network requests on its own; 
 
 ## Download and run
 
-Releases are published on GitHub. There are three ways to install, and one portable download.
+[Download TranceLLM for Windows or Linux](https://cogito11.github.io/Trance-LLM/#download). The website recommends a platform and links to the release files on GitHub.
 
 | You are on | Download | Updates from Settings |
 |---|---|---|
 | Windows | `TranceLLM-<version>-windows-x86_64-setup.exe`, the installer | Yes: it runs the newer installer for you |
 | Debian or Ubuntu 24.04+ | `trance-llm_<version>_amd64.deb`: `sudo apt install ./trance-llm_<version>_amd64.deb` | Yes: it installs the newer package through apt (a password prompt appears) |
 | Any other Linux x86_64 | `TranceLLM-<version>-x86_64.AppImage`, one file | Yes: it replaces the file |
-| Any | the zips below (portable) | No: it tells you when a newer version exists and opens the releases page |
+| Windows x64 | Portable ZIP | Yes, in a writable folder with Windows PowerShell |
+| Linux x86_64 | Portable ZIP | Yes, for the AppImage inside the ZIP |
 
 The Windows installer installs for the current user only (no administrator prompt) into `%LOCALAPPDATA%\Programs\Trance LLM`. The `.deb` installs into `/opt/trance-llm` with a `trance-llm` command and a menu entry. On first launch, both suggest **Documents/TranceLLM**. Portable versions suggest a single **TranceLLM** folder next to the executable. You can choose another location before any home folders are created. Updates and uninstallers leave the home alone.
 
@@ -72,7 +73,9 @@ Training survives closing the window: each training job is owned by a detached s
 - **Windows installer:** the app closes, the installer runs quietly over the existing copy and the app opens again.
 - **.deb:** the app closes, your desktop asks for your password (`pkexec apt-get install`) and the app opens again. If your system has no `pkexec`, the card shows the `sudo apt install` command to run yourself.
 - **AppImage:** the new AppImage replaces the original file at the same path, so existing shortcuts keep working. The filename stays the same even if it contains an older version number. Check **About** for the running version. The updater keeps the old file as `<name>.previous` until the new version has run for 30 seconds.
-- **Portable zip or running from source:** the card says a newer version exists and opens the releases page.
+- **Windows portable ZIP** updates in the same writable folder using Windows PowerShell. It replaces the desktop executable, its `_internal` folder, the command-line engine, bundled CUDA libraries and license. Keep your files outside `_internal`. If replacement fails, the updater tries to restore the previous program. Older copies without this feature need one manual ZIP upgrade first.
+- **Linux portable ZIP** uses the AppImage updater. The standalone command-line engine stays at its existing version.
+- **Source checkouts** show the available version. Update the checkout with Git.
 
 Finish training, downloads and replies before choosing Restart to update. The app checks the package size and SHA-256 against the release manifest after download and again before installation. Interrupted transfers can resume. Manifest signature verification is enabled only in builds with an `UPDATE_PUBLIC_KEY` in [gui/__init__.py](gui/__init__.py). This source tree leaves that key empty.
 
@@ -121,6 +124,8 @@ A status card at the bottom shows whether the engine is idle, ready, generating 
 - **Whisper and Piper** are optional CPU alternatives on Linux and Windows x86-64. Open **More → Runtimes → Speech** to download [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0) with a [Whisper model](https://huggingface.co/handy-computer/whisper-base-gguf) or [standalone Piper](https://github.com/rhasspy/piper/releases/tag/2023.11.14-2) with a [voice](https://huggingface.co/rhasspy/piper-voices). Choose the active runtime and model directly below the downloads. Whisper detects the language automatically unless you choose a language there. In **More → My models**, search and filter by format or speech capability to select or delete a model or voice. Models stay in `Models/Whisper`, `Models/Moonshine` and `Models/Piper` when a runtime is removed. Check the voice model card for its license.
 
 **Loading settings.** Enable **Open Loading Settings Upon Selection** at the bottom of the model picker to choose context, GPU layers, KV cache precision and cache placement before loading a GGUF model. These settings are saved per model and are also available under **Generation → Model → Apply and reload**. The status bar shows prompt processing progress when the engine reports it.
+
+**Tool profiles** start with **Use Defaults** as the only choice. In the chat’s **Tools** sidebar, set the switches you want, choose **Save current selection…** and name the profile to reuse it across chats. You can overwrite, rename or delete your profiles. **Use Defaults** always restores this chat’s tool defaults. Hidden tools stay off, and profiles leave shared context and approvals unchanged.
 
 **More → Tools** controls which tools appear in the sidebar and which start enabled. Hiding a tool also turns it off. In chat, **All** and **None** change the visible switches in one section. These chat-specific choices last until you close the app. Set the shared tool call limit and default file approval policy here. By default you review file changes. The sidebar can override that choice for one chat.
 

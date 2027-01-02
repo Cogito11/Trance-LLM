@@ -282,51 +282,112 @@ class StorageCard(QFrame):
         box = QVBoxLayout(self)
         box.setContentsMargins(18, 16, 18, 16)
         box.setSpacing(10)
-        box.addWidget(label("Home folder", "themeName"))
-        self.path = label(str(root), "aboutValue")
-        box.addWidget(self.path)
+        from .widgets import CardGrid, ReflowRow
+
+        location = QFrame()
+        location.setObjectName("homeLocation")
+        summary = QVBoxLayout(location)
+        summary.setContentsMargins(16, 12, 16, 14)
+        summary.setSpacing(8)
+        title = QHBoxLayout()
+        title.addWidget(label("Home folder", "findHeading"), 1)
+        self.refresh = self._action("Refresh", self.refresh_usage, "regenerate")
+        title.addWidget(self.refresh)
+        summary.addLayout(title)
+        self.path = label(str(root), "homePath")
+        self.path.setToolTip(str(root))
+        summary.addWidget(self.path)
         self.usage = label()
-        box.addWidget(self.usage)
-        actions = QHBoxLayout()
-        actions.addWidget(button("Open folder", self._open))
-        self.change = button("Change home…", self._change)
-        actions.addWidget(self.change)
-        actions.addStretch()
-        self.refresh = button("Refresh", self.refresh_usage)
-        actions.addWidget(self.refresh)
-        box.addLayout(actions)
+        summary.addWidget(self.usage)
+        open_home = self._action("Open folder", self._open, "folder")
+        open_home.setObjectName("primary")
+        self.change = self._action("Change home…", self._change, "edit")
+        summary.addWidget(ReflowRow([open_home], [self.change], spacing=10, align_left=True))
         self.notice = label(style="configHint")
         self.notice.hide()
-        box.addWidget(self.notice)
+        summary.addWidget(self.notice)
+        box.addWidget(location)
+
+        box.addWidget(label("Home contents", "themeName"))
+        icons = {"Models": "cube", "Configs": "sliders", "Datasets": "grid", "Chats": "chat",
+                 "Workspace": "folder", "Presets": "bookmark", "Training": "chart",
+                 "Runtimes": "chip", "Settings": "settings"}
         self.sizes = {}
-        table = QGridLayout()
-        table.setColumnStretch(1, 1)
-        table.setHorizontalSpacing(12)
-        for index, (name, description) in enumerate(FOLDERS.items()):
-            link = button(name, self._open)
-            link.setProperty("subfolder", name)
-            link.setAccessibleName(f"Open {name} folder")
-            link.setToolTip(str(root / name))
-            table.addWidget(link, index, 0)
-            table.addWidget(label(description), index, 1)
+        folders = []
+        for name, description in FOLDERS.items():
+            tile = QPushButton()
+            tile.setObjectName("homeFolder")
+            tile.setProperty("subfolder", name)
+            tile.setAccessibleName(f"Open {name} folder")
+            tile.setAccessibleDescription(description)
+            tile.setToolTip(str(root / name))
+            tile.setCursor(Qt.CursorShape.PointingHandCursor)
+            tile.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            tile.setMinimumWidth(164)
+            tile.clicked.connect(self._open)
+            details = QVBoxLayout(tile)
+            details.setContentsMargins(14, 12, 14, 12)
+            details.setSpacing(6)
+            heading = QHBoxLayout()
+            icon = QLabel()
+            icon.setProperty("storageIcon", icons.get(name, "folder"))
+            heading.addWidget(icon)
+            heading.addWidget(label(name, "folderName"), 1)
+            details.addLayout(heading)
+            detail = label(description)
+            detail.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            details.addWidget(detail, 1)
             self.sizes[name] = QLabel("…")
-            table.addWidget(self.sizes[name], index, 2, Qt.AlignmentFlag.AlignRight)
-        box.addLayout(table)
-        row = QHBoxLayout()
-        row.addWidget(label("Additional GGUF folders", "themeName"), 1)
-        row.addWidget(button("Add folder…", self._add))
-        box.addLayout(row)
+            self.sizes[name].setObjectName("folderSize")
+            details.addWidget(self.sizes[name])
+            for child in tile.findChildren(QLabel):
+                child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            folders.append(tile)
+        self.folder_grid = CardGrid(folders)
+        box.addWidget(self.folder_grid)
+
+        def section(name, action=None):
+            rule = QFrame()
+            rule.setObjectName("aboutRule")
+            rule.setFixedHeight(1)
+            box.addSpacing(4)
+            box.addWidget(rule)
+            row = QHBoxLayout()
+            row.addWidget(label(name, "themeName"), 1)
+            if action: row.addWidget(action)
+            box.addLayout(row)
+
+        section("Additional GGUF folders", self._action("Add folder…", self._add, "new_folder"))
         self.paths = []
         self.listing = QGridLayout()
         self.listing.setColumnStretch(0, 1)
         box.addLayout(self.listing)
         box.addWidget(label("External models stay in their original folders and are excluded from home usage and backups."))
-        row = QHBoxLayout()
-        row.addWidget(button("Back up home…", self._request_backup))
-        row.addWidget(button("Clear partial downloads…", self._request_cleanup))
-        row.addStretch()
-        box.addLayout(row)
+        section("Maintenance")
+        backup = self._action("Back up home…", self._request_backup, "copy")
+        clear = self._action("Clear partial downloads…", self._request_cleanup, "close")
+        box.addWidget(ReflowRow([backup], [clear], spacing=10, align_left=True))
         box.addWidget(label("To restore a backup, choose Change home → Use existing home and select the backup folder."))
+        self.refresh_icons()
+
+    @staticmethod
+    def _action(text, callback, icon):
+        from .icons import sidebar_icon
+        action = button(text, callback)
+        action.setProperty("storageIcon", icon)
+        action.setIcon(sidebar_icon(icon))
+        return action
+
+    def refresh_icons(self):
+        from .icons import sidebar_icon
+        from .theme import COLORS as C
+        for image in self.folder_grid.findChildren(QLabel):
+            if icon := image.property("storageIcon"):
+                image.setPixmap(sidebar_icon(icon).pixmap(16, 16))
+        for action in self.findChildren(QPushButton):
+            if icon := action.property("storageIcon"):
+                tint = C["on_accent"] if action.objectName() == "primary" else C["text_subtle"]
+                action.setIcon(sidebar_icon(icon, tint))
 
     def set_override(self):
         self.change.setEnabled(False)
@@ -382,7 +443,7 @@ class StorageCard(QFrame):
             widget.deleteLater()
         for i, path in enumerate(self.paths):
             self.listing.addWidget(label(path, "aboutValue"), i, 0)
-            remove = button("Remove", self._remove_path)
+            remove = self._action("Remove", self._remove_path, "close")
             remove.setProperty("folder", path)
             remove.setToolTip("Stop searching this folder. Files stay on disk.")
             self.listing.addWidget(remove, i, 1)

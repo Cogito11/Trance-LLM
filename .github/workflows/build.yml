@@ -235,6 +235,15 @@ jobs:
           PY=$(command -v python || command -v python3)
           "$PY" -m zipfile -c "dist/${pkg}.zip" "$pkg"
 
+      - name: Check Windows portable updates
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          .venv-packaging/Scripts/python -m unittest discover -s tests -p test_windows_portable.py
+          if [ "${{ inputs.package_prefix }}" = "trance" ]; then
+            .venv-packaging/Scripts/python -c "from pathlib import Path; from gui.portable_update import ARCHIVE, validate_archive; validate_archive(Path('dist') / ARCHIVE, Path('dist'))"
+          fi
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:

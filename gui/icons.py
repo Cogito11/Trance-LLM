@@ -60,6 +60,35 @@ def line_icon(kind: str) -> QPainterPath:
     elif kind == "search":
         p.addEllipse(QPointF(6.75, 6.75), 4.75, 4.75)
         p.moveTo(10.25, 10.25); p.lineTo(14, 14)
+    elif kind == "cube":
+        p.moveTo(8, 1); p.lineTo(14, 4.5); p.lineTo(14, 11.5); p.lineTo(8, 15)
+        p.lineTo(2, 11.5); p.lineTo(2, 4.5); p.closeSubpath()
+        p.moveTo(2, 4.5); p.lineTo(8, 8); p.lineTo(14, 4.5); p.moveTo(8, 8); p.lineTo(8, 15)
+    elif kind == "sliders":
+        for x, y in ((6, 4), (10, 12)):
+            p.moveTo(1.5, y); p.lineTo(x-2, y); p.addEllipse(QPointF(x, y), 2, 2)
+            p.moveTo(x+2, y); p.lineTo(14.5, y)
+    elif kind == "grid":
+        p.addRoundedRect(QRectF(2, 2, 12, 12), 1, 1)
+        p.moveTo(2, 6); p.lineTo(14, 6); p.moveTo(2, 10); p.lineTo(14, 10)
+        p.moveTo(6, 2); p.lineTo(6, 14)
+    elif kind == "chat":
+        p.moveTo(2, 2); p.lineTo(14, 2); p.lineTo(14, 11); p.lineTo(7, 11); p.lineTo(2, 14); p.closeSubpath()
+        p.moveTo(5, 5); p.lineTo(11, 5); p.moveTo(5, 8); p.lineTo(9, 8)
+    elif kind == "bookmark":
+        p.moveTo(3.5, 2); p.lineTo(12.5, 2); p.lineTo(12.5, 14); p.lineTo(8, 11); p.lineTo(3.5, 14); p.closeSubpath()
+    elif kind == "chart":
+        p.moveTo(2, 2); p.lineTo(2, 14); p.lineTo(14, 14)
+        p.moveTo(4, 10); p.lineTo(7, 6); p.lineTo(10, 8); p.lineTo(14, 3)
+    elif kind == "chip":
+        p.addRoundedRect(QRectF(3, 3, 10, 10), 1, 1); p.addRect(QRectF(6, 6, 4, 4))
+        for a, b in ((1, 3), (13, 15)):
+            for x in (6, 10):
+                p.moveTo(x, a); p.lineTo(x, b); p.moveTo(a, x); p.lineTo(b, x)
+    elif kind == "settings":
+        p.addEllipse(QPointF(8, 8), 5, 5); p.addEllipse(QPointF(8, 8), 2, 2)
+        for x, y in ((1, 0), (0, 1), (-1, 0), (0, -1), (.7, .7), (.7, -.7), (-.7, .7), (-.7, -.7)):
+            p.moveTo(8+5*x, 8+5*y); p.lineTo(8+7*x, 8+7*y)
     elif kind == "folder":
         p.moveTo(2, 12.5); p.lineTo(2, 3.5); p.lineTo(6.2, 3.5); p.lineTo(7.8, 5.2); p.lineTo(14, 5.2); p.lineTo(14, 12.5); p.closeSubpath()
     elif kind == "new_folder":
@@ -113,11 +142,11 @@ def link_icon(name: str) -> QIcon:
     return QIcon(pixmap)
 
 
-def sidebar_icon(kind):
+def sidebar_icon(kind, color=None):
     pixmap = QPixmap(32, 32)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
-    draw_line_icon(painter, kind, QPointF(16, 16), C["text_subtle"], size=32)
+    draw_line_icon(painter, kind, QPointF(16, 16), color or C["text_subtle"], size=32)
     painter.end()
     pixmap.setDevicePixelRatio(2)
     return QIcon(pixmap)

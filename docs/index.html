@@ -95,12 +95,26 @@
  </section>
  <section class="wrap download" id="download">
    <h2>Download TranceLLM</h2>
+   <p id="release-status" aria-live="polite">Rolling builds · Preview releases may be unstable</p>
    <div class="platforms">
-    <div><h3><svg viewBox="0 0 24 24" class="filled"><path d="M2 5l8.5-1.2v7.4H2zm10-1.4L22 2v9.2h-10zM2 12.8h8.5v7.4L2 19zm10 0h10V22l-10-1.6z"/></svg>Windows</h3><p>64-bit installer or portable ZIP</p></div>
-    <div><h3><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>Linux</h3><p>x86-64 AppImage, .deb, or portable ZIP</p></div>
+    <div data-platform="windows">
+     <h3><svg viewBox="0 0 24 24" class="filled"><path d="M2 5l8.5-1.2v7.4H2zm10-1.4L22 2v9.2h-10zM2 12.8h8.5v7.4L2 19zm10 0h10V22l-10-1.6z"/></svg>Windows<small hidden>Recommended</small></h3>
+     <p>64-bit Windows · x64</p>
+     <a data-package="setup" hidden><span><strong>Windows installer</strong><small>Install for your account</small></span><span class="bytes"></span><svg aria-hidden="true"><use href="#down"/></svg></a>
+     <a data-package="winzip" href="https://github.com/Cogito11/Trance-LLM/releases/download/rolling/trance-windows-x86_64.zip"><span><strong>Portable ZIP</strong><small>Extract and run TranceLLM.exe</small></span><span class="bytes"></span><svg aria-hidden="true"><use href="#down"/></svg></a>
+    </div>
+    <div data-platform="linux">
+     <h3><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></svg>Linux<small hidden>Recommended</small></h3>
+     <p>64-bit Linux · x86-64</p>
+     <a data-package="appimage" hidden><span><strong>AppImage</strong><small>Run directly on most distributions</small></span><span class="bytes"></span><svg aria-hidden="true"><use href="#down"/></svg></a>
+     <a data-package="deb" hidden><span><strong>Debian package</strong><small>Ubuntu, Debian and Linux Mint</small></span><span class="bytes"></span><svg aria-hidden="true"><use href="#down"/></svg></a>
+     <a data-package="linuxzip" href="https://github.com/Cogito11/Trance-LLM/releases/download/rolling/trance-linux-x86_64.zip"><span><strong>Portable ZIP</strong><small>AppImage and command-line engine</small></span><span class="bytes"></span><svg aria-hidden="true"><use href="#down"/></svg></a>
+    </div>
    </div>
-   <a class="button primary" href="https://github.com/Cogito11/Trance-LLM/releases"><svg><use href="#down"/></svg> View GitHub releases ↗</a>
-   <a class="inline" href="https://github.com/Cogito11/Trance-LLM#download-and-run">Installation guide <svg><use href="#arrow"/></svg></a>
+   <div class="release-links">
+    <a class="inline" href="https://github.com/Cogito11/Trance-LLM/releases">Browse all releases ↗</a>
+    <a class="inline" href="https://github.com/Cogito11/Trance-LLM#download-and-run">Installation guide <svg><use href="#arrow"/></svg></a>
+   </div>
  </section>
 </main>
 <footer class="wrap"><a href="#top" class="brand"><img src="./assets/trance.svg" width="29" height="29" alt="">Trance<span>LLM</span></a><span>Built by Cole Bishop</span><a href="https://github.com/Cogito11/Trance-LLM/issues">Report an issue ↗</a><a href="https://github.com/Cogito11/Trance-LLM">GitHub ↗</a></footer>

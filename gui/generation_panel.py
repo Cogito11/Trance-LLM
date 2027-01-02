@@ -7,7 +7,7 @@ from . import shared_context, tool_session
 from . import memory_use
 from .backends.router import backend_kind
 from .gguf import GENERIC_SAMPLING, model_sampling_defaults
-from .tool_panel import ToolSwitches
+from .tool_panel import ProfilePrompt, ToolSwitches
 from .widgets import (
     CollapsibleSection, DropdownButton, LinkedSlider, NoWheelComboBox, NoWheelDoubleSpinBox, NoWheelSpinBox,
     SettingRow, SidePanel, SlidingPane, ThinkButton
@@ -31,6 +31,9 @@ class GenerationPanelMixin:
         content = QWidget(); content.setObjectName("generationContent")
         self.tools = shared_context.SharedContext(self._context_preview)
         self.agent_tools = ToolSwitches(self.preferences.get("tool_call_limit", tool_session.DEFAULT_LIMIT), self.tools)
+        if not self.home_overlay: self.profile_prompt = ProfilePrompt(self, self.agent_tools)
+        self.agent_tools.set_profiles(self.preferences.get("tool_profiles"))
+        self.agent_tools.profiles_changed.connect(self._save_tool_profiles)
         self._apply_tool_preferences()
         if not self.home_overlay: self.agent_tools.confirm_terminal.connect(self.terminal_consent.ask)
         self.agent_tools.limit_changed.connect(self._tool_limit_changed)
@@ -152,6 +155,10 @@ class GenerationPanelMixin:
         for i, tab in enumerate(self.panel_tabs):
             tab.setChecked(i == index)
         self._show_setting_help("")
+
+    def _save_tool_profiles(self, profiles):
+        self.preferences["tool_profiles"] = profiles
+        self._save_preferences()
 
     def _apply_tool_preferences(self):
         def read_keys(name):

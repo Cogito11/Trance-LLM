@@ -96,13 +96,22 @@ details p{margin:0 0 23px!important;font-size:16px!important}
 details a{color:var(--mint);text-decoration:underline}
 .download{text-align:center;background:radial-gradient(ellipse at 5% 110%,#0e4649,transparent 52%),radial-gradient(ellipse at 100% 0%,#1a2c54,transparent 52%),#0d1728;border:1px solid #283e58;border-radius:24px;padding:58px 20px}
 .download h2{margin:0}
-.platforms{display:flex;justify-content:center;margin:28px auto;gap:36px}
-.platforms>div+div{border-left:1px solid #354961;padding-left:36px}
-.platforms h3{justify-content:center;gap:10px}
+#release-status{margin-top:12px;font-size:15px}
+.platforms{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin:32px auto 24px;gap:20px;max-width:920px;text-align:left}
+.platforms>div{padding:24px;border:1px solid #344760;background:#091321d9;border-radius:18px}
+.platforms .recommended{border-color:#4dbaa9;background:linear-gradient(155deg,#112e34,#091321 68%);order:-1}
+.platforms h3{gap:10px;font-size:23px;flex-wrap:wrap}
+.platforms h3 small{font-size:12px;letter-spacing:0;margin-left:auto;border-radius:20px;background:#18423e;color:var(--mint);padding:5px 10px}
 .platforms svg{width:20px;margin:0}
-.platforms p{font-size:14px;margin-top:8px}
-.download .button,.download .inline{margin-inline:auto;width:fit-content}
-.download .inline{font-size:14px;margin-top:15px}
+.platforms p{font-size:14px;margin:6px 0 20px}
+.platforms a:not([hidden]){display:flex;align-items:center;gap:10px;margin-top:10px;border:1px solid #324763;background:#142339;border-radius:11px;padding:14px 16px;line-height:1.4}
+.platforms a:hover{background:#20354d;border-color:#7397b9}
+.platforms a.featured{color:#041f23;background:var(--mint);border-color:transparent}
+.platforms a.featured:hover{background:#91f6e6}
+.platforms a.featured svg{color:inherit}
+.platforms a small{display:block;font-size:13px;opacity:.82;margin-top:3px}
+.bytes{margin-left:auto;font-size:12px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.release-links{display:flex;justify-content:center;flex-wrap:wrap;gap:12px 28px;font-size:14px}
 footer{gap:26px;padding:50px 0;color:#a6b6ce;font-size:14px}
 footer .brand{font-size:18px;color:white}
 @media(max-width:1000px){
@@ -132,10 +141,15 @@ footer .brand{font-size:18px;color:white}
  #enlarge{padding:4px;border-radius:12px}
  #enlarge img{border-radius:8px}
  #enlarge span{right:10px;bottom:10px;width:28px;height:28px}
- .platforms{gap:24px}
+ .platforms{gap:12px}
+ .platforms>div{padding:16px}
+ .platforms a:not([hidden]){padding:12px}
  .faq{gap:18px}
  footer{flex-wrap:wrap;gap:16px}
  footer>span{display:none}
+}
+@media(max-width:740px){
+ .platforms{grid-template-columns:1fr;max-width:460px}
 }
 @media(max-width:540px){
  .grid{grid-template-columns:1fr;gap:23px;margin-top:30px}
@@ -154,8 +168,7 @@ footer .brand{font-size:18px;color:white}
  .choices{width:100%;gap:2px;margin-bottom:14px}
  .choices button{padding:8px 0;font-size:13px;flex:1;flex-direction:column;gap:3px}
  .block{padding-block:54px}
- .platforms{flex-direction:column;margin:24px auto;gap:18px}
- .platforms>div+div{border:0;padding:0}
+ .platforms{margin:24px auto;gap:16px}
  .download{padding:48px 15px}
  .calculator{padding:20px}
  .result strong{font-size:clamp(18px,5vw,25px)}
@@ -177,3 +190,5 @@ footer .brand{font-size:18px;color:white}
  h1 span{color:CanvasText}
  .choices button[aria-pressed=true]{outline:2px solid Highlight}
 }
+
+@media(max-width:400px){.platforms h3 small{margin-left:0}.bytes{font-size:0}.platforms a:not([hidden]){gap:5px}}

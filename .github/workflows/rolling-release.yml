@@ -34,7 +34,7 @@ jobs:
           merge-multiple: true
 
       # The update manifest is what Settings > Check for updates reads: the version these builds were made from, and the
-      # size and SHA-256 of the file that updates each kind of install (AppImage, .deb, Windows installer). It is signed
+      # size and SHA-256 of the file that updates each kind of install (AppImage, .deb, Windows installer and portable ZIP). It is signed
       # with the repository secret UPDATE_SIGNING_KEY when that is set (see docs/UPDATES.md). It is kept out of dist/ here
       # and published last, below, so a copy that finds a manifest can always download every file it names.
       - name: Write the update manifest
@@ -66,8 +66,8 @@ jobs:
             `TranceLLM-<version>-x86_64.AppImage` is the Linux app as a single
             file. Installed copies keep your chats, models and settings in
             `Documents/TranceLLM` and update from Settings > Check for updates.
-            The zips below are the portable alternative; they do not update
-            themselves.
+            Portable desktop apps update in a writable folder. The Windows
+            ZIP also needs Windows PowerShell. Linux updates the AppImage only.
 
             **Linux** (`trance-linux-x86_64.zip`): extract it anywhere and
             run the AppImage. First launch suggests a `TranceLLM` home beside the app.

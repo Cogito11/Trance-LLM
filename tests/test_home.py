@@ -8,9 +8,9 @@ import unittest
 from unittest.mock import patch
 import weakref
 
-from PySide6.QtCore import QSettings, QThreadPool, QTimer, Qt
+from PySide6.QtCore import QLockFile, QSettings, QThreadPool, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QPushButton
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton
 
 from gui import home, bootstrap
 from gui.home_ui import HomeDialog, StorageCard
@@ -38,6 +38,41 @@ class HomeTests(unittest.TestCase):
             env = bootstrap.main()
             self.assertTrue(run.call_args.kwargs["home_override"])
             self.assertEqual(env["TRANCE_PROJECT_DIR"], str(self.root))
+
+    def test_second_launch_notifies_existing_window_for_this_home(self):
+        from gui.app import MainWindow
+
+        home.prepare_home(self.root, create=True)
+        state = self.root / "Settings"
+        lock = QLockFile(str(state / "studio.lock"))
+        self.assertTrue(lock.tryLock(0))
+        self.addCleanup(lock.unlock)
+        window = MainWindow(state_dir=state, binary=self.base / "unused")
+        self.addCleanup(window.close)
+        window.show()
+        window.watch_launches()
+        window.composer.setPlainText("Keep this draft")
+        window.showMinimized()
+        self.assertFalse(window.instance_notice.isVisible())
+        script = """
+from unittest.mock import patch
+from gui import bootstrap
+with patch("PySide6.QtWidgets.QMessageBox.information", side_effect=AssertionError("separate dialog")):
+    raise SystemExit(bootstrap.main())
+"""
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", TRANCE_PROJECT_DIR=str(self.root))
+        with subprocess.Popen([sys.executable, "-c", script], env=env) as second:
+            for _ in range(500):
+                if second.poll() is not None: break
+                QTest.qWait(20)
+            if second.poll() is None: second.kill()
+            self.assertEqual(second.wait(), 0)
+        self.assertFalse(window.isMinimized())
+        self.assertTrue(window.instance_notice.isVisible())
+        self.assertFalse(window.instance_notice.isWindow())
+        self.assertEqual(window.composer.toPlainText(), "Keep this draft")
+        self.assertTrue(lock.isLocked())
+        self.assertFalse(window.launch_request.exists())
 
     def test_cancel_and_reopen(self):
         dialog = HomeDialog(self.root)
@@ -124,15 +159,61 @@ class HomeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             home.backup_home(self.root, self.root / "Workspace/nested")
 
+    def test_home_contents_grid_keeps_each_folder_and_its_details_together(self):
+        home.prepare_home(self.root, create=True)
+        card = StorageCard(self.root)
+        self.addCleanup(card.close)
+        grid = card.folder_grid
+        card.resize(900, 900)
+        card.show()
+        QThreadPool.globalInstance().waitForDone()
+        self.assertEqual(len(grid.cards), 9)
+        for width, columns in ((900, 3), (480, 2), (350, 1), (900, 3)):
+            card.resize(width, 1600)
+            self.app.processEvents()
+            self.assertEqual(grid.columns(), columns)
+            for index, (name, description) in enumerate(home.FOLDERS.items()):
+                tile = grid.grid.itemAtPosition(*divmod(index, columns)).widget()
+                self.assertEqual(tile.findChild(QLabel, "folderName").text(), name)
+                self.assertEqual(tile.findChild(QLabel, "muted").text(), description)
+                self.assertIs(card.sizes[name].parentWidget(), tile)
+                self.assertTrue(grid.rect().contains(tile.geometry()))
+
+    def test_every_part_of_a_folder_card_opens_its_folder_once(self):
+        home.prepare_home(self.root, create=True)
+        card = StorageCard(self.root)
+        self.addCleanup(card.close)
+        card.resize(900, 850)
+        card.show()
+        QThreadPool.globalInstance().waitForDone()
+        self.app.processEvents()
+        with patch("gui.home_ui.QDesktopServices.openUrl", return_value=True) as opened:
+            for name, tile in zip(home.FOLDERS, card.folder_grid.cards):
+                for child in tile.findChildren(QLabel):
+                    point = child.geometry().center()
+                    self.assertIs(card.childAt(tile.mapTo(card, point)), tile)
+                    QTest.mouseClick(tile, Qt.MouseButton.LeftButton, pos=point)
+                    opened.assert_called_once()
+                    self.assertEqual(Path(opened.call_args.args[0].toLocalFile()), self.root / name)
+                    opened.reset_mock()
+                QTest.keyClick(tile, Qt.Key.Key_Space)
+                opened.assert_called_once()
+                opened.reset_mock()
+
     def test_storage_buttons_and_window_lifetime(self):
         home.prepare_home(self.root, create=True)
         card = StorageCard(self.root)
         card.set_search_paths([str(self.base)])
         buttons = {b.text(): b for b in card.findChildren(QPushButton)}
+        for tile in card.folder_grid.cards:
+            icon = next(child for child in tile.findChildren(QLabel) if child.property("storageIcon"))
+            self.assertFalse(icon.pixmap().isNull())
+        del tile, icon
+        self.assertEqual(card.path.parentWidget().objectName(), "homeLocation")
         with patch("gui.home_ui.QDesktopServices.openUrl", return_value=True) as opened:
             buttons["Open folder"].click()
             self.assertEqual(Path(opened.call_args.args[0].toLocalFile()), self.root)
-            buttons["Models"].click()
+            card.folder_grid.cards[0].click()
             self.assertEqual(Path(opened.call_args.args[0].toLocalFile()), self.root / "Models")
         requests = []
         card.maintenance_requested.connect(requests.append)

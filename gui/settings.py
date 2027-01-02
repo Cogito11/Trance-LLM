@@ -18,7 +18,7 @@ from .speech_ui import SpeechCard
 from .shared_context import OPTIONS, GroupActions
 from .tool_panel import APPROVAL, GROUPS
 from .version import install_format, system_description
-from .widgets import ReflowRow, CollapsibleSection, NoWheelSpinBox, NoWheelComboBox, style_combo_popup, DropdownButton, ShrinkableLabel, discard
+from .widgets import CardGrid, ReflowRow, CollapsibleSection, NoWheelSpinBox, NoWheelComboBox, style_combo_popup, DropdownButton, ShrinkableLabel, discard
 
 
 class ThemePreview(QWidget):
@@ -83,39 +83,6 @@ class ThemeCard(QPushButton):
         box.addStretch(1)
         for child in self.findChildren(QWidget):  # clicks anywhere on the card select it
             child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-
-
-class ThemeGrid(QWidget):
-    """Theme cards in as many columns as fit (three at most), reflowing as the window is resized."""
-    GAP = 12
-
-    def __init__(self, cards, parent=None):
-        super().__init__(parent)
-        self.cards, self._columns = list(cards), 0
-        self.grid = QGridLayout(self); self.grid.setContentsMargins(0, 0, 0, 0)
-        self.grid.setHorizontalSpacing(self.GAP); self.grid.setVerticalSpacing(self.GAP)
-        self._flow(3)
-
-    def columns(self) -> int:
-        return self._columns
-
-    def minimumSizeHint(self):
-        # One card is all it needs: it reflows into fewer columns instead of asking its page for three cards of width.
-        hint = super().minimumSizeHint()
-        hint.setWidth(self.cards[0].minimumWidth() if self.cards else hint.width())
-        return hint
-
-    def _flow(self, columns: int):
-        if columns == self._columns: return
-        self._columns = columns
-        while self.grid.count(): self.grid.takeAt(0)
-        for column in range(3): self.grid.setColumnStretch(column, 1 if column < columns else 0)
-        for n, card in enumerate(self.cards): self.grid.addWidget(card, n // columns, n % columns)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        card = self.cards[0].minimumWidth() if self.cards else 190
-        self._flow(max(1, min(3, (self.width() + self.GAP) // (card + self.GAP))))
 
 
 class RuntimeRow(QFrame):
@@ -715,7 +682,7 @@ class ToolsPage(QWidget):
         self.defaults, self.shown = {}, {}
         layout = _scrolling_page(self, "Tools")
         self.search = FormSearch(layout, "tools")
-        layout.addWidget(self._label("Set the defaults for your chats. You can override them in the chat sidebar until you close the app. "
+        layout.addWidget(self._label("Set the defaults for your chats. Use Tool profile in the chat sidebar to save or apply a selection for one chat. "
                                     "Hiding a tool turns it off in every chat.", "aboutValue"))
         self._behavior_card(layout, preferences)
         defaults, hidden = preferences.get("default_tools"), preferences.get("hidden_tools")
@@ -956,7 +923,7 @@ class SettingsPage(QWidget):
         for name in THEMES:
             card = ThemeCard(name); self.group.addButton(card); self.cards[name] = card
             card.clicked.connect(lambda checked=False, n=name: self.theme_selected.emit(n))
-        self.theme_grid = ThemeGrid(self.cards.values()); layout.addWidget(self.theme_grid)
+        self.theme_grid = CardGrid(self.cards.values()); layout.addWidget(self.theme_grid)
         heading = QLabel("MODELS"); heading.setObjectName("eyebrow"); layout.addSpacing(8); layout.addWidget(heading)
         self.default_model_card = DefaultModelCard(); layout.addWidget(self.default_model_card)
         self.default_model_card.choose_requested.connect(self.default_model_requested)

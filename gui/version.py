@@ -2,8 +2,8 @@
 
 The version has one source, ``APP_VERSION`` in ``gui/__init__.py`` (the build scripts and the updater read it too).
 How the app was installed decides how it can be updated later (see gui/updates.py): an AppImage is one file that is
-replaced in place, the .deb is upgraded through apt, the Windows installer runs the newer installer, and a portable
-folder or a source checkout is updated by hand.
+replaced in place, the .deb is upgraded through apt, the Windows installer runs the newer installer, and the Windows
+ZIP replaces its program files. Source checkouts stay under version control.
 
 The .deb and the Windows installer each drop a one-word file, ``install-kind.txt``, next to the program; that is how a
 packaged app tells those two apart from the portable zip, which is the same program folder without the file.
@@ -47,10 +47,27 @@ def can_update_in_place() -> bool:
     return bool(path and path.is_file() and os.access(path.parent, os.W_OK))
 
 
+def portable_root() -> Path | None:
+    """Only recognize the unpacked Windows desktop distribution, never an unmarked development build."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False) or install_kind() != FROZEN: return None
+    exe = Path(sys.executable)
+    root = exe.resolve().parent
+    if (exe.name.lower() != "trancellm.exe" or not exe.is_file() or exe.is_symlink()
+            or os.path.lexists(root / MARKER_NAME) or not (root / "_internal/engine/trance.exe").is_file()
+            or not os.access(root, os.W_OK)):
+        return None
+    from .portable_update import FILES, powershell
+    for name in FILES:
+        item = root / name
+        if item.is_symlink() or getattr(item, "is_junction", lambda: False)(): return None
+        if name != "_internal" and item.is_dir(): return None
+    return root if powershell() else None
+
+
 def can_update() -> bool:
-    """Whether this copy can install a newer version from Settings: an AppImage in a writable folder, the .deb, or the
-    Windows installer. A portable folder and a source checkout cannot."""
+    """Whether this copy can install a newer version from Settings."""
     kind = install_kind()
+    if kind == FROZEN: return portable_root() is not None
     return can_update_in_place() if kind == APPIMAGE else kind in (DEB, INSTALLER)
 
 

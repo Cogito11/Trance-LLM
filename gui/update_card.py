@@ -12,11 +12,12 @@ from PySide6.QtWidgets import QLabel, QProgressBar, QPushButton, QVBoxLayout, QW
 
 from .update_controller import UpdateController
 from .updates import RELEASES_PAGE, UNSUPPORTED_REASONS
-from .version import APPIMAGE, DEB, INSTALLER
+from .version import APPIMAGE, DEB, FROZEN, INSTALLER
 
 RESTART_EXPLANATIONS = {
     APPIMAGE: "The app reopens at the same path. The filename stays the same. The old file is kept as .previous until the new version has run for 30 seconds.",
     DEB: "The app closes, asks for your password to install the package, and opens again.",
+    FROZEN: "The app closes, replaces the portable program files and reopens in the same folder. Your home and other folders stay in place.",
     INSTALLER: "The app closes, the installer updates it quietly and the app opens again. Your chats, models and settings are not touched.",
 }
 

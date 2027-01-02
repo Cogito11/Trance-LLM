@@ -19,7 +19,8 @@ How each install is updated, by Restart to update:
              person's password through the desktop's own prompt), then the app starts again.
   Windows    the installer is run silently after the app has closed; it replaces the program files, leaves the
   installer  project folder alone and starts the app again.
-A portable folder or a source checkout is told about a newer version and pointed at the releases page.
+  Windows ZIP   the helper replaces the program files after exit and leaves the home directory in place.
+Source checkouts and read-only portable folders get a manual update notice.
 
 Closing first matters: the files that make up the running program are replaced, so a small helper process waits for the
 app to exit, does the replacing and relaunches. The new version reports back by comparing its own version with the one
@@ -40,9 +41,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from . import APP_REPO_URL, APP_SLUG, APP_VERSION, UPDATE_PUBLIC_KEY
+from . import portable_update
 from .signing import verify_base64
 from .storage import atomic_json
-from .version import APPIMAGE, DEB, FROZEN, INSTALLER, SOURCE, appimage_path, install_kind
+from .version import APPIMAGE, DEB, FROZEN, INSTALLER, SOURCE, appimage_path, install_kind, portable_root
 
 RELEASE_BASE = f"{APP_REPO_URL}/releases/download/rolling"
 RELEASES_PAGE = f"{APP_REPO_URL}/releases"
@@ -54,8 +56,8 @@ MAX_UPDATE_BYTES = 4 * 1024 ** 3
 DEB_LAUNCHER = "/usr/bin/trance-llm"
 PENDING_NAME = "update-pending.json"
 LOG_NAME = "update.log"
-ASSET_KEYS = {APPIMAGE: "appimage", DEB: "deb", INSTALLER: "windows-installer"}
-_SUFFIXES = {"appimage": ".AppImage", "deb": ".deb", "windows-installer": ".exe"}
+ASSET_KEYS = {APPIMAGE: "appimage", DEB: "deb", INSTALLER: "windows-installer", FROZEN: "windows-portable"}
+_SUFFIXES = {"appimage": ".AppImage", "deb": ".deb", "windows-installer": ".exe", "windows-portable": ".zip"}
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]{0,120}$")
 _VERSION = re.compile(r"^v?(\d+(?:\.\d+){0,3})(?:-([0-9A-Za-z.]+))?(?:\+[0-9A-Za-z.]+)?$")
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
@@ -161,8 +163,11 @@ def parse_manifest(raw: bytes, *, kind: str | None, signature: str | None = None
     if not newer or key is None: return CheckResult(str(version), newer, None)
     assets = manifest.get("assets")
     asset = assets.get(key) if isinstance(assets, dict) else None
+    if kind == FROZEN and asset is None: return CheckResult(str(version), True, None)
     if not isinstance(asset, dict): raise UpdateError(f"Version {version} is out, but it has no update for this kind of install yet.")
     name, size, digest = asset.get("name"), asset.get("size"), asset.get("sha256")
+    if kind == FROZEN and name != portable_update.ARCHIVE:
+        raise UpdateError("Unexpected portable update filename.")
     if not isinstance(name, str) or not _SAFE_NAME.match(name) or not name.endswith(_SUFFIXES[key]):
         raise UpdateError("The update information names a file that was not expected.")
     if not isinstance(size, int) or isinstance(size, bool) or not 0 < size <= MAX_UPDATE_BYTES:
@@ -212,7 +217,9 @@ def download_update(info: UpdateInfo, destination: Path, *, base_url: str | None
     """
     destination.mkdir(parents=True, exist_ok=True)
     final = staged_path(info, destination)
-    part = final.with_name(final.name + ".part")
+    # The rolling Windows ZIP keeps the same name between releases. Never resume bytes from an older one.
+    suffix = f".{info.sha256[:16]}.part" if info.key == "windows-portable" else ".part"
+    part = final.with_name(final.name + suffix)
     if any(p.is_symlink() or (p.exists() and (not p.is_file() or p.stat().st_nlink != 1)) for p in (final, part)):
         raise UpdateError("Update files must be regular files without links.")
     current = appimage_path()
@@ -350,6 +357,12 @@ def apply_update(info: UpdateInfo, staged: Path, state_dir: Path, *, kind: str |
             or not staged.is_file() or staged.stat().st_nlink != 1 or staged.stat().st_size != info.size
             or sha256_file(staged) != info.sha256):
         raise UpdateError("The staged update is missing or has changed. Download the update again.")
+    if kind == FROZEN:
+        root = portable_root()
+        if not root: raise UpdateError(UNSUPPORTED_REASONS[FROZEN])
+        if Path(state_dir).resolve().is_relative_to(root / "_internal"):
+            raise UpdateError("Move your home outside the program’s _internal folder before updating.")
+        portable_update.validate_archive(staged, root)
     current = appimage_path() if kind == APPIMAGE else None
     if kind == APPIMAGE and current is None:
         raise UpdateError("This copy is not running from an AppImage file.")
@@ -362,7 +375,10 @@ def apply_update(info: UpdateInfo, staged: Path, state_dir: Path, *, kind: str |
     atomic_json(pending, {"version": info.version, "kind": kind, "from": APP_VERSION,
                           "cleanup": cleanup, "identity": _identity(current or staged), "target": (current or staged).name})
     try:
-        _launch_update(kind, current, staged, pid, log, args, env)
+        if kind == FROZEN:
+            portable_update.launch(root, staged, info.sha256, pid, log, env, args)
+        else:
+            _launch_update(kind, current, staged, pid, log, args, env)
     except Exception:
         pending.unlink(missing_ok=True)
         raise
@@ -453,7 +469,7 @@ def cleanup_after_update(state_dir: Path, kind: str | None = None, receipt=None)
 # --- what the person sees ---------------------------------------------------------------------------------------
 
 UNSUPPORTED_REASONS = {
-    FROZEN: "This portable copy cannot update itself. Install Trance LLM with the Windows installer (or the .deb or AppImage on Linux) to update from here.",
+    FROZEN: "Automatic updates need a complete portable ZIP release, a writable Windows app folder and Windows PowerShell. You can also download the ZIP from Releases.",
     SOURCE: "You are running from source. Update it with git pull.",
     APPIMAGE: "The folder this AppImage is in cannot be written to, so it cannot replace itself. Move it to a writable folder, or download the new version from the releases page.",
 }

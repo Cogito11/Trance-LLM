@@ -18,6 +18,7 @@ import time
 import unittest
 import urllib.error
 import warnings
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -504,7 +505,34 @@ class ControllerTests(ReleaseCase):
         self.manifest["version"] = APP_VERSION; self.publish(); c = self.controller(); c.check()
         self.assertTrue(wait_for(lambda: c.state == "current")); self.assertIn(APP_VERSION, c.message); self.assertIsNone(c.info)
 
-    def test_a_portable_copy_is_told_about_the_new_version_but_cannot_install_it(self):
+    def test_windows_portable_manifest_to_restart_and_cleanup(self):
+        from gui import portable_update as portable
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            for file in portable.REQUIRED:
+                archive.writestr(f"{portable.ROOT}/{file}", b"new")
+        body = self.files[portable.ARCHIVE] = data.getvalue()
+        self.manifest["assets"]["windows-portable"] = {
+            "name": portable.ARCHIVE, "size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+        self.publish()
+        self.enterContext(patch("gui.update_controller.portable_root", return_value=self.folder))
+        self.enterContext(patch("gui.updates.portable_root", return_value=self.folder))
+        c = self.controller("frozen")
+        c.check()
+        self.assertTrue(wait_for(lambda: c.state == "available"))
+        c.download()
+        self.assertTrue(wait_for(lambda: c.state == "ready"), c.message)
+        self.assertEqual(c.restart_problem(), "")
+        with patch.object(portable, "launch") as launch:
+            c.apply()
+            self.assertEqual(launch.call_args.args[:3], (self.folder, c.staged, c.info.sha256))
+        with patch("gui.updates.is_newer", return_value=False):
+            notice = updates.startup_report(c.state_dir)
+        self.assertTrue(notice.ok)
+        updates.cleanup_after_update(c.state_dir, "frozen", notice.receipt)
+        self.assertFalse(c.staged.exists())
+
+    def test_an_unrecognized_portable_copy_is_told_about_the_new_version_but_cannot_install_it(self):
         c = self.controller("frozen"); self.assertFalse(c.can_install); c.check()
         self.assertTrue(wait_for(lambda: c.state == "manual")); self.assertIn(BIG, c.message); self.assertIn("portable", c.message)
         c.download(); self.assertEqual(c.state, "manual")                            # nothing to download
@@ -717,7 +745,7 @@ class ReleaseManifestToolTests(ReleaseFiles):
     def test_the_tool_describes_exactly_the_files_in_the_folder(self):
         import make_update_manifest as tool
         release = self.folder / "release"; release.mkdir()
-        names = tool.release_files("1.2.3"); self.assertEqual(set(names), {"appimage", "deb", "windows-installer"})
+        names = tool.release_files("1.2.3"); self.assertEqual(set(names), {"appimage", "deb", "windows-installer", "windows-portable"})
         for name in names.values(): (release / name).write_bytes(os.urandom(1000))
         manifest = tool.build_manifest(release, "1.2.3", commit="deadbeef")
         self.assertEqual((manifest["schema"], manifest["version"], manifest["commit"]), (1, "1.2.3", "deadbeef"))
@@ -731,7 +759,7 @@ class ReleaseManifestToolTests(ReleaseFiles):
         release = self.folder / "release"; release.mkdir()
         for name in tool.release_files(BIG).values(): (release / name).write_bytes(os.urandom(2000))
         raw = json.dumps(tool.build_manifest(release, BIG)).encode()
-        for kind in ("appimage", "deb", "installer"):
+        for kind in ("appimage", "deb", "installer", "frozen"):
             result = updates.parse_manifest(raw, kind=kind); self.assertTrue(result.newer); self.assertEqual(result.update.size, 2000)
 
     @unittest.skipIf(Ed25519PrivateKey is None, "the cryptography package is not installed")

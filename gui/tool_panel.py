@@ -1,13 +1,17 @@
 """Callable tools in the sidebar. Saved defaults and per-chat overrides."""
 from __future__ import annotations
 
+from functools import partial
+import re
+
 from PySide6.QtCore import QEvent, Qt, Signal, QSignalBlocker
-from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QVBoxLayout
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSizePolicy, QVBoxLayout
 
 from . import agent_tools, terminal, tool_session, time_tools
+from .modal import ModalOverlay
 from .tool_session import ApprovalMode
 from .shared_context import GroupActions, ToolSelection
-from .widgets import CollapsibleSection, LinkedSlider, NoWheelComboBox, NoWheelSpinBox, SettingRow
+from .widgets import CollapsibleSection, DropdownButton, LinkedSlider, NoWheelComboBox, NoWheelSpinBox, SettingRow
 
 APPROVAL = ("Always ask for approval", "Auto Review", "Always approve")
 
@@ -15,8 +19,12 @@ GROUPS = {"tool_workspace": ("WORKSPACE", agent_tools.WORKSPACE), "tool_utilitie
           "tool_chats": ("CHATS & MODELS", agent_tools.CHATS),
           "tool_time": ("TIMERS & TASKS", time_tools.TOOLS)}
 
+DEFAULT_PROFILE = "Use Defaults"
+
 
 class ToolSwitches(ToolSelection):
+    profile_requested = Signal(str, str)
+    profiles_changed = Signal(dict)
     count_changed = Signal()
     workspace_requested = Signal()
     limit_changed = Signal(int)
@@ -37,6 +45,14 @@ class ToolSwitches(ToolSelection):
         self.note.setWordWrap(True)
         self.note.hide()
         layout.addWidget(self.note)
+        self.profiles = {}
+        self._profile_by_chat = {}
+        title = QLabel("Tool profile · This chat")
+        title.setObjectName("parameterDescription")
+        layout.addWidget(title)
+        self.profile_button = DropdownButton()
+        self.profile_button.clicked.connect(self._profile_menu)
+        layout.addWidget(self.profile_button)
         low, high = tool_session.LIMIT_RANGE
         self.limit_spin = NoWheelSpinBox()
         self.limit_spin.setRange(low, high)
@@ -91,6 +107,88 @@ class ToolSwitches(ToolSelection):
         self.clocks_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sections["tool_time"].body.addWidget(self.clocks_button)
         self._changed()
+
+    def set_profiles(self, profiles):
+        self.profiles = {}
+        self._profile_by_chat.clear()
+        if isinstance(profiles, dict):
+            for name, keys in profiles.items():
+                if self._valid_name(name) and isinstance(keys, list):
+                    self.profiles[name] = sorted(self.switches.keys() & set(agent_tools.migrated_keys(keys)))
+        self._profile_label()
+
+    @staticmethod
+    def _valid_name(name):
+        return (isinstance(name, str) and 0 < len(name) <= 40 and name == name.strip() and name.isprintable()
+                and name.casefold() != DEFAULT_PROFILE.casefold())
+
+    def _profile_label(self):
+        # Different profiles can have identical switches, especially when tools are hidden.
+        name = self._profile_by_chat.get(self._chat_id)
+        if not self._overrides.get(self._chat_id):
+            label = DEFAULT_PROFILE
+        elif name in self.profiles and set(self.profiles[name]) - self._hidden == self._selection(self._chat_id):
+            label = name
+        else:
+            label = "Custom"
+        self.profile_button.set_label(label)
+        self.profile_button.setAccessibleName(f"Tool profile for this chat, {label}")
+        self.profile_button.setToolTip("Replace this chat’s tool selection. Shared context and approvals stay unchanged.")
+
+    def apply_profile(self, name):
+        if self._blocked: return
+        if name == DEFAULT_PROFILE:
+            self._profile_by_chat.pop(self._chat_id, None)
+            self._overrides.pop(self._chat_id, None)
+            self._sync()
+            return
+        keys = self.profiles.get(name)
+        if keys is None: return
+        self._profile_by_chat[self._chat_id] = name
+        selected = set(keys) - self._hidden
+        # Restoring a saved profile must go through the usual terminal consent prompt.
+        confirm = "terminal_command" in selected and "terminal_command" not in self._selection(self._chat_id)
+        if confirm: selected.remove("terminal_command")
+        self._overrides[self._chat_id] = {key: key in selected for key in self.switches.keys() - self._hidden}
+        if confirm: self._toggle(("terminal_command",), True)
+        else: self._sync()
+
+    def update_profile(self, action, current, name, chat, keys):
+        if action == "Delete":
+            del self.profiles[current]
+            self._profile_by_chat = {c: n for c, n in self._profile_by_chat.items() if n != current}
+        elif action == "Rename":
+            if name == current: return
+            self.profiles[name] = self.profiles.pop(current)
+            for c, profile in self._profile_by_chat.items():
+                if profile == current: self._profile_by_chat[c] = name
+        else:
+            self.profiles[name] = keys
+            self._profile_by_chat[chat] = name
+        self.profiles_changed.emit(dict(self.profiles))
+        self._profile_label()
+
+    def _profile_menu(self):
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        names = {key: title for _, tools in GROUPS.values() for key, (title, _) in tools.items()}
+        actions = {}
+        for name, keys in {DEFAULT_PROFILE: self._defaults, **self.profiles}.items():
+            action = menu.addAction(name.replace("&", "&&"))
+            actions[action] = partial(self.apply_profile, name)
+            enabled = set(keys) - self._hidden
+            action.setToolTip("\n".join(names[k] for k in names if k in enabled) or "Disable all callable tools")
+            action.setEnabled(bool(enabled) or name == DEFAULT_PROFILE or not keys)
+        menu.addSeparator()
+        actions[menu.addAction("Save current selection…")] = partial(self.profile_requested.emit, "Save", "")
+        if self.profiles:
+            for action in ("Overwrite", "Rename", "Delete"):
+                submenu = menu.addMenu(f"{action} profile")
+                for name in self.profiles:
+                    actions[submenu.addAction(name.replace("&", "&&"))] = partial(self.profile_requested.emit, action, name)
+        picked = menu.exec(self.profile_button.mapToGlobal(self.profile_button.rect().bottomLeft()))
+        if picked in actions: actions[picked]()
+        menu.deleteLater()
 
     # ---- which tools are on ------------------------------------------------------------------------------------------
     def select_chat(self, chat_id):
@@ -176,6 +274,7 @@ class ToolSwitches(ToolSelection):
             self.sections[group].setVisible(bool(tools.keys() - self._hidden))
         for widget in (self.approval_label, self.approval, self.approval_note):
             widget.setVisible(not self.sections["tool_workspace"].isHidden())
+        self._profile_label()
         self.limit_row.setVisible(bool(self.switches.keys() - self._hidden))
         self.count_changed.emit()
 
@@ -187,6 +286,7 @@ class ToolSwitches(ToolSelection):
         self.note.setVisible(bool(text))
         if blocked == self._blocked: return
         self._blocked = blocked
+        self.profile_button.setEnabled(not blocked)
         self.approval.setEnabled(not blocked)
         self.limit_row.set_available(not blocked, blocked)
         for widget in (*self.switches.values(), *self.actions.values()):
@@ -219,3 +319,118 @@ class ToolSwitches(ToolSelection):
         if chat_id == self._chat_id:
             with QSignalBlocker(self.approval): self.approval.setCurrentIndex(0)
             self._describe_approval()
+
+
+class ProfilePrompt(ModalOverlay):
+    """Edit a name or confirm a change without leaving the Tools sidebar."""
+    CARD_WIDTH = 440
+
+    def __init__(self, parent, panel):
+        super().__init__(parent)
+        self.panel = panel
+        panel.profile_requested.connect(self.ask)
+        self.closed.connect(panel.profile_button.setFocus)
+        box = QVBoxLayout(self.card)
+        box.setContentsMargins(24, 22, 24, 20)
+        box.setSpacing(12)
+        self.title = QLabel()
+        self.title.setObjectName("modalTitle")
+        box.addWidget(self.title)
+        self.message = QLabel()
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
+        self.message.setWordWrap(True)
+        box.addWidget(self.message)
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("Profile name")
+        self.input.setAccessibleName("Profile name")
+        self.input.returnPressed.connect(self._submit)
+        self.input.textChanged.connect(self._validate)
+        box.addWidget(self.input)
+        self.error = QLabel()
+        self.error.setObjectName("configHint")
+        self.error.setProperty("bad", True)
+        self.error.setWordWrap(True)
+        box.addWidget(self.error)
+        row = QHBoxLayout()
+        row.addStretch()
+        self.cancel = QPushButton("Cancel")
+        self.cancel.clicked.connect(self.dismiss)
+        self.submit = QPushButton()
+        self.submit.setObjectName("primary")
+        self.submit.clicked.connect(self._submit)
+        self.confirm = QPushButton()
+        self.confirm.setObjectName("dangerButton")
+        self.confirm.clicked.connect(self._submit)
+        for button in (self.cancel, self.submit, self.confirm):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            row.addWidget(button)
+        box.addLayout(row)
+
+    def _card_height(self, width):
+        return self.card.layout().totalHeightForWidth(width)
+
+    def focusNextPrevChild(self, forward):
+        # Keep Tab and Shift+Tab inside the overlay while the sidebar stays visible.
+        controls = [w for w in (self.input, self.cancel, self.submit, self.confirm) if w.isVisible() and w.isEnabled()]
+        current = self.focusWidget()
+        if current not in controls: return super().focusNextPrevChild(forward)
+        controls[(controls.index(current) + (1 if forward else -1)) % len(controls)].setFocus()
+        return True
+
+    def ask(self, action, current):
+        # Keep the snapshot that was visible when the menu action was chosen.
+        self.chat = self.panel._chat_id
+        self.keys = sorted(self.panel.configured(self.chat))
+        self.setGeometry(self.parentWidget().rect())
+        self._show_action(action, current)
+
+    def _show_action(self, action, current):
+        self.action, self.current = action, current
+        editing = action in ("Save", "Rename")
+        self.title.setText(f"{action} tool profile")
+        # Let long, unbroken names wrap in the confirmation without changing the stored name.
+        display = re.sub(r"(\S{16})(?=\S)", r"\1" + "\u200b", current)
+        self.message.setText({
+            "Save": "Name this tool selection to reuse it in other chats.",
+            "Rename": "Enter a new name for this profile.",
+            "Overwrite": f"Replace the tools saved in “{display}” with the current selection?",
+            "Delete": f"Delete “{display}”? The tools enabled in your chats will stay the same.",
+        }[action])
+        self.input.setVisible(editing)
+        self.input.setText(current if editing else "")
+        self.submit.setVisible(editing)
+        self.submit.setText(action)
+        self.confirm.setVisible(not editing)
+        self.confirm.setText(action)
+        self._validate()
+        self.open()
+        if editing:
+            self.input.setFocus()
+            self.input.selectAll()
+        else:
+            self.cancel.setFocus()
+
+    def _validate(self):
+        name = self.input.text().strip()
+        self.existing = next((n for n in self.panel.profiles if n.casefold() == name.casefold()), None)
+        error = ""
+        if name and not self.panel._valid_name(name):
+            error = f"Enter 1–40 characters. “{DEFAULT_PROFILE}” is reserved."
+        elif self.action == "Rename" and self.existing and self.existing != self.current:
+            error = "Another profile already uses this name."
+        self.error.setText(error)
+        self.error.setVisible(bool(error))
+        self.submit.setEnabled(bool(name) and not error)
+        if self.isVisible(): self._fit()
+
+    def _submit(self):
+        if self.action in ("Save", "Rename"):
+            if not self.submit.isEnabled(): return
+            if self.action == "Save" and self.existing:
+                self._show_action("Overwrite", self.existing)
+                return
+            name = self.input.text().strip()
+        else:
+            name = self.current
+        self.panel.update_profile(self.action, self.current, name, self.chat, self.keys)
+        self.dismiss()

@@ -530,6 +530,39 @@ class SidePanel(QFrame):
         return QSize(0, super().minimumSizeHint().height())
 
 
+class CardGrid(QWidget):
+    """Equal-width cards in as many columns as fit (three at most), reflowing as the window is resized."""
+    GAP = 12
+
+    def __init__(self, cards, parent=None):
+        super().__init__(parent)
+        self.cards, self._columns = list(cards), 0
+        self.grid = QGridLayout(self); self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setHorizontalSpacing(self.GAP); self.grid.setVerticalSpacing(self.GAP)
+        self._flow(3)
+
+    def columns(self) -> int:
+        return self._columns
+
+    def minimumSizeHint(self):
+        # One card is all it needs: it reflows into fewer columns instead of asking its page for three cards of width.
+        hint = super().minimumSizeHint()
+        hint.setWidth(self.cards[0].minimumWidth() if self.cards else hint.width())
+        return hint
+
+    def _flow(self, columns: int):
+        if columns == self._columns: return
+        self._columns = columns
+        while self.grid.count(): self.grid.takeAt(0)
+        for column in range(3): self.grid.setColumnStretch(column, 1 if column < columns else 0)
+        for n, card in enumerate(self.cards): self.grid.addWidget(card, n // columns, n % columns)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        card = self.cards[0].minimumWidth() if self.cards else 190
+        self._flow(max(1, min(3, (self.width() + self.GAP) // (card + self.GAP))))
+
+
 class ReflowGrid(QGridLayout):
     """A grid whose minimum width is what its *stacked* arrangement needs, whichever arrangement it is in right now.
 
