@@ -24,7 +24,9 @@ class PortableTests(unittest.TestCase):
             out.writestr(portable.ROOT + "/", b"")
             for name in [*sorted(portable.REQUIRED), *extra]:
                 if name != omitted:
-                    out.writestr(portable.ROOT + "/" + name, exe if name == "TranceLLM.exe" else b"new")
+                    info = zipfile.ZipInfo(portable.ROOT + "/" + name)
+                    info.filename = portable.ROOT + "/" + name  # Keep any backslash when writing on Windows.
+                    out.writestr(info, exe if name == "TranceLLM.exe" else b"new")
 
     def test_layout_and_space(self):
         self.write_zip(["_internal/Qt6/bin/example.dll"])

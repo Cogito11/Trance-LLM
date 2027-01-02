@@ -31,7 +31,8 @@ def validate_archive(path: Path, root: Path):
             for entry in archive.infolist():
                 name = entry.filename.removesuffix("/")
                 parts = name.split("/")
-                if (parts[0] != ROOT or "\\" in name or entry.flag_bits & 1
+                # zipfile turns "\\" into "/" on Windows, so check the name as stored.
+                if (parts[0] != ROOT or "\\" in entry.orig_filename or entry.flag_bits & 1
                         or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                         or stat.S_ISLNK(entry.external_attr >> 16)
                         or any(_invalid_part(p) for p in parts)
